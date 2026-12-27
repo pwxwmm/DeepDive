@@ -1,111 +1,163 @@
 # DeepDive（深潜）
 
-> 全双工语音 + 视觉 + macOS 桌面副驾驶，大脑使用 **DeepSeek-V4.1-Flash**。
-> 参考 [QwenDive](https://github.com/SSS-Sunshine/QwenDive) 的端云协同交互范式，为 macOS 重新实现。
+> macOS 全双工语音 + 视觉桌面副驾驶，**直接对标 ChatGPT Skydive**。
+> 张嘴或打字就能让 AI 实时看屏、点击、输入、切换应用，并在屏幕上圈画、标注、讲解；你可以随时打断、纠正、接管。
 
-- **Deep**：DeepSeek 大模型（OpenAI 兼容 `/v1/chat/completions`，支持图片 + `json_schema` 结构化规划）
-- **Dive**：致敬 QwenDive —— 圈选讲解、悬浮卡片、全双工打断/纠偏/排队
+- **Deep**：DeepSeek-V4.1-Flash 作为多模态大脑（OpenAI 兼容接口，图片 + `json_schema` 结构化规划）
+- **Dive**：深入你的桌面实时协作 —— 看屏、动手、圈画、讲解一体化
 
-## 架构
+## 对标 ChatGPT Skydive
 
-```text
-┌──────────────────────── macOS 客户端 (CPU only) ───────────────────────┐
-│  🎙 16kHz 麦克风 → Silero VAD v5 → SenseVoice-Small int8 (中英 ASR)      │
-│                        ↘ CAM++ 3 区间自适应声纹锁（只听主人）            │
-│  🖥 screencapture → 合成红笔圈选 → JPEG 1920px                          │
-│  ♿ Accessibility AX 控件树（归一化 0..1000 坐标）                      │
-│  🎨 PySide6 透明悬浮层：红笔 / 珊瑚圈 + 蓝色弯箭头 + 毛玻璃 Callout      │
-│  ⌨ Quartz CGEvent 执行：点击 / 输入 / 快捷键 / 滚动 / 拖拽 / 开关应用     │
-│  🧠 全双工调度：喊停 barge-in / 实时纠偏 live steering / 任务排队        │
-└───────────────────────────────┬────────────────────────────────────────┘
-                                │ HTTP  POST /api/plan  (JSON + JPEG)
-                    ┌───────────▼────────────┐
-                    │ DeepDive Gateway :8151 │  0 GPU · FastAPI
-                    │  schema 约束 · 重试 ·   │
-                    │  反敷衍讲解兜底          │
-                    └───────────┬────────────┘
-                                │ OpenAI-compatible API
-                    ┌───────────▼────────────┐
-                    │ DeepSeek-V4.1-Flash    │  vision + json_schema
-                    └────────────────────────┘
-```
+| 能力 | ChatGPT Skydive | DeepDive |
+|---|---|---|
+| 语音控制电脑 | ✅ | ✅ 端侧 VAD + SenseVoice 中英 ASR |
+| 打字与语音混合使用 | ✅ | ✅ `⌥T` 呼出文字指令条，同一会话随时切换 |
+| 实时看屏并操作 | ✅ | ✅ 每步新鲜截图 + macOS AX 控件树 + 多步状态账本 |
+| 执行中实时纠偏 / 打断 | ✅ | ✅ 喊「停」立即急停；说「不对/改成…」注入纠偏；说「然后…」入队接续 |
+| 圈选讲解 / 标注应用 | ✅ | ✅ `⌥D` 红笔圈选 + 珊瑚圈 + 箭头 + 悬浮讲解卡片 |
+| 在屏幕上绘制简单图形 | ✅ | ✅ `draw` 动作：箭头 / 线 / 圆 / 框 / 高亮 / 文字 |
+| 自定义卡片文字与背景颜色 | ✅ | ✅ 自然语言直接说（如「用红色背景白色文字的卡片」）或指定 `bg_color` / `fg_color` |
+| 用户随时接管 | ✅ | ✅ 执行中移动鼠标立即交还控制权；屏幕「停止」按钮 / `Esc` |
+| 敏感操作执行前确认 | ✅ | ✅ 删除、发消息、支付、系统设置等先弹卡片，说「确认」才执行 |
+| 全双工语音 | ✅ | ✅ 执行动作中途持续收音，不丢句；自适应 3 区间声纹锁只听主人 |
+| 随时开始/结束会话 | ✅ | ✅ `⌥S` 唤醒/休眠；双击 `Esc` 退出会话 |
+| 模型 | GPT-6 系列 | DeepSeek-V4.1-Flash（任意 OpenAI 兼容 endpoint） |
+| 平台 | macOS + Windows | macOS（Windows 适配在路线图中） |
+| 隐私 | 不保留音视频 | 原始音频完全留在本机；仅转写文本、截图与 AX 摘要发送到你配置的模型 endpoint |
 
-本地端侧语音模型在 macOS CPU 上运行，**音频不出本机**；只有转写文本、窗口/AX 摘要和截图帧会发给你配置的模型 endpoint。
+## 核心能力
 
-## 功能
+### 1. 全双工对话与选择性执行
+- **端侧音频链路（CPU）**：16kHz WASAPI/CoreAudio 采集 → Silero VAD v5（32ms 帧、280ms 停顿切句、流式半句）→ SenseVoice-Small int8（中英混说、过滤音乐/笑声/咳嗽）→ CAM++ 自适应声纹锁。
+- **四层过滤**：
+  - L0 声纹（主人 `≥0.48` / 模糊 `0.30–0.48` / 他人 `<0.30` 本地直接拦截；前 2 条真实指令自动校准）
+  - L1 声压 + 声学事件（BGM / Laughter / Cough / Applause 过滤）
+  - L2 快滤（寒暄/语气词忽略；15 秒连续对话窗口、指令关键词直通；会议/通话场景标记 `uncertain`）
+  - L3 DeepSeek 多模态上下文判断 `addressed`
+- **执行中可随时插话**：
+  - 「停 / 停止 / 取消 / stop」→ 立即急停并释放所有按键
+  - 「不对 / 改成… / 换一个 / 点错了」→ `live_steering`，当前步骤立刻中断并在下一步修正
+  - 「然后打开… / 顺便…」→ 当前任务结束后排队执行
+- **声音与文字同权**：`⌥T` 打开文字输入条，Enter 发送；和语音共享同一任务队列与打断规则。
 
-- **全双工语音**：端侧 VAD + SenseVoice（中英混说、AED 过滤音乐/笑声/咳嗽）+ CAM++ 声纹锁（前 2 条真实指令自动校准；`owner ≥0.48` / `uncertain 0.30–0.48` / `stranger <0.30` 拦截）
-- **执行中可打断**：
-  - 说「停 / 停止 / 取消 / stop」→ 立即急停并释放所有按键
-  - 说「不对 / 改成… / 换一个 / 点错了」→ 注入 `live_steering`，下一步立刻纠偏
-  - 说「然后打开… / 顺便…」→ 当前任务结束后排队接续
-- **圈选讲解（⌥D）**：按住拖动画红笔，截图会合成红笔发给模型；模型返回珊瑚圈 + 箭头 + 悬浮讲解卡片
-- **多步任务状态账本**：`plan / completed / next_step`，最多 10 步闭环，内置重复动作卡死检测
-- **敏感操作确认**：删除、发送消息、支付、系统安全设置等会先弹卡片，需说「确认」才执行；`Esc` 取消
-- **原生 macOS 执行**：`open_app` / `focus_window` / 点击 / 双击 / 右键 / 粘贴输入 / 快捷键 / 滚动 / 拖拽 / 按键保持 / 相对移动
+### 2. 看屏与原生执行（macOS）
+- **视觉输入**：`screencapture` 获取主屏画面，自动合成红笔圈选；JPEG 控制体积，每步重新取帧，杜绝多步任务看旧图误点。
+- **辅助功能树**：通过 macOS Accessibility API 提取前台窗口可交互控件（按钮/输入框/链接/菜单项等）及归一化 `0..1000` 坐标，与截图一起交给模型。
+- **原生动作执行**：Quartz CGEvent / AppKit —— 点击、双击、右键、粘贴输入、快捷键、滚动、拖拽、长按、相对移动、切换/打开应用（Calculator、TextEdit、Safari、Chrome、Terminal、System Settings、Finder、Notes、Mail、WeChat、VS Code、URL 等）。
+- **多步状态账本**：`plan / completed / next_step / progress / done`，最多 10 步闭环；重复动作卡死检测 `STUCK_WARNING`；动作后自动等待界面稳定。
+- **讲解兜底**：用户要求「讲解/总结/解释/介绍」但模型输出空泛时，自动触发纯视觉补全，保证悬浮卡片输出 60–180 字真实干货。
+
+### 3. 屏幕协作层（Overlay）
+- **红笔圈选**：`⌥D` 进入圈选模式，按住鼠标拖动画红笔；截图会把红线合并发给模型，模型能直接理解你圈出的区域。
+- **讲解卡片（callout）**：目标处珊瑚圈 + 弯曲箭头 + 毛玻璃多行卡片，支持自定义背景/文字颜色。
+- **图形与标注**：`draw` 支持 `arrow / line / circle / rect / text / highlight`；`annotate` 打短标记。
+- **状态胶囊**：右下角实时显示聆听中 / 思考中 / 执行中 / 纠正 / 休眠。
+- **屏幕停止按钮**：任务执行期间顶部出现「■ 停止 Esc」可点击按钮。
+- **隐私隐身**：所有悬浮窗口设置 `NSWindowSharingNone`，截图前还会瞬时隐藏，避免遮挡或污染模型视野。
+
+### 4. 安全与用户优先
+- **敏感操作确认**：模型标记 `sensitive=true` 的高风险动作不会自动执行，先弹出确认卡片，用户说「确认」才继续；`Esc` 取消。
+- **用户接管**：任务执行期间检测到真实鼠标移动（自动排除程序自身合成的鼠标事件），立即停止代理动作并交还控制权。
+- **一键停止**：`Esc` / 屏幕停止按钮 / 语音喊「停」。
+- **双重退出**：连续按两次 `Esc` 进入休眠并清空当前任务。
 
 ## 快捷键
 
 | 快捷键 | 作用 |
 |---|---|
 | `⌥D` (Option+D) | 切换红笔圈选模式（同时唤醒麦克风） |
-| `⌥S` (Option+S) | 切换唤醒 / 休眠（休眠时不开麦克风） |
-| `Esc` | 清除红笔与卡片、停止当前任务 |
+| `⌥T` (Option+T) | 打开文字指令输入条（Enter 发送 · Esc 取消） |
+| `⌥S` (Option+S) | 切换唤醒 / 休眠（休眠时不打开麦克风） |
+| `Esc` | 清除标注与卡片、停止当前任务、交还控制权 |
+| `Esc` × 2（0.6 秒内） | 退出会话（进入休眠） |
 
-托盘图标（菜单栏）左键 = 唤醒/休眠，右键菜单含全部操作与退出。
+托盘（菜单栏）图标：左键切换唤醒/休眠；右键菜单包含圈选模式、文字指令、清除/停止、退出。
+
+## 架构
+
+```text
+┌────────────────────────── macOS 客户端（CPU only，0 显存）──────────────────────────┐
+│  🎙 16kHz 麦克风 → Silero VAD v5 → SenseVoice-Small int8（中英 ASR / AED / SER）        │
+│                        ↘ CAM++ 3 区间自适应声纹锁（只听主人）                          │
+│  ⌨ ⌥T 文字输入条（与语音共用同一任务队列）                                              │
+│  🖥 screencapture → 合成红笔圈选 → JPEG（每步新鲜帧）                                   │
+│  ♿ Accessibility（AX）控件树 → 归一化 0..1000 坐标                                    │
+│  🎨 PySide6 透明悬浮层：红笔 / draw 图形 / 珊瑚圈 + 箭头 + Callout / 状态胶囊 / 停止按钮 │
+│  🖱 Quartz CGEvent + AppKit：点击 / 输入 / 快捷键 / 滚动 / 拖拽 / 开关应用               │
+│  🧠 全双工调度：声纹过滤 · 喊停 barge-in · 实时纠偏 · 任务排队 · 鼠标接管 · 敏感确认      │
+└────────────────────────────────────┬────────────────────────────────────────────────┘
+                                     │ HTTP POST /api/plan（JSON + JPEG）
+                         ┌───────────▼────────────┐
+                         │ DeepDive Gateway :8151 │  0 GPU · FastAPI
+                         │ json_schema 约束 · 重试 · │
+                         │ 颜色/讲解兜底 · 健康检查  │
+                         └───────────┬────────────┘
+                                     │ OpenAI-compatible API
+                         ┌───────────▼────────────┐
+                         │ DeepSeek-V4.1-Flash    │  图片 + JSON Schema + 流式
+                         └────────────────────────┘
+```
+
+原始音频**不出本机**；只有转写文本、窗口/AX 摘要和截图帧会发送给你配置的模型 endpoint。
 
 ## 快速开始
 
-环境要求：macOS（Apple Silicon / Intel），Python 3.10–3.13，`ffmpeg` 非必需。
+环境要求：macOS（Apple Silicon / Intel），Python 3.10–3.13。
 
 ```bash
 cd deepdive
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-# 编辑 .env，填入你的 endpoint 和 key：
+# 编辑 .env，填入你的模型 endpoint 和 key：
 #   DEEPDIVE_API_BASE=https://your-endpoint/v1
 #   DEEPDIVE_API_KEY=sk-...
-#   DEEPDIVE_MODEL=deepseek-v4-flash
-.venv/bin/python scripts/download_models.py   # 下载 VAD / SenseVoice / CAM++ (~255MB)
-./scripts/start.sh                           # 启动本地网关 + 客户端
+#   DEEPDIVE_MODEL=deepseek-v4.1-flash
+.venv/bin/python scripts/download_models.py   # 下载 VAD / SenseVoice / CAM++ (~268MB，支持断点续传)
+./scripts/start.sh                           # 启动本地 CPU 网关 + macOS 客户端
 ```
 
 ### 系统权限（首次运行必须授予）
 
 「系统设置 → 隐私与安全性」中给运行 DeepDive 的终端 / Python 授予：
 
-1. **屏幕录制**：否则 `screencapture` 无法截屏
-2. **辅助功能（Accessibility）**：用于 AX 控件树、全局快捷键、鼠标键盘控制
-3. **麦克风**：用于语音输入
+1. **屏幕录制**：否则无法截屏（会弹出提示卡片）
+2. **辅助功能（Accessibility）**：AX 控件树、全局快捷键、鼠标键盘控制、鼠标接管检测
+3. **麦克风**：端侧语音输入
 
-授权后通常需要重启终端 / 重新运行 `./scripts/start.sh`。
+授权后请重启终端再运行 `./scripts/start.sh`。
 
 ### 使用示例
 
-1. 按 `⌥D`，在屏幕上圈住一个按钮，说：**「讲解一下我圈出来的这个按钮」**
-2. 说：**「打开计算器，然后帮我算 128 乘 37」**（多步任务）
-3. 执行中途说：**「不对，点左边那个」**（纠偏）；或说 **「停」**（急停）
-4. 说：**「打开设置」** 后改口 **「然后打开文本编辑」**（排队接续）
+- **语音讲解**：按 `⌥D` 圈住一个按钮，说「讲解一下我圈出来的这个按钮」
+- **定制卡片**：说「用红色背景白色文字的卡片给我讲解这个界面」
+- **教学软件**：说「教我怎么用这个界面，画个箭头指向主按钮并标注」
+- **多步任务**：说「打开计算器，然后帮我算 128 乘 37」
+- **执行中纠偏**：说「不对，点左边那个」；说「停」立即急停；说「然后打开文本编辑」排队
+- **文字与语音混用**：按 `⌥T` 输入「打开系统设置」，回车发送
+- **用户接管**：任务执行中直接移动鼠标，或点击顶部「■ 停止 Esc」
+- **敏感操作**：涉及删除/发送消息/支付/修改安全设置时，先弹卡片，说「确认」才执行
 
 ## 配置项（`.env`）
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `DEEPDIVE_API_BASE` | 空（必填） | OpenAI 兼容 base URL，通常以 `/v1` 结尾 |
-| `DEEPDIVE_API_KEY` | 空 | Bearer token；仅网关进程读取 |
-| `DEEPDIVE_MODEL` | `deepseek-v4-flash` | 模型名 |
+| `DEEPDIVE_API_KEY` | 空 | Bearer token，仅网关读取，不要提交到 Git |
+| `DEEPDIVE_MODEL` | `deepseek-v4-flash` | 模型名，如 `deepseek-v4.1-flash` |
+| `DEEPDIVE_GATEWAY_HOST` | `127.0.0.1` | 本地网关监听地址 |
 | `DEEPDIVE_GATEWAY_PORT` | `8151` | 本地网关端口 |
 | `DEEPDIVE_GATEWAY_URL` | `http://127.0.0.1:8151` | 客户端连接的网关地址 |
-| `DEEPDIVE_GATEWAY_TOKEN` | 空 | 可选，客户端/网关共享密钥 |
+| `DEEPDIVE_GATEWAY_TOKEN` | 空 | 可选，客户端与网关共享密钥 |
 | `DEEPDIVE_START_AWAKE` | `1` | 1 = 启动即监听；0 = 启动休眠 |
 | `DEEPDIVE_VOICE_REPLY` | `0` | 1 = 用 `say` 朗读回复（注意回声） |
-| `DEEPDIVE_TTS_VOICE` | 系统默认 | `say -v` 指定音色，如 `Tingting` |
-| `DEEPDIVE_VOICEPRINT` | `1` | 声纹锁开关；首次前 2 条指令自动校准 |
+| `DEEPDIVE_TTS_VOICE` | 系统默认 | `say -v` 音色，如 `Tingting` / `Eddy (中文（中国大陆）)` |
+| `DEEPDIVE_VOICEPRINT` | `1` | 声纹锁开关；首次 2 条真实指令自动校准 |
 | `DEEPDIVE_JPEG_QUALITY` | `72` | 截图 JPEG 质量 |
 | `DEEPDIVE_SHOW_STATUS` | `1` | 是否显示右下角状态胶囊 |
 | `DEEPDIVE_MAX_STEPS` | `10` | 单任务最大规划步数 |
 | `DEEPDIVE_MODELS_DIR` | `./models` | 端侧 ONNX 模型目录 |
+| `DEEPDIVE_HF_MIRROR` | `https://hf-mirror.com` | 模型下载镜像 |
 
 声纹档案保存在 `~/.deepdive/owner_voiceprint.npy`；删除该文件即可重新校准。
 
@@ -116,23 +168,27 @@ deepdive/
 ├── deepdive/
 │   ├── config.py          # .env / 环境变量配置
 │   ├── protocol.py        # PlanRequest / StepResult
-│   ├── prompts.py         # JSON schema + 系统提示词
-│   ├── planner.py         # DeepSeek 流式/结构化调用 + 兜底
-│   ├── server/app.py      # FastAPI 网关 (/api/health, /api/plan)
+│   ├── prompts.py         # JSON Schema + 系统提示词
+│   ├── planner.py         # DeepSeek 流式/结构化调用 + 颜色/讲解兜底
+│   ├── server/app.py      # FastAPI 网关（/api/health, /api/plan）
 │   └── client/
-│       ├── audio.py       # VAD + SenseVoice + CAM++ 声纹 + 采集
-│       ├── capture.py     # screencapture + 红笔合成
-│       ├── ax.py          # macOS Accessibility 控件树
-│       ├── executor.py    # Quartz CGEvent / AppKit 动作执行
-│       ├── overlay.py     # PySide6 悬浮层（红笔/卡片/状态）
-│       ├── hotkeys.py     # 全局快捷键 (pynput)
+│       ├── audio.py       # VAD + SenseVoice + CAM++ 声纹 + 双线程采集
+│       ├── capture.py     # screencapture + 红笔合成 + JPEG
+│       ├── ax.py          # macOS Accessibility 控件树 + 窗口上下文
+│       ├── executor.py    # Quartz CGEvent / AppKit 动作执行 + 合成事件标记
+│       ├── overlay.py     # 悬浮层：红笔 / draw / Callout / 状态 / 停止按钮 / 文字输入条
+│       ├── hotkeys.py     # 全局快捷键 + 鼠标接管监听 (pynput)
 │       └── app.py         # 全双工调度 + 托盘 + 主入口
 ├── scripts/
-│   ├── download_models.py # 下载端侧 ONNX 模型
+│   ├── download_models.py # 下载端侧 ONNX 模型（并行分片 + 断点续传）
 │   ├── start.sh           # 启动网关 + 客户端
-│   └── smoke_planner.py   # 真实模型冒烟测试（直连 / 走网关）
+│   ├── smoke_planner.py   # 真实模型冒烟（直连 / 走网关）
+│   └── smoke_audio.py     # 合成语音的 VAD→ASR→声纹冒烟
 ├── tests/test_core.py
-└── requirements.txt
+├── requirements.txt
+├── .env.example
+├── LICENSE
+└── README.md
 ```
 
 ## 自测
@@ -140,34 +196,26 @@ deepdive/
 ```bash
 .venv/bin/python -m pytest -q
 
-# 用真实模型冒烟（在 .env 配好 endpoint 后）
+# 真实模型冒烟（.env 配好后）
 .venv/bin/python scripts/smoke_planner.py --direct --text "讲解一下这个界面"
 .venv/bin/python scripts/smoke_planner.py --gateway http://127.0.0.1:8151 --text "打开计算器"
+
+# 端侧语音冒烟（用 macOS `say` 合成中文语音，不需要麦克风）
+.venv/bin/python scripts/smoke_audio.py --text "打开计算器"
 ```
-
-## 与 QwenDive 的差异
-
-| | QwenDive | DeepDive |
-|---|---|---|
-| 大脑 | 本地 Qwen4-35B-A3B-FP8（vLLM，2×4090） | DeepSeek-V4.1-Flash API（任意 OpenAI 兼容 endpoint） |
-| 平台 | Windows（UIA / SendInput / WASAPI） | macOS（Accessibility / Quartz CGEvent / CoreAudio） |
-| 屏幕流 | H.264 AUD over WSS | 本地 HTTP 按步发送 JPEG（本地回环，零公网视频流） |
-| 本地快捷动作 | `<20ms` Win32 本地捷径 | 暂未实现（可后续加 AppleScript / Shortcuts） |
-| 记忆 / 后台子任务 | SQLite 情景记忆 + PowerShell `bg_subtask` | 路线图（见下） |
 
 ## 已知限制 / 路线图
 
+- [ ] Windows 客户端适配（当前仅 macOS）
 - [ ] 多显示器支持（当前只覆盖主屏）
-- [ ] 本地零延迟快捷指令（音量、打开常见应用、滚动等）
-- [ ] 情景记忆（SQLite）与 `bg_subtask` 后台子任务
-- [ ] 打包 `.app` 与更完善的权限引导
-- [ ] Windows 适配层（保持 `client/` 平台接口可替换）
-- [ ] 若走远程模型，评估截图压缩（H.264 / WebP）与频率控制
+- [ ] 连续视频流式看屏（当前为每步新鲜帧 + AX 树）
+- [ ] 情景记忆（SQLite 历史回溯）与后台子任务
+- [ ] 打包 `.app` 与更完善的首次权限引导
+- [ ] 模型侧更细粒度的语音流式直连与更低首字延迟
 
 ## 致谢
 
-- 交互范式与端侧语音设计参考：[QwenDive (MIT)](https://github.com/SSS-Sunshine/QwenDive)
-- 端侧模型：[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) · [Silero VAD](https://github.com/snakers4/silero-vad) · SenseVoice · 3D-Speaker CAM++
+- 端侧模型与推理框架：[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) · [Silero VAD](https://github.com/snakers4/silero-vad) · SenseVoice · 3D-Speaker CAM++
 
 ## License
 
