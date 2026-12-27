@@ -1,0 +1,234 @@
+"""macOS Accessibility (AX) tree + frontmost window context.
+
+Gracefully degrades when Accessibility permission is not granted: the model
+still gets a screenshot, just without AX control hints.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from .capture import get_screen_size
+
+INTERACTIVE_ROLES = {
+    "AXButton",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXPopUpButton",
+    "AXMenuButton",
+    "AXSlider",
+    "AXIncrementor",
+    "AXLink",
+    "AXTab",
+    "AXCell",
+    "AXMenuItem",
+}
+
+MAX_VISITED = 260
+MAX_DEPTH = 8
+
+
+def is_trusted() -> bool:
+    try:
+        from ApplicationServices import AXIsProcessTrusted
+
+        return bool(AXIsProcessTrusted())
+    except Exception:
+        return False
+
+
+def _copy_attr(el: Any, attr: str) -> Any:
+    try:
+        from ApplicationServices import AXUIElementCopyAttributeValue
+
+        err, val = AXUIElementCopyAttributeValue(el, attr, None)
+        if err != 0 or val is None:
+            return None
+        return val
+    except Exception:
+        return None
+
+
+def _ax_value(val: Any, value_type: Any) -> Any:
+    if val is None:
+        return None
+    try:
+        from ApplicationServices import AXValueGetValue
+
+        res = AXValueGetValue(val, value_type, None)
+        if isinstance(res, tuple):
+            if len(res) == 2:
+                ok, out = res
+                return out if ok else None
+            return res[-1] if res and res[0] else None
+        return res
+    except Exception:
+        return None
+
+
+def _point_of(el: Any) -> tuple[float, float] | None:
+    try:
+        from ApplicationServices import kAXPositionAttribute, kAXValueCGPointType
+
+        val = _copy_attr(el, kAXPositionAttribute)
+        pt = _ax_value(val, kAXValueCGPointType)
+        if pt is None:
+            return None
+        return float(getattr(pt, "x", pt[0])), float(getattr(pt, "y", pt[1]))
+    except Exception:
+        return None
+
+
+def _size_of(el: Any) -> tuple[float, float] | None:
+    try:
+        from ApplicationServices import kAXSizeAttribute, kAXValueCGSizeType
+
+        val = _copy_attr(el, kAXSizeAttribute)
+        sz = _ax_value(val, kAXValueCGSizeType)
+        if sz is None:
+            return None
+        return float(getattr(sz, "width", sz[0])), float(getattr(sz, "height", sz[1]))
+    except Exception:
+        return None
+
+
+def frontmost_app() -> dict[str, Any]:
+    """Return {'app', 'pid', 'bundle_id'} of the frontmost application."""
+    try:
+        from AppKit import NSWorkspace
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return {"app": "", "pid": 0, "bundle_id": ""}
+        return {
+            "app": str(app.localizedName() or ""),
+            "pid": int(app.processIdentifier()),
+            "bundle_id": str(app.bundleIdentifier() or ""),
+        }
+    except Exception:
+        return {"app": "", "pid": 0, "bundle_id": ""}
+
+
+def _window_title(pid: int) -> str:
+    try:
+        from ApplicationServices import AXUIElementCreateApplication, kAXTitleAttribute, kAXWindowsAttribute
+
+        el = AXUIElementCreateApplication(pid)
+        wins = _copy_attr(el, kAXWindowsAttribute)
+        if wins and len(wins) > 0:
+            title = _copy_attr(wins[0], kAXTitleAttribute)
+            if title:
+                return str(title)[:80]
+    except Exception:
+        pass
+    return ""
+
+
+def list_open_windows(front_pid: int = 0) -> list[str]:
+    """Format: ``App | WindowTitle`` for running regular apps (up to 8)."""
+    out: list[str] = []
+    try:
+        from AppKit import NSWorkspace
+
+        apps = NSWorkspace.sharedWorkspace().runningApplications()
+        for app in apps:
+            try:
+                if int(app.activationPolicy()) != 0:  # NSApplicationActivationPolicyRegular
+                    continue
+                name = str(app.localizedName() or "").strip()
+                if not name:
+                    continue
+                pid = int(app.processIdentifier())
+                title = _window_title(pid) if (pid == front_pid or len(out) < 4) else ""
+                out.append(f"{name} | {title}" if title else name)
+                if len(out) >= 8:
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def extract_controls(pid: int, screen_w: int, screen_h: int, max_controls: int = 28) -> list[dict[str, Any]]:
+    """BFS the application's AX tree and return interactive controls with coords."""
+    if pid <= 0 or not is_trusted():
+        return []
+    try:
+        from ApplicationServices import (
+            AXUIElementCreateApplication,
+            kAXChildrenAttribute,
+            kAXDescriptionAttribute,
+            kAXRoleAttribute,
+            kAXTitleAttribute,
+            kAXValueAttribute,
+        )
+    except Exception:
+        return []
+
+    controls: list[dict[str, Any]] = []
+    try:
+        root = AXUIElementCreateApplication(pid)
+        queue: list[tuple[Any, int]] = [(root, 0)]
+        visited = 0
+        while queue and visited < MAX_VISITED and len(controls) < max_controls:
+            el, depth = queue.pop(0)
+            visited += 1
+            try:
+                role = _copy_attr(el, kAXRoleAttribute) or ""
+                role = str(role)
+                if role in INTERACTIVE_ROLES:
+                    title = _copy_attr(el, kAXTitleAttribute) or _copy_attr(el, kAXDescriptionAttribute) or ""
+                    title = str(title).strip()
+                    if not title:
+                        value = _copy_attr(el, kAXValueAttribute)
+                        if isinstance(value, str):
+                            title = value.strip()
+                    pos = _point_of(el)
+                    size = _size_of(el)
+                    if title and pos is not None and size is not None:
+                        cx = pos[0] + size[0] / 2.0
+                        cy = pos[1] + size[1] / 2.0
+                        if 0 <= cx <= screen_w and 0 <= cy <= screen_h:
+                            controls.append(
+                                {
+                                    "id": len(controls) + 1,
+                                    "role": role,
+                                    "title": title[:24],
+                                    "x": int(round(max(0.0, min(1000.0, cx / screen_w * 1000.0)))),
+                                    "y": int(round(max(0.0, min(1000.0, cy / screen_h * 1000.0)))),
+                                }
+                            )
+                if depth < MAX_DEPTH:
+                    children = _copy_attr(el, kAXChildrenAttribute)
+                    if children:
+                        for ch in list(children)[:60]:
+                            queue.append((ch, depth + 1))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return controls
+
+
+def collect_context(mode: str = "control") -> dict[str, Any]:
+    """Collect everything the planner needs about the current screen."""
+    screen_w, screen_h = get_screen_size()
+    info = frontmost_app()
+    pid = int(info.get("pid", 0))
+    title = _window_title(pid) if pid > 0 else ""
+    controls = extract_controls(pid, screen_w, screen_h) if pid > 0 else []
+    windows = list_open_windows(pid)
+    return {
+        "screen_w": screen_w,
+        "screen_h": screen_h,
+        "foreground_app": info.get("app", ""),
+        "foreground_title": title,
+        "open_windows": windows,
+        "ax_controls": controls,
+        "mode": mode,
+        "platform": "macos",
+    }
