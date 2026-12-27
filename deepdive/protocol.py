@@ -28,6 +28,7 @@ class PlanRequest(BaseModel):
     goal_completed: list[str] = Field(default_factory=list)
     live_steering: list[str] = Field(default_factory=list)
     addressee_hint: str = ""  # "" | "force" | "uncertain"
+    addressee_ctx: dict[str, Any] = Field(default_factory=dict)
     user_drew_ink: bool = False
     stuck_hint: str = ""
 

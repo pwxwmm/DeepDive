@@ -140,12 +140,26 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
             if f in a:
                 a[f] = max(-5000, min(5000, int(a[f])))
         if "duration_ms" in a:
-            a["duration_ms"] = max(1, min(5000, int(a["duration_ms"])))
+            if act in ("callout", "annotate", "draw"):
+                a["duration_ms"] = max(0, min(60000, int(a["duration_ms"])))
+            else:
+                a["duration_ms"] = max(1, min(5000, int(a["duration_ms"])))
         if "ms" in a:
             a["ms"] = max(0, min(16000, int(a["ms"])))
         for f in _BOOL_FIELDS:
             if f in a:
                 a[f] = bool(a[f])
+        for f in ("color", "bg_color", "fg_color"):
+            if f in a:
+                val = str(a[f] or "").strip()
+                a[f] = val if re.fullmatch(r"#[0-9a-fA-F]{6}", val) else ""
+                if not a[f]:
+                    a.pop(f, None)
+        if "shape" in a:
+            shape = str(a["shape"] or "").strip().lower()
+            if shape not in ("line", "arrow", "circle", "rect", "text", "highlight"):
+                shape = "arrow"
+            a["shape"] = shape
         if "keys" in a:
             if isinstance(a["keys"], str):
                 a["keys"] = [k.strip() for k in a["keys"].split("+") if k.strip()]
@@ -214,6 +228,82 @@ def normalize_step(raw: dict[str, Any]) -> StepResult:
         deduped.append(a)
     step.actions = deduped
     return step
+
+
+_COLOR_WORDS: tuple[tuple[str, str], ...] = (
+    ("红色", "#ff3b30"), ("红", "#ff3b30"),
+    ("蓝色", "#0a84ff"), ("蓝", "#0a84ff"),
+    ("绿色", "#34c759"), ("绿", "#34c759"),
+    ("黄色", "#ffd60a"), ("黄", "#ffd60a"),
+    ("紫色", "#af52de"), ("紫", "#af52de"),
+    ("橙色", "#ff9500"), ("橙", "#ff9500"),
+    ("粉色", "#ff375f"), ("粉", "#ff375f"),
+    ("灰色", "#8e8e93"), ("灰", "#8e8e93"),
+    ("黑色", "#181920"), ("黑", "#181920"),
+    ("白色", "#ffffff"), ("白", "#ffffff"),
+)
+
+
+def _luminance(hex_color: str) -> float:
+    try:
+        s = hex_color.lstrip("#")
+        r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    except Exception:
+        return 0.0
+
+
+_COLOR_PATTERN = "|".join(re.escape(w) for w, _ in sorted(_COLOR_WORDS, key=lambda x: -len(x[0])))
+_COLOR_HEX = dict(_COLOR_WORDS)
+
+
+def detect_color_request(text: str) -> tuple[str | None, str | None]:
+    """Detect 'red background' / 'white text' style requests -> (bg, fg)."""
+    t = text or ""
+    bg: str | None = None
+    fg: str | None = None
+    for m in re.finditer(_COLOR_PATTERN, t):
+        hexv = _COLOR_HEX.get(m.group(0))
+        if not hexv:
+            continue
+        after = t[m.end() : m.end() + 4]
+        before = t[max(0, m.start() - 4) : m.start()]
+        is_bg = any(k in after for k in ("背景", "底色", "卡片")) or any(k in before for k in ("背景", "底色"))
+        is_fg = any(k in after for k in ("文字", "字体", "字")) or any(k in before for k in ("文字", "字体"))
+        if is_bg and bg is None:
+            bg = hexv
+        elif is_fg and fg is None:
+            fg = hexv
+    if bg is None and fg is None:
+        # e.g. "用红色卡片" where the role word is farther away
+        if any(k in t for k in ("卡片", "背景", "底色")):
+            m = re.search(_COLOR_PATTERN, t)
+            if m:
+                bg = _COLOR_HEX.get(m.group(0))
+        elif any(k in t for k in ("文字", "字体")):
+            m = re.search(_COLOR_PATTERN, t)
+            if m:
+                fg = _COLOR_HEX.get(m.group(0))
+    return bg, fg
+
+
+def apply_style_request(user_text: str, step: StepResult) -> None:
+    """Honor explicit card color requests even if the model forgot the fields."""
+    bg, fg = detect_color_request(user_text)
+    if not bg and not fg:
+        return
+    for a in step.actions:
+        if a.get("act") != "callout":
+            continue
+        if bg and not a.get("bg_color"):
+            a["bg_color"] = bg
+        if fg and not a.get("fg_color"):
+            a["fg_color"] = fg
+        if a.get("bg_color") and not a.get("fg_color"):
+            a["fg_color"] = "#111111" if _luminance(a["bg_color"]) > 0.62 else "#ffffff"
+        if a.get("fg_color") and not a.get("bg_color"):
+            if _luminance(a["fg_color"]) < 0.5:
+                a["bg_color"] = "#ffffff"
 
 
 def _variants(stream: bool, max_tokens: int, schema: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -348,6 +438,7 @@ def plan_step(req: PlanRequest) -> StepResult:
                 raw = _sync_stream_once(client, url, headers, variant, timeout)
                 step = normalize_step(raw)
                 _ensure_explanation_sync(client, url, headers, req, step)
+                apply_style_request(req.user_text, step)
                 return step
             except _HTTPStatusError as e:
                 last_err = e
@@ -486,6 +577,7 @@ async def plan_step_async(req: PlanRequest) -> StepResult:
                 raw = await _async_stream_once(client, url, headers, variant, timeout)
                 step = normalize_step(raw)
                 await _ensure_explanation_async(client, url, headers, req, step)
+                apply_style_request(req.user_text, step)
                 return step
             except _HTTPStatusError as e:
                 last_err = e

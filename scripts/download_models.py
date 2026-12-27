@@ -102,7 +102,24 @@ def _download_file(url: str, dst: Path, connections: int = 8) -> None:
 
     def worker(job: tuple[int, int, int, Path]) -> None:
         _i, s, e, part = job
-        _curl(url, part, extra=["-r", f"{s}-{e}"], timeout=1800)
+        expected = e - s + 1
+        have = part.stat().st_size if part.exists() else 0
+        if have == expected:
+            return
+        if have > expected:
+            part.unlink(missing_ok=True)
+            have = 0
+        if have > 0:
+            # Resume a partial chunk from where it stopped.
+            rem = part.with_suffix(part.suffix + ".rem")
+            _curl(url, rem, extra=["-r", f"{s + have}-{e}"], timeout=900)
+            with open(part, "ab") as out_f, open(rem, "rb") as in_f:
+                shutil.copyfileobj(in_f, out_f, 1024 * 1024)
+            rem.unlink(missing_ok=True)
+            if part.stat().st_size != expected:
+                raise RuntimeError(f"resume size mismatch for {part.name}")
+            return
+        _curl(url, part, extra=["-r", f"{s}-{e}"], timeout=900)
 
     with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
         futures = [ex.submit(worker, j) for j in jobs]

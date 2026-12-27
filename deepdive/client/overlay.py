@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Any
 
-from PySide6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -17,7 +17,7 @@ from PySide6.QtGui import (
     QPen,
     QPolygonF,
 )
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
 
 class InkState:
@@ -54,10 +54,15 @@ class OverlayBridge(QObject):
     status_changed = Signal(str)
     callout_requested = Signal(dict)
     annotation_requested = Signal(dict)
+    drawing_requested = Signal(dict)
     clear_annotations_requested = Signal()
     pen_mode_changed = Signal(bool)
+    busy_changed = Signal(bool)
     hide_requested = Signal(object)
     show_requested = Signal(object)
+    stop_requested = Signal()
+    text_submitted = Signal(str)
+    text_input_requested = Signal()
     toggle_awake_requested = Signal()
     toggle_pen_requested = Signal()
     clear_requested = Signal()
@@ -71,6 +76,21 @@ class OverlayBridge(QObject):
 
     def show_annotation(self, data: dict[str, Any]) -> None:
         self.annotation_requested.emit(dict(data))
+
+    def show_drawing(self, data: dict[str, Any]) -> None:
+        self.drawing_requested.emit(dict(data))
+
+    def set_busy(self, busy: bool) -> None:
+        self.busy_changed.emit(bool(busy))
+
+    def request_stop(self) -> None:
+        self.stop_requested.emit()
+
+    def emit_text(self, text: str) -> None:
+        self.text_submitted.emit(text)
+
+    def request_text_input(self) -> None:
+        self.text_input_requested.emit()
 
     def clear_annotations(self) -> None:
         self.clear_annotations_requested.emit()
@@ -111,6 +131,7 @@ class OverlayWindow(QWidget):
         self._status_key = "listening"
         self._callouts: list[dict[str, Any]] = []
         self._annotations: list[dict[str, Any]] = []
+        self._drawings: list[dict[str, Any]] = []
         self._current_stroke: list[tuple[float, float]] = []
         self._dragging = False
 
@@ -134,6 +155,7 @@ class OverlayWindow(QWidget):
         bridge.status_changed.connect(self._on_status)
         bridge.callout_requested.connect(self._on_callout)
         bridge.annotation_requested.connect(self._on_annotation)
+        bridge.drawing_requested.connect(self._on_drawing)
         bridge.clear_annotations_requested.connect(self._on_clear)
         bridge.pen_mode_changed.connect(self._on_pen_mode)
         bridge.hide_requested.connect(self._on_hide)
@@ -167,23 +189,42 @@ class OverlayWindow(QWidget):
         self._status_key = key
         self.update()
 
+    @staticmethod
+    def _expiry(data: dict[str, Any], default_ms: int) -> float:
+        dur = data.get("duration_ms", default_ms)
+        try:
+            dur_ms = int(dur if dur is not None else default_ms)
+        except Exception:
+            dur_ms = default_ms
+        if dur_ms <= 0:
+            return float("inf")
+        return time.monotonic() + max(800, dur_ms) / 1000.0
+
     def _on_callout(self, data: dict[str, Any]) -> None:
         d = dict(data)
-        d["_expires"] = time.monotonic() + max(1000, int(d.get("duration_ms", 12000))) / 1000.0
+        d["_expires"] = self._expiry(d, 12000)
         self._callouts.append(d)
         self._callouts = self._callouts[-4:]
         self.update()
 
     def _on_annotation(self, data: dict[str, Any]) -> None:
         d = dict(data)
-        d["_expires"] = time.monotonic() + 12000.0
+        d["_expires"] = self._expiry(d, 12000)
         self._annotations.append(d)
         self._annotations = self._annotations[-10:]
+        self.update()
+
+    def _on_drawing(self, data: dict[str, Any]) -> None:
+        d = dict(data)
+        d["_expires"] = self._expiry(d, 12000)
+        self._drawings.append(d)
+        self._drawings = self._drawings[-16:]
         self.update()
 
     def _on_clear(self) -> None:
         self._callouts.clear()
         self._annotations.clear()
+        self._drawings.clear()
         self._current_stroke.clear()
         self.ink_state.clear()
         self.update()
@@ -210,19 +251,21 @@ class OverlayWindow(QWidget):
     def _on_hide(self, evt: threading.Event) -> None:
         self.hide()
         QApplication.processEvents()
-        evt.set()
+        # Small delay lets sibling windows (stop button) hide before the capture.
+        QTimer.singleShot(20, evt.set)
 
     def _on_show(self, evt: threading.Event) -> None:
         self.show()
         QApplication.processEvents()
-        evt.set()
+        QTimer.singleShot(15, evt.set)
 
     def _prune(self) -> None:
         now = time.monotonic()
-        before = len(self._callouts) + len(self._annotations)
+        before = len(self._callouts) + len(self._annotations) + len(self._drawings)
         self._callouts = [c for c in self._callouts if c.get("_expires", 0) > now]
         self._annotations = [a for a in self._annotations if a.get("_expires", 0) > now]
-        if len(self._callouts) + len(self._annotations) != before:
+        self._drawings = [d for d in self._drawings if d.get("_expires", 0) > now]
+        if len(self._callouts) + len(self._annotations) + len(self._drawings) != before:
             self.update()
 
     # -- macOS capture exclusion ------------------------------------------
@@ -304,20 +347,35 @@ class OverlayWindow(QWidget):
             if len(pts) >= 2:
                 painter.drawPolyline(QPolygonF(pts))
 
-        # 2) callouts
+        # 2) drawings (arrows / shapes / text visuals)
+        for d in self._drawings:
+            self._paint_drawing(painter, d)
+
+        # 3) callouts
         for c in self._callouts:
             self._paint_callout(painter, c)
 
-        # 3) annotations (small labels)
+        # 4) annotations (small labels)
         for a in self._annotations:
             self._paint_annotation(painter, a)
 
-        # 4) status pill / pen hint
+        # 5) status pill / pen hint
         if self._pen_mode:
             self._paint_hint(painter, "圈选模式：按住拖动画红圈 · Esc 清除退出")
         elif self.show_status:
             self._paint_status(painter)
         painter.end()
+
+    @staticmethod
+    def _parse_color(value: Any, default: QColor, alpha: int = 236) -> QColor:
+        if isinstance(value, str):
+            s = value.strip()
+            if len(s) == 7 and s.startswith("#"):
+                col = QColor(s)
+                if col.isValid():
+                    col.setAlpha(alpha)
+                    return col
+        return default
 
     def _paint_callout(self, painter: QPainter, c: dict[str, Any]) -> None:
         w, h = self.width(), self.height()
@@ -326,6 +384,9 @@ class OverlayWindow(QWidget):
         title = str(c.get("title") or "DeepDive 讲解")
         text = str(c.get("text") or "")
         circle = bool(c.get("circle", True))
+        bg_color = self._parse_color(c.get("bg_color"), QColor(24, 25, 32, 236), 236)
+        fg_color = self._parse_color(c.get("fg_color"), QColor(255, 255, 255, 255), 255)
+        fg_soft = QColor(fg_color.red(), fg_color.green(), fg_color.blue(), 235)
 
         if circle:
             pen = QPen(QColor(255, 110, 90, 235), 3.2)
@@ -379,17 +440,74 @@ class OverlayWindow(QWidget):
 
         # card
         painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 236)))
+        painter.setBrush(QBrush(bg_color))
         painter.drawRoundedRect(card_rect, 14.0, 14.0)
 
-        painter.setPen(QColor(255, 255, 255))
+        painter.setPen(fg_color)
         painter.setFont(title_font)
         painter.drawText(QRectF(cx + pad, cy + pad - 2, card_w - pad * 2, title_h), Qt.AlignLeft | Qt.AlignVCenter, title)
 
-        painter.setPen(QColor(232, 234, 240))
+        painter.setPen(fg_soft)
         painter.setFont(body_font)
         body_rect = QRectF(cx + pad, cy + pad + title_h + 4.0, card_w - pad * 2, body_h)
         painter.drawText(body_rect, Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop, text)
+
+    def _paint_drawing(self, painter: QPainter, d: dict[str, Any]) -> None:
+        w, h = self.width(), self.height()
+        x = float(d.get("x", 500)) / 1000.0 * w
+        y = float(d.get("y", 500)) / 1000.0 * h
+        has_end = ("x2" in d) and ("y2" in d)
+        if has_end:
+            ex = float(d.get("x2", 500)) / 1000.0 * w
+            ey = float(d.get("y2", 500)) / 1000.0 * h
+        else:
+            ex, ey = x + 70.0, y + 40.0
+        shape = str(d.get("shape") or "arrow").lower()
+        color = self._parse_color(d.get("color"), QColor(255, 59, 48, 235), 235)
+        pen = QPen(color, 4.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        if shape in ("line", "arrow"):
+            painter.drawLine(QPointF(x, y), QPointF(ex, ey))
+            if shape == "arrow":
+                ang = math.atan2(ey - y, ex - x)
+                size = 12.0
+                p1 = QPointF(ex - size * math.cos(ang - 0.45), ey - size * math.sin(ang - 0.45))
+                p2 = QPointF(ex - size * math.cos(ang + 0.45), ey - size * math.sin(ang + 0.45))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(color))
+                painter.drawPolygon(QPolygonF([QPointF(ex, ey), p1, p2]))
+        elif shape == "circle":
+            if has_end:
+                rect = QRectF(min(x, ex), min(y, ey), abs(ex - x), abs(ey - y))
+            else:
+                rect = QRectF(x - 44.0, y - 44.0, 88.0, 88.0)
+            painter.drawEllipse(rect)
+        elif shape == "rect":
+            rect = QRectF(min(x, ex), min(y, ey), max(24.0, abs(ex - x)), max(24.0, abs(ey - y)))
+            painter.drawRoundedRect(rect, 8.0, 8.0)
+        elif shape == "highlight":
+            rect = QRectF(min(x, ex), min(y, ey), max(24.0, abs(ex - x)), max(18.0, abs(ey - y)))
+            hi = QColor(color.red(), color.green(), color.blue(), 70)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(hi))
+            painter.drawRoundedRect(rect, 6.0, 6.0)
+        elif shape == "text":
+            label = str(d.get("text") or d.get("label") or "")
+            if label:
+                font = QFont("PingFang SC", 13)
+                font.setBold(True)
+                painter.setFont(font)
+                fm = QFontMetrics(font)
+                tw = fm.horizontalAdvance(label) + 20
+                th = fm.height() + 12
+                rect = QRectF(x, y, tw, th)
+                painter.setPen(QPen(color, 1.6))
+                painter.setBrush(QBrush(QColor(24, 25, 32, 235)))
+                painter.drawRoundedRect(rect, 9.0, 9.0)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(rect, Qt.AlignCenter, label)
 
     def _paint_annotation(self, painter: QPainter, a: dict[str, Any]) -> None:
         w, h = self.width(), self.height()
@@ -447,3 +565,153 @@ class OverlayWindow(QWidget):
         painter.drawEllipse(QPointF(rect.x() + 14.0, rect.center().y()), 4.0, 4.0)
         painter.setPen(QColor(235, 236, 242))
         painter.drawText(QRectF(rect.x() + 24.0, rect.y(), tw - 28.0, th), Qt.AlignVCenter | Qt.AlignLeft, text)
+
+
+class StopButtonWindow(QWidget):
+    """Small clickable on-screen Stop pill shown while DeepDive is working."""
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._busy = False
+        self._ns_win: Any = None
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFixedSize(118, 36)
+        self.setCursor(Qt.PointingHandCursor)
+        self.hide()
+        bridge.busy_changed.connect(self.set_busy)
+        bridge.hide_requested.connect(self._on_hide)
+        bridge.show_requested.connect(self._on_show)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        if self._busy:
+            screen = QApplication.primaryScreen()
+            geo = screen.geometry() if screen is not None else None
+            if geo is not None:
+                self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 12)
+            self.show()
+            self.raise_()
+        else:
+            self.hide()
+        self.update()
+
+    def _on_hide(self, evt: threading.Event) -> None:
+        self.hide()
+
+    def _on_show(self, evt: threading.Event) -> None:
+        if self._busy:
+            self.show()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        try:
+            if QApplication.platformName() != "cocoa":
+                return
+            import objc
+            from ctypes import c_void_p
+
+            view = objc.objc_object(c_void_p=c_void_p(int(self.winId())))
+            ns_win = view.window() if view is not None else None
+            if ns_win is not None:
+                self._ns_win = ns_win
+                ns_win.setSharingType_(0)
+                ns_win.setIgnoresMouseEvents_(False)
+        except Exception:
+            self._ns_win = None
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.LeftButton:
+            self.bridge.stop_requested.emit()
+
+    def paintEvent(self, event: Any) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(QColor(255, 255, 255, 54), 1.0))
+        painter.setBrush(QBrush(QColor(24, 25, 32, 236)))
+        painter.drawRoundedRect(rect, 18.0, 18.0)
+        # red stop square
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(255, 69, 58)))
+        painter.drawRoundedRect(QRectF(16.0, 12.0, 12.0, 12.0), 3.0, 3.0)
+        font = QFont("PingFang SC", 12)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(QRectF(36.0, 0.0, 76.0, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "停止  Esc")
+        painter.end()
+
+
+class TextInputWindow(QWidget):
+    """Skydive-style mixed input: type instructions and press Enter."""
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._ns_win: Any = None
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedSize(660, 58)
+        self._edit = QLineEdit(self)
+        self._edit.setPlaceholderText("输入指令给 DeepDive · Enter 发送 · Esc 取消")
+        self._edit.setStyleSheet(
+            "QLineEdit { background: rgba(20, 22, 30, 240); color: #ffffff; "
+            "border: 1px solid rgba(255, 255, 255, 80); border-radius: 16px; "
+            "padding: 8px 16px; font-size: 15px; }"
+        )
+        self._edit.setGeometry(4, 4, 652, 50)
+        self._edit.installEventFilter(self)
+        bridge.text_input_requested.connect(self.show_input)
+        self.hide()
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if obj is self._edit and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Escape:
+                self.hide()
+                return True
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                text = self._edit.text().strip()
+                self.hide()
+                if text:
+                    self._edit.clear()
+                    self.bridge.text_submitted.emit(text)
+                return True
+        return super().eventFilter(obj, event)
+
+    def show_input(self) -> None:
+        screen = QApplication.primaryScreen()
+        geo = screen.geometry() if screen is not None else None
+        if geo is not None:
+            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 72)
+        self.show()
+        self.raise_()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+        self.activateWindow()
+        self._edit.setFocus(Qt.OtherFocusReason)
+        self._edit.selectAll()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        try:
+            if QApplication.platformName() != "cocoa":
+                return
+            import objc
+            from ctypes import c_void_p
+
+            view = objc.objc_object(c_void_p=c_void_p(int(self.winId())))
+            ns_win = view.window() if view is not None else None
+            if ns_win is not None:
+                self._ns_win = ns_win
+                ns_win.setSharingType_(0)
+        except Exception:
+            pass

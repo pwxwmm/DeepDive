@@ -115,15 +115,25 @@ class MacExecutor:
         self,
         on_callout: Callable[[dict[str, Any]], None] | None = None,
         on_annotate: Callable[[dict[str, Any]], None] | None = None,
+        on_draw: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.on_callout = on_callout
         self.on_annotate = on_annotate
+        self.on_draw = on_draw
         self.abort_event = threading.Event()
         self._held_keys: set[int] = set()
         self._held_buttons: set[str] = set()
         self._src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState) if _QUARTZ_OK else None
         self.screen_w = 1440
         self.screen_h = 900
+        self._last_synthetic_mouse_ts = 0.0
+
+    def recent_synthetic(self, age: float = 0.25) -> bool:
+        """True if we posted synthetic mouse events very recently."""
+        return (time.monotonic() - self._last_synthetic_mouse_ts) < age
+
+    def _mark_synthetic_mouse(self) -> None:
+        self._last_synthetic_mouse_ts = time.monotonic()
 
     # -- lifecycle ---------------------------------------------------------
     def reset_abort(self) -> None:
@@ -165,6 +175,7 @@ class MacExecutor:
     def _mouse_event(self, ev_type: int, x: int, y: int, button: int) -> None:
         if not _QUARTZ_OK:
             return
+        self._mark_synthetic_mouse()
         ev = CGEventCreateMouseEvent(self._src, ev_type, (x, y), button)
         self._post(ev)
 
@@ -183,6 +194,7 @@ class MacExecutor:
         b = kCGMouseButtonRight if button == "right" else kCGMouseButtonLeft
         down_t = kCGEventRightMouseDown if button == "right" else kCGEventLeftMouseDown
         up_t = kCGEventRightMouseUp if button == "right" else kCGEventLeftMouseUp
+        self._mark_synthetic_mouse()
         try:
             CGWarpMouseCursorPosition((x, y))
         except Exception:
@@ -205,6 +217,7 @@ class MacExecutor:
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 400) -> None:
         if not _QUARTZ_OK:
             return
+        self._mark_synthetic_mouse()
         try:
             CGWarpMouseCursorPosition((x1, y1))
         except Exception:
@@ -220,6 +233,7 @@ class MacExecutor:
             px = int(x1 + (x2 - x1) * t)
             py = int(y1 + (y2 - y1) * t)
             ev = CGEventCreateMouseEvent(self._src, kCGEventLeftMouseDragged, (px, py), kCGMouseButtonLeft)
+            self._mark_synthetic_mouse()
             self._post(ev)
             time.sleep(max(0.005, duration_ms / 1000.0 / steps))
         up = CGEventCreateMouseEvent(self._src, kCGEventLeftMouseUp, (x2, y2), kCGMouseButtonLeft)
@@ -228,6 +242,7 @@ class MacExecutor:
     def scroll(self, x: int | None, y: int | None, dy: int) -> None:
         if not _QUARTZ_OK:
             return
+        self._mark_synthetic_mouse()
         if x is not None and y is not None:
             try:
                 CGWarpMouseCursorPosition((x, y))
@@ -241,6 +256,7 @@ class MacExecutor:
     def move_relative(self, dx: int, dy: int, duration_ms: int = 250) -> None:
         if not _QUARTZ_OK:
             return
+        self._mark_synthetic_mouse()
         try:
             loc = CGEventGetLocation(CGEventCreate(None))
             sx, sy = float(loc.x), float(loc.y)
@@ -255,6 +271,7 @@ class MacExecutor:
             t = i / steps
             px, py = int(sx + (tx - sx) * t), int(sy + (ty - sy) * t)
             ev = CGEventCreateMouseEvent(self._src, kCGEventMouseMoved, (px, py), kCGMouseButtonLeft)
+            self._mark_synthetic_mouse()
             self._post(ev)
             time.sleep(max(0.005, duration_ms / 1000.0 / steps))
 
@@ -485,6 +502,9 @@ class MacExecutor:
                 elif act == "callout":
                     if self.on_callout is not None:
                         self.on_callout(dict(a))
+                elif act == "draw":
+                    if self.on_draw is not None:
+                        self.on_draw(dict(a))
                 else:
                     ok = False
                     err = f"unknown action {act}"

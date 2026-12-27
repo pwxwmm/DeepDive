@@ -151,6 +151,74 @@ def test_callout_dedupe():
     assert len(callouts) == 2
 
 
+def test_draw_and_callout_style_normalization():
+    raw = {
+        "addressed": True,
+        "done": True,
+        "sensitive": False,
+        "speak": "",
+        "explanation": "",
+        "actions": [
+            {"act": "draw", "shape": "ARROW", "x": 100, "y": 200, "x2": 300, "y2": 400, "color": "#ff3b30", "duration_ms": 999999},
+            {"act": "draw", "shape": "not-a-shape", "x": 10, "y": 10, "color": "red"},
+            {"act": "callout", "x": 500, "y": 500, "text": "x" * 80, "bg_color": "#ff0000", "fg_color": "bad", "duration_ms": 0},
+        ],
+    }
+    step = normalize_step(raw)
+    a0, a1, a2 = step.actions
+    assert a0["shape"] == "arrow" and a0["color"] == "#ff3b30" and a0["duration_ms"] == 60000
+    assert a1["shape"] == "arrow" and "color" not in a1
+    assert a2["bg_color"] == "#ff0000" and "fg_color" not in a2 and a2["duration_ms"] == 0
+
+
+def test_style_request_detection_and_application():
+    from deepdive.planner import apply_style_request, detect_color_request
+
+    assert detect_color_request("用红色背景白色文字的卡片讲解") == ("#ff3b30", "#ffffff")
+    assert detect_color_request("讲解一下这个界面") == (None, None)
+    step = normalize_step(
+        {
+            "addressed": True, "done": True, "sensitive": False, "speak": "",
+            "explanation": "",
+            "actions": [{"act": "callout", "x": 500, "y": 400, "text": "这是一段足够长的讲解内容，用来测试样式注入。"}],
+        }
+    )
+    apply_style_request("用红色背景白色文字的卡片讲解", step)
+    c = step.actions[0]
+    assert c["bg_color"] == "#ff3b30" and c["fg_color"] == "#ffffff"
+    # automatic contrast when only background is requested
+    step2 = normalize_step(
+        {
+            "addressed": True, "done": True, "sensitive": False, "speak": "",
+            "actions": [{"act": "callout", "x": 100, "y": 100, "text": "讲解内容" * 20}],
+        }
+    )
+    apply_style_request("用黄色背景的卡片", step2)
+    assert step2.actions[0]["bg_color"] == "#ffd60a"
+    assert step2.actions[0]["fg_color"] == "#111111"
+
+
+def test_prompt_includes_addressee_context():
+    req = _req("帮我打开计算器", mode="control")
+    req.addressee_hint = "uncertain"
+    req.addressee_ctx = {"voiceprint_zone": "uncertain", "recent_turn": False, "in_call_app": True, "last_ai_age_s": 30.0}
+    msgs = build_plan_messages(req)
+    text = msgs[1]["content"][1]["text"]
+    assert "ADDRESSEE_HINT:uncertain" in text
+    assert "CONV:" in text and "in_call_app" in text
+    assert "MODE: LIVE CONTROL" in msgs[0]["content"]
+
+
+def test_addressee_helpers():
+    from deepdive.client.app import is_filler_text, looks_like_command
+
+    assert is_filler_text("嗯")
+    assert is_filler_text("好的")
+    assert not is_filler_text("打开计算器")
+    assert looks_like_command("帮我点一下这个按钮")
+    assert not looks_like_command("这个项目挺有意思的")
+
+
 def test_full_duplex_text_helpers():
     from deepdive.client.app import is_confirm_text, is_steer_text, is_stop_text
 

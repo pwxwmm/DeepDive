@@ -17,13 +17,13 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ..config import CONFIG
-from ..prompts import is_annotate_only, is_explain_request, should_use_planning_mode
+from ..prompts import is_annotate_only
 from .audio import AudioEngine, Transcript
-from .ax import collect_context, is_trusted
+from .ax import collect_context, frontmost_app, is_trusted, list_open_windows
 from .capture import capture_jpeg, get_screen_size
 from .executor import MacExecutor
-from .hotkeys import GlobalHotkeys
-from .overlay import InkState, OverlayBridge, OverlayWindow
+from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
+from .overlay import InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
 
 log = logging.getLogger("deepdive.client")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,10 +34,40 @@ STEER_CUES = (
     "重新", "应该", "回到", "别打开", "不用了",
 )
 CONFIRM_WORDS = ("确认", "继续", "可以", "好的", "执行", "同意", "确定", "确认执行")
+FILLER_WORDS = {
+    "嗯", "啊", "哦", "噢", "好", "好的", "可以", "行", "对", "是的", "谢谢", "ok", "okay", "嗯嗯",
+}
+COMMAND_HINTS = (
+    "打开", "关闭", "点击", "点一下", "点开", "双击", "输入", "搜索", "帮我", "请", "把", "切到",
+    "切换", "滚动", "拖动", "复制", "粘贴", "保存", "最小化", "最大化", "播放", "暂停", "继续",
+    "讲解", "解释", "总结", "介绍", "这是什么", "什么意思", "圈", "标注", "停", "不对", "改成",
+    "不是", "换一个", "点错了", "重新", "确认", "开始", "打开一下", "写", "删", "发", "新建",
+)
+CALL_APP_HINTS = ("zoom", "meeting", "会议", "teams", "facetime", "discord", "lark", "飞书", "通话", "语音通话")
 
 
 def _squash(text: str) -> str:
     return re.sub(r"[\s，。,.!！?？~、：:；;\"'“”‘’]", "", (text or "").lower())
+
+
+def looks_like_command(text: str) -> bool:
+    s = (text or "").lower()
+    return any(k in s for k in COMMAND_HINTS)
+
+
+def is_filler_text(text: str) -> bool:
+    s = _squash(text)
+    return len(s) <= 4 and (s in FILLER_WORDS or len(s) <= 1)
+
+
+def detect_call_app() -> bool:
+    """Best-effort: is the user likely in a meeting / call app right now?"""
+    try:
+        names = [frontmost_app().get("app", "")] + list_open_windows(0)
+        joined = " ".join(n or "" for n in names[:10]).lower()
+        return any(k in joined for k in CALL_APP_HINTS)
+    except Exception:
+        return False
 
 
 def is_stop_text(text: str) -> bool:
@@ -95,7 +125,11 @@ class DeepDiveController:
         self.bridge = bridge
         self.ink_state = ink_state
         self.client = GatewayClient(CONFIG.gateway_url, CONFIG.gateway_token)
-        self.executor = MacExecutor(on_callout=self._on_callout, on_annotate=self._on_annotate)
+        self.executor = MacExecutor(
+            on_callout=self._on_callout,
+            on_annotate=self._on_annotate,
+            on_draw=self._on_draw,
+        )
 
         self.event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.task_q: queue.Queue[tuple[str, str, Any]] = queue.Queue()
@@ -110,6 +144,10 @@ class DeepDiveController:
         self.history: list[str] = []
         self._tts_proc: subprocess.Popen | None = None
         self._last_stop_ts = 0.0
+        self._last_escape_ts = 0.0
+        self._last_ai_ts = 0.0
+        self._last_ai_said = ""
+        self._last_mouse_pos: tuple[float, float] | None = None
         self._threads: list[threading.Thread] = []
 
         self.audio = AudioEngine(
@@ -122,7 +160,12 @@ class DeepDiveController:
             on_pen=lambda: self.event_q.put(("pen", None)),
             on_escape=lambda: self.event_q.put(("escape", None)),
             on_awake=lambda: self.event_q.put(("awake", None)),
+            on_text=lambda: self.event_q.put(("text_input", None)),
             on_error=lambda e: log.warning("hotkeys: %s", e),
+        )
+        self.mouse_monitor = MouseTakeoverMonitor(
+            on_move=lambda x, y: self.event_q.put(("mouse_move", (x, y))),
+            on_error=lambda e: log.warning("mouse monitor: %s", e),
         )
 
     # -- lifecycle ---------------------------------------------------------
@@ -133,6 +176,9 @@ class DeepDiveController:
             t.start()
             self._threads.append(t)
         self.hotkeys.start()
+        self.mouse_monitor.start()
+        self.bridge.stop_requested.connect(lambda: self.event_q.put(("escape", None)))
+        self.bridge.text_submitted.connect(lambda t: self.event_q.put(("text", t)))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
 
     def stop(self) -> None:
@@ -141,6 +187,7 @@ class DeepDiveController:
         self.executor.cancel()
         self.audio.stop()
         self.hotkeys.stop()
+        self.mouse_monitor.stop()
         self._kill_tts()
 
     def _startup_checks(self) -> None:
@@ -182,6 +229,9 @@ class DeepDiveController:
     def _on_annotate(self, data: dict[str, Any]) -> None:
         self.bridge.show_annotation(data)
 
+    def _on_draw(self, data: dict[str, Any]) -> None:
+        self.bridge.show_drawing(data)
+
     # -- event loop (audio / hotkey events) --------------------------------
     def _event_loop(self) -> None:
         while not self._worker_stop.is_set():
@@ -194,6 +244,12 @@ class DeepDiveController:
                     self._handle_partial(str(payload))
                 elif kind == "final":
                     self._handle_final(payload)
+                elif kind == "text":
+                    self._handle_user_text(str(payload), None, "text")
+                elif kind == "text_input":
+                    self.bridge.request_text_input()
+                elif kind == "mouse_move":
+                    self._handle_mouse_move(payload)
                 elif kind == "audio_state":
                     self._handle_audio_state(str(payload))
                 elif kind == "pen":
@@ -209,16 +265,38 @@ class DeepDiveController:
         if self.busy and is_stop_text(text):
             self._request_stop("语音打断")
 
+    def _build_addressee_meta(self, text: str, zone: str) -> dict[str, Any]:
+        age = (time.monotonic() - self._last_ai_ts) if self._last_ai_ts else 999.0
+        recent = age < 15.0
+        in_call = detect_call_app()
+        if zone == "text":
+            hint = "force"
+        elif in_call and not recent and not looks_like_command(text):
+            hint = "uncertain"
+        else:
+            hint = "force"
+        return {
+            "voiceprint_zone": zone,
+            "recent_turn": recent,
+            "in_call_app": in_call,
+            "last_ai_age_s": round(min(age, 999.0), 1),
+            "last_ai_said": self._last_ai_said[-60:],
+            "addressee_hint": hint,
+        }
+
     def _handle_final(self, tr: Transcript) -> None:
         if not tr.voiceprint_pass:
             self.bridge.set_status("声纹不匹配，已忽略")
             return
-        text = (tr.text or "").strip()
+        self._handle_user_text((tr.text or "").strip(), tr.embedding, tr.voiceprint_zone)
+
+    def _handle_user_text(self, text: str, emb: Any = None, zone: str = "text") -> None:
         if not text:
             return
+        meta = self._build_addressee_meta(text, zone)
         if self.busy:
             if is_stop_text(text):
-                self._request_stop("语音停止")
+                self._request_stop("语音停止" if zone != "text" else "文字停止")
                 return
             if is_steer_text(text):
                 with self._steering_lock:
@@ -226,22 +304,45 @@ class DeepDiveController:
                 # cut the current batch short so the next planning step obeys the correction
                 self.executor.abort_event.set()
                 self.bridge.set_status(f"收到纠偏：{text[:16]}")
-                self.audio.confirm_owner(tr.embedding)
+                if emb is not None:
+                    self.audio.confirm_owner(emb)
                 return
             # queue the next task while the current one finishes (full-duplex)
-            self.task_q.put(("task", text, tr.embedding))
+            self.task_q.put(("task", text, emb, meta))
             self.bridge.set_status(f"已排队：{text[:18]}")
-            self.audio.confirm_owner(tr.embedding)
+            if emb is not None:
+                self.audio.confirm_owner(emb)
             return
         # idle
         if self.pending_sensitive is not None and is_confirm_text(text):
-            self.task_q.put(("confirm", text, tr.embedding))
+            self.task_q.put(("confirm", text, emb, meta))
             self.bridge.set_status("确认执行…")
-            self.audio.confirm_owner(tr.embedding)
+            if emb is not None:
+                self.audio.confirm_owner(emb)
             return
-        self.task_q.put(("task", text, tr.embedding))
-        self.audio.confirm_owner(tr.embedding)
+        # L2 fast filter: ignore short conversational filler outside the 15s dialogue window
+        if zone != "text" and is_filler_text(text) and not meta.get("recent_turn"):
+            self.bridge.set_status("忽略闲聊")
+            return
+        self.task_q.put(("task", text, emb, meta))
+        if emb is not None:
+            self.audio.confirm_owner(emb)
         self.bridge.set_status(f"收到：{text[:20]}")
+
+    def _handle_mouse_move(self, pos: Any) -> None:
+        try:
+            x, y = float(pos[0]), float(pos[1])
+        except Exception:
+            return
+        last = self._last_mouse_pos
+        self._last_mouse_pos = (x, y)
+        if not self.busy or self.pen_mode or last is None:
+            return
+        if self.executor.recent_synthetic(0.25):
+            return
+        if abs(x - last[0]) + abs(y - last[1]) >= 4.0:
+            self._request_stop("用户接管鼠标")
+            self.bridge.set_status("已交还控制权")
 
     def _handle_audio_state(self, state: str) -> None:
         if state.startswith("audio-error"):
@@ -266,6 +367,9 @@ class DeepDiveController:
             self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)")
 
     def _handle_escape(self) -> None:
+        now = time.monotonic()
+        double_escape = (now - self._last_escape_ts) < 0.6
+        self._last_escape_ts = now
         if self.pen_mode:
             self.pen_mode = False
             self.bridge.set_pen_mode(False)
@@ -283,6 +387,11 @@ class DeepDiveController:
             except queue.Empty:
                 pass
             self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
+        if double_escape:
+            # Skydive-style: double Esc exits the session (sleep + hide UI).
+            self.audio.set_awake(False)
+            self.awake = False
+            self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
 
     def _handle_awake(self) -> None:
         self._kill_tts()
@@ -317,15 +426,16 @@ class DeepDiveController:
                 item = self.task_q.get(timeout=0.08)
             except queue.Empty:
                 continue
-            kind, text, emb = item
+            kind, text, emb, meta = item
             self.busy = True
             self._stop_requested.clear()
             self.executor.reset_abort()
+            self.bridge.set_busy(True)
             try:
                 if kind == "confirm":
                     self._run_confirm()
                 else:
-                    self._run_task(text)
+                    self._run_task(text, meta or {})
             except Exception as e:
                 log.exception("task failed")
                 self.bridge.show_callout(
@@ -342,6 +452,7 @@ class DeepDiveController:
             finally:
                 self.busy = False
                 self._stop_requested.clear()
+                self.bridge.set_busy(False)
                 self.executor.release_all()
                 self.executor.reset_abort()
                 with self._steering_lock:
@@ -363,7 +474,8 @@ class DeepDiveController:
         self.history.append("确认执行: " + ", ".join(f"{r['act']}:{'ok' if r['ok'] else r['error']}" for r in results))
         self.history = self.history[-8:]
 
-    def _run_task(self, text: str) -> None:
+    def _run_task(self, text: str, meta: dict[str, Any] | None = None) -> None:
+        meta = dict(meta or {})
         self.pending_sensitive = None
         draw_ink = bool(self.ink_state)
         annotate_only = is_annotate_only(text)
@@ -417,7 +529,12 @@ class DeepDiveController:
                 "goal_plan": plan,
                 "goal_completed": completed,
                 "live_steering": live,
-                "addressee_hint": "force",
+                "addressee_hint": meta.get("addressee_hint", "force"),
+                "addressee_ctx": {
+                    k: v for k, v in meta.items() if k in (
+                        "voiceprint_zone", "recent_turn", "in_call_app", "last_ai_age_s", "last_ai_said"
+                    )
+                },
                 "user_drew_ink": draw_ink,
                 "stuck_hint": stuck_hint,
             }
@@ -441,6 +558,8 @@ class DeepDiveController:
             if not resp.get("addressed", True):
                 hist.append(f"用户: {text} -> 未对你说话({str(resp.get('reason', ''))[:24]})")
                 break
+            self._last_ai_ts = time.monotonic()
+            self._last_ai_said = (str(resp.get("explanation") or "") or str(resp.get("speak") or "") or text)[:80]
             plan = [str(x) for x in (resp.get("plan") or plan)][:6]
             completed = [str(x) for x in (resp.get("completed") or completed)][:6]
             speak = str(resp.get("speak") or "").strip()
@@ -477,6 +596,13 @@ class DeepDiveController:
                 hist.append(f"步骤{step}: 无动作 speak={speak[:30]}")
             if self._stop_requested.is_set():
                 break
+            if actions and not bool(resp.get("done", True)):
+                # Let the UI settle before the next fresh frame, but cut short on stop/steering.
+                settle_end = time.monotonic() + 0.35
+                while time.monotonic() < settle_end:
+                    if self._stop_requested.is_set() or self.executor.abort_event.is_set():
+                        break
+                    time.sleep(0.03)
             if bool(resp.get("done", True)):
                 break
         self.history = hist[-8:]
@@ -538,6 +664,8 @@ def main() -> int:
     ink_state = InkState()
     bridge = OverlayBridge()
     overlay = OverlayWindow(ink_state, bridge, show_status=CONFIG.show_status)
+    stop_button = StopButtonWindow(bridge)
+    text_input = TextInputWindow(bridge)
     overlay.show()
 
     controller = DeepDiveController(bridge, ink_state)
@@ -548,11 +676,13 @@ def main() -> int:
     menu = QMenu()
     act_awake = menu.addAction("唤醒 / 休眠  (⌥S)")
     act_pen = menu.addAction("圈选模式  (⌥D)")
+    act_text = menu.addAction("文字指令  (⌥T)")
     act_clear = menu.addAction("清除 / 停止  (Esc)")
     menu.addSeparator()
     act_quit = menu.addAction("退出 DeepDive")
     act_awake.triggered.connect(lambda: controller.event_q.put(("awake", None)))
     act_pen.triggered.connect(lambda: controller.event_q.put(("pen", None)))
+    act_text.triggered.connect(lambda: controller.event_q.put(("text_input", None)))
     act_clear.triggered.connect(lambda: controller.event_q.put(("escape", None)))
     act_quit.triggered.connect(app.quit)
     tray.setContextMenu(menu)
