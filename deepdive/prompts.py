@@ -119,7 +119,8 @@ _SYSTEM_BASE = (
     "9. MACOS APP NAMES: use English app names in `open_app`/`focus_window` (Calculator, TextEdit, Safari, Google Chrome, Terminal, System Settings, Finder, Notes, Mail, Messages, WeChat, Visual Studio Code) or a full http(s) URL.\n"
     "10. OUTPUT LANGUAGE: keep `speak`, `explanation` and callout text in concise Chinese (unless the user clearly speaks English).\n"
     "11. ON-SCREEN TEACHING & VISUALS: you can draw simple visuals (`draw`) and annotate apps while teaching (\"教我怎么用这个软件\" -> circle/arrow where to click and callout why). Users can ask to customize card colors: honor requests like '用红色背景/白色文字' via `callout.bg_color` / `callout.fg_color` (#RRGGBB), choosing a readable contrasting fg_color.\n"
-    "12. MIXED INPUT: the user may speak OR type; treat typed text as a direct addressed instruction."
+    "12. MIXED INPUT: the user may speak OR type; treat typed text as a direct addressed instruction.\n"
+    "13. MEMORY_RECENT lists the user's recent tasks on this Mac (time, app, request, outcome). Use it when the user says '刚才那个/继续刚才的/回到刚才的窗口' to resolve references."
 )
 
 DEEPDIVE_SYSTEM_CONTROL = (
@@ -193,6 +194,7 @@ def build_plan_user_prompt(
     user_drew_ink: bool,
     stuck_hint: str,
     addressee_ctx: dict[str, Any] | None = None,
+    memory_recent: list[str] | None = None,
 ) -> str:
     ax_str = " ".join(
         f"#{c.get('id')}{c.get('role', '')}\"{str(c.get('title', ''))[:18]}\"({c.get('x')},{c.get('y')})"
@@ -215,6 +217,8 @@ def build_plan_user_prompt(
             "voiceprint_zone", "recent_turn", "in_call_app", "last_ai_age_s", "last_ai_said",
         ) if addressee_ctx.get(k) not in (None, "")}
         lines.append("CONV:" + json.dumps(conv, ensure_ascii=False))
+    if memory_recent:
+        lines.append("MEMORY_RECENT:" + " ; ".join(memory_recent[-5:]))
     if live_steering:
         lines.append("LIVE_USER_STEERING:" + " | ".join(live_steering))
     if stuck_hint:
@@ -247,6 +251,7 @@ def build_plan_messages(req: Any) -> list[dict[str, Any]]:
         user_drew_ink=bool(g("user_drew_ink", False)),
         stuck_hint=str(g("stuck_hint", "") or ""),
         addressee_ctx=g("addressee_ctx", None) or {},
+        memory_recent=list(g("memory_recent", []) or []),
     )
     mode = str(ctx.get("mode", "control") or "control")
     system = DEEPDIVE_SYSTEM_ANNOTATE if mode == "annotate" else DEEPDIVE_SYSTEM_CONTROL

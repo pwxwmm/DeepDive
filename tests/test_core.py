@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -207,6 +208,24 @@ def test_prompt_includes_addressee_context():
     assert "ADDRESSEE_HINT:uncertain" in text
     assert "CONV:" in text and "in_call_app" in text
     assert "MODE: LIVE CONTROL" in msgs[0]["content"]
+
+
+def test_memory_store_and_prompt(tmp_path_factory):
+    from deepdive.client.memory import MemoryStore
+
+    store = MemoryStore(db_path=Path(tmp_path_factory.mktemp("ddmem")) / "memory.db")
+    store.add_event("打开计算器", "Calculator", "计算器", "已打开计算器", "open_app:ok")
+    store.add_event("讲解这个界面", "MockApp", "测试窗口", "这是测试界面", "callout:ok")
+    recent = store.recent(limit=5, max_age_s=3600)
+    assert len(recent) == 2
+    assert "打开计算器" in recent[0] and "Calculator" in recent[0]
+    assert "讲解这个界面" in recent[1]
+    store.close()
+    req = _req("继续刚才那个")
+    req.memory_recent = recent
+    msgs = build_plan_messages(req)
+    assert "MEMORY_RECENT:" in msgs[1]["content"][1]["text"]
+    assert "打开计算器" in msgs[1]["content"][1]["text"]
 
 
 def test_addressee_helpers():

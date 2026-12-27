@@ -23,6 +23,7 @@ from .ax import collect_context, frontmost_app, is_trusted, list_open_windows
 from .capture import capture_jpeg, get_screen_size
 from .executor import MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
+from .memory import MemoryStore
 from .overlay import InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
 
 log = logging.getLogger("deepdive.client")
@@ -141,6 +142,8 @@ class DeepDiveController:
         self.pen_mode = False
         self.awake = CONFIG.start_awake
         self.pending_sensitive: list[dict[str, Any]] | None = None
+        self._pending_confirm_state: dict[str, Any] | None = None
+        self.memory = MemoryStore()
         self.history: list[str] = []
         self._tts_proc: subprocess.Popen | None = None
         self._last_stop_ts = 0.0
@@ -264,6 +267,9 @@ class DeepDiveController:
     def _handle_partial(self, text: str) -> None:
         if self.busy and is_stop_text(text):
             self._request_stop("语音打断")
+            return
+        if not self.busy and text.strip():
+            self.bridge.set_status(f"正在听：{text.strip()[-18:]}")
 
     def _build_addressee_meta(self, text: str, zone: str) -> dict[str, Any]:
         age = (time.monotonic() - self._last_ai_ts) if self._last_ai_ts else 999.0
@@ -376,6 +382,7 @@ class DeepDiveController:
         self.bridge.clear_annotations()
         self._kill_tts()
         self.pending_sensitive = None
+        self._pending_confirm_state = None
         if self.busy:
             self._request_stop("Esc")
         else:
@@ -457,37 +464,88 @@ class DeepDiveController:
                 self.executor.reset_abort()
                 with self._steering_lock:
                     self._steering.clear()
-                self.bridge.clear_annotations()
-                self.ink_state.clear()
+                awaiting_confirm = self.pending_sensitive is not None or self._pending_confirm_state is not None
+                if not awaiting_confirm:
+                    self.bridge.clear_annotations()
+                    self.ink_state.clear()
                 if not self._worker_stop.is_set():
-                    self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
+                    if awaiting_confirm:
+                        self.bridge.set_status("等待确认：说「确认」或按 Esc 取消")
+                    else:
+                        self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
+
+    def _record_memory(self, state: dict[str, Any]) -> None:
+        if not state.get("addressed_once") or self.memory is None:
+            return
+        try:
+            hist = state.get("hist") or []
+            actions_txt = " | ".join(hist[-4:])
+            summary = state.get("last_summary") or (hist[-1] if hist else "")
+            self.memory.add_event(
+                user_text=str(state.get("text", "")),
+                app=str(state.get("last_app", "")),
+                window=str(state.get("last_title", "")),
+                summary=str(summary),
+                actions=actions_txt,
+            )
+        except Exception:
+            pass
 
     def _run_confirm(self) -> None:
         actions = self.pending_sensitive or []
+        pstate = self._pending_confirm_state
         self.pending_sensitive = None
+        self._pending_confirm_state = None
         if not actions:
             self.bridge.set_status("没有待确认的操作")
             return
         sw, sh = get_screen_size()
         self.bridge.set_status("DeepDive 执行已确认操作…")
         results = self.executor.execute_batch(actions, sw, sh)
-        self.history.append("确认执行: " + ", ".join(f"{r['act']}:{'ok' if r['ok'] else r['error']}" for r in results))
-        self.history = self.history[-8:]
+        desc = ", ".join(f"{r['act']}:{'ok' if r['ok'] else r['error']}" for r in results)
+        if pstate is None:
+            self.history.append("确认执行: " + desc)
+            self.history = self.history[-8:]
+            return
+        pstate["hist"].append("确认执行: " + desc)
+        if pstate.get("was_done", True):
+            self.history = pstate["hist"][-8:]
+            self._record_memory(pstate)
+            return
+        # Sensitive action was only one step of a multi-step goal: keep going.
+        self._plan_loop(pstate, start_step=int(pstate.get("next_step", 2)))
+        self.history = pstate["hist"][-8:]
 
     def _run_task(self, text: str, meta: dict[str, Any] | None = None) -> None:
         meta = dict(meta or {})
         self.pending_sensitive = None
-        draw_ink = bool(self.ink_state)
-        annotate_only = is_annotate_only(text)
-        mode = "annotate" if annotate_only else "control"
-        hist = list(self.history[-5:])
-        plan: list[str] = []
-        completed: list[str] = []
-        stuck_hint = ""
-        last_sig = ""
-        repeat_count = 0
+        self._pending_confirm_state = None
+        state: dict[str, Any] = {
+            "text": text,
+            "meta": meta,
+            "mode": "annotate" if is_annotate_only(text) else "control",
+            "hist": list(self.history[-5:]),
+            "plan": [],
+            "completed": [],
+            "stuck_hint": "",
+            "last_sig": "",
+            "repeat_count": 0,
+            "memory_recent": self.memory.recent(5, 3600) if self.memory is not None else [],
+            "addressed_once": False,
+            "last_app": "",
+            "last_title": "",
+            "last_summary": "",
+        }
+        self._plan_loop(state, start_step=1)
+        self.history = state["hist"][-8:]
 
-        for step in range(1, max(1, CONFIG.max_steps) + 1):
+    def _plan_loop(self, state: dict[str, Any], start_step: int = 1) -> None:
+        text = str(state["text"])
+        meta = dict(state.get("meta") or {})
+        mode = str(state.get("mode") or "control")
+        hist: list[str] = state["hist"]
+
+        for step in range(max(1, int(start_step)), max(1, CONFIG.max_steps) + 1):
             if self._stop_requested.is_set():
                 break
             self.executor.reset_abort()
@@ -497,6 +555,8 @@ class DeepDiveController:
             if live:
                 self.bridge.set_status(f"执行纠偏：{live[-1][:16]}")
 
+            # Ink may be added mid-task; always reflect the latest strokes.
+            draw_ink = bool(self.ink_state)
             try:
                 frame_b64, sw, sh, _ = capture_jpeg(
                     strokes=self.ink_state.snapshot(),
@@ -526,8 +586,8 @@ class DeepDiveController:
                 "history": hist,
                 "step": step,
                 "goal": text,
-                "goal_plan": plan,
-                "goal_completed": completed,
+                "goal_plan": state["plan"],
+                "goal_completed": state["completed"],
                 "live_steering": live,
                 "addressee_hint": meta.get("addressee_hint", "force"),
                 "addressee_ctx": {
@@ -535,8 +595,9 @@ class DeepDiveController:
                         "voiceprint_zone", "recent_turn", "in_call_app", "last_ai_age_s", "last_ai_said"
                     )
                 },
+                "memory_recent": list(state.get("memory_recent") or []),
                 "user_drew_ink": draw_ink,
-                "stuck_hint": stuck_hint,
+                "stuck_hint": str(state.get("stuck_hint") or ""),
             }
             self.bridge.set_status("DeepDive 思考中…")
             try:
@@ -558,13 +619,20 @@ class DeepDiveController:
             if not resp.get("addressed", True):
                 hist.append(f"用户: {text} -> 未对你说话({str(resp.get('reason', ''))[:24]})")
                 break
+            state["addressed_once"] = True
             self._last_ai_ts = time.monotonic()
             self._last_ai_said = (str(resp.get("explanation") or "") or str(resp.get("speak") or "") or text)[:80]
-            plan = [str(x) for x in (resp.get("plan") or plan)][:6]
-            completed = [str(x) for x in (resp.get("completed") or completed)][:6]
+            state["last_app"] = str(ctx.get("foreground_app") or "")
+            state["last_title"] = str(ctx.get("foreground_title") or "")
+            state["last_summary"] = (
+                str(resp.get("explanation") or "") or str(resp.get("speak") or "") or text
+            )[:160]
+            state["plan"] = [str(x) for x in (resp.get("plan") or state["plan"])][:6]
+            state["completed"] = [str(x) for x in (resp.get("completed") or state["completed"])][:6]
             speak = str(resp.get("speak") or "").strip()
             if speak:
                 self.bridge.set_status(speak[:28])
+                self.bridge.show_toast(speak, 3500)
                 if CONFIG.voice_reply:
                     self._speak(speak)
             actions = resp.get("actions") or []
@@ -575,18 +643,20 @@ class DeepDiveController:
                     {"x": 500, "y": 380, "title": "需要确认", "text": card, "circle": False, "duration_ms": 14000}
                 )
                 hist.append(f"用户: {text} -> 等待确认({len(actions)} actions)")
-                self.history = hist[-8:]
+                state["was_done"] = bool(resp.get("done", True))
+                state["next_step"] = step + 1
+                self._pending_confirm_state = state
                 return
             if actions:
                 self.bridge.set_status("DeepDive 执行中…")
                 sig = json.dumps(actions, sort_keys=True, ensure_ascii=False)
-                if sig == last_sig:
-                    repeat_count += 1
+                if sig == state.get("last_sig"):
+                    state["repeat_count"] = int(state.get("repeat_count", 0)) + 1
                 else:
-                    last_sig = sig
-                    repeat_count = 1
-                if repeat_count >= 3:
-                    stuck_hint = "连续多次相同动作未完成，请立即换策略或结束。"
+                    state["last_sig"] = sig
+                    state["repeat_count"] = 1
+                if int(state.get("repeat_count", 0)) >= 3:
+                    state["stuck_hint"] = "连续多次相同动作未完成，请立即换策略或结束。"
                 results = self.executor.execute_batch(actions, sw, sh)
                 acts_desc = ", ".join(
                     f"{r.get('act')}:{'ok' if r.get('ok') else (r.get('error') or 'failed')}" for r in results
@@ -605,7 +675,7 @@ class DeepDiveController:
                     time.sleep(0.03)
             if bool(resp.get("done", True)):
                 break
-        self.history = hist[-8:]
+        self._record_memory(state)
 
     # -- TTS ---------------------------------------------------------------
     def _speak(self, text: str) -> None:

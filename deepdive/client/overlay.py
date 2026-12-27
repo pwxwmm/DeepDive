@@ -55,6 +55,7 @@ class OverlayBridge(QObject):
     callout_requested = Signal(dict)
     annotation_requested = Signal(dict)
     drawing_requested = Signal(dict)
+    toast_requested = Signal(dict)
     clear_annotations_requested = Signal()
     pen_mode_changed = Signal(bool)
     busy_changed = Signal(bool)
@@ -79,6 +80,9 @@ class OverlayBridge(QObject):
 
     def show_drawing(self, data: dict[str, Any]) -> None:
         self.drawing_requested.emit(dict(data))
+
+    def show_toast(self, text: str, duration_ms: int = 3500) -> None:
+        self.toast_requested.emit({"text": text, "duration_ms": duration_ms})
 
     def set_busy(self, busy: bool) -> None:
         self.busy_changed.emit(bool(busy))
@@ -132,6 +136,7 @@ class OverlayWindow(QWidget):
         self._callouts: list[dict[str, Any]] = []
         self._annotations: list[dict[str, Any]] = []
         self._drawings: list[dict[str, Any]] = []
+        self._toasts: list[dict[str, Any]] = []
         self._current_stroke: list[tuple[float, float]] = []
         self._dragging = False
 
@@ -156,6 +161,7 @@ class OverlayWindow(QWidget):
         bridge.callout_requested.connect(self._on_callout)
         bridge.annotation_requested.connect(self._on_annotation)
         bridge.drawing_requested.connect(self._on_drawing)
+        bridge.toast_requested.connect(self._on_toast)
         bridge.clear_annotations_requested.connect(self._on_clear)
         bridge.pen_mode_changed.connect(self._on_pen_mode)
         bridge.hide_requested.connect(self._on_hide)
@@ -221,10 +227,18 @@ class OverlayWindow(QWidget):
         self._drawings = self._drawings[-16:]
         self.update()
 
+    def _on_toast(self, data: dict[str, Any]) -> None:
+        d = dict(data)
+        d["_expires"] = self._expiry(d, 3500)
+        self._toasts.append(d)
+        self._toasts = self._toasts[-2:]
+        self.update()
+
     def _on_clear(self) -> None:
         self._callouts.clear()
         self._annotations.clear()
         self._drawings.clear()
+        self._toasts.clear()
         self._current_stroke.clear()
         self.ink_state.clear()
         self.update()
@@ -261,11 +275,12 @@ class OverlayWindow(QWidget):
 
     def _prune(self) -> None:
         now = time.monotonic()
-        before = len(self._callouts) + len(self._annotations) + len(self._drawings)
+        before = len(self._callouts) + len(self._annotations) + len(self._drawings) + len(self._toasts)
         self._callouts = [c for c in self._callouts if c.get("_expires", 0) > now]
         self._annotations = [a for a in self._annotations if a.get("_expires", 0) > now]
         self._drawings = [d for d in self._drawings if d.get("_expires", 0) > now]
-        if len(self._callouts) + len(self._annotations) + len(self._drawings) != before:
+        self._toasts = [t for t in self._toasts if t.get("_expires", 0) > now]
+        if len(self._callouts) + len(self._annotations) + len(self._drawings) + len(self._toasts) != before:
             self.update()
 
     # -- macOS capture exclusion ------------------------------------------
@@ -359,7 +374,11 @@ class OverlayWindow(QWidget):
         for a in self._annotations:
             self._paint_annotation(painter, a)
 
-        # 5) status pill / pen hint
+        # 5) transient toasts (short on-screen text responses)
+        for t in self._toasts:
+            self._paint_toast(painter, t)
+
+        # 6) status pill / pen hint
         if self._pen_mode:
             self._paint_hint(painter, "圈选模式：按住拖动画红圈 · Esc 清除退出")
         elif self.show_status:
@@ -530,6 +549,28 @@ class OverlayWindow(QWidget):
         painter.setBrush(QBrush(QColor(255, 90, 70, 230)))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(x, y), 6.0, 6.0)
+
+    def _paint_toast(self, painter: QPainter, t: dict[str, Any]) -> None:
+        text = str(t.get("text") or "").strip()
+        if not text:
+            return
+        w, h = self.width(), self.height()
+        font = QFont("PingFang SC", 13)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        max_w = min(760.0, w * 0.72)
+        long_text = len(text) > 26
+        tw = max_w if long_text else min(max_w, max(150.0, float(fm.horizontalAdvance(text)) + 40.0))
+        bounds = fm.boundingRect(QRect(0, 0, int(tw - 36), 300), int(Qt.TextWordWrap), text)
+        th = max(36.0, float(bounds.height()) + 20.0)
+        x = (w - tw) / 2.0
+        y = h - th - 64.0
+        rect = QRectF(x, y, tw, th)
+        painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
+        painter.setBrush(QBrush(QColor(24, 25, 32, 232)))
+        painter.drawRoundedRect(rect, 16.0, 16.0)
+        painter.setPen(QColor(240, 241, 246))
+        painter.drawText(QRectF(x + 18.0, y + 9.0, tw - 36.0, th - 18.0), Qt.TextWordWrap | Qt.AlignCenter, text)
 
     def _paint_hint(self, painter: QPainter, text: str) -> None:
         w = self.width()

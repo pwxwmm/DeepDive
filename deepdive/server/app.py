@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
@@ -14,13 +15,20 @@ from fastapi.responses import JSONResponse
 
 from .. import __version__
 from ..config import CONFIG
-from ..planner import ModelError, chat_completions_url, plan_step_async
+from ..planner import ModelError, aclose_async_client, chat_completions_url, plan_step_async
 from ..protocol import PlanRequest
 
 log = logging.getLogger("deepdive.gateway")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-app = FastAPI(title="DeepDive-Gateway", version=__version__)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    await aclose_async_client()
+
+
+app = FastAPI(title="DeepDive-Gateway", version=__version__, lifespan=_lifespan)
 
 
 def _check_token(token: str | None) -> None:

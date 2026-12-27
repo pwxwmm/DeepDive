@@ -217,6 +217,12 @@ class MacExecutor:
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 400) -> None:
         if not _QUARTZ_OK:
             return
+        try:
+            from ..config import CONFIG
+
+            duration_ms = max(60, int(duration_ms / max(0.25, min(4.0, float(CONFIG.cursor_speed)))))
+        except Exception:
+            pass
         self._mark_synthetic_mouse()
         try:
             CGWarpMouseCursorPosition((x1, y1))
@@ -256,6 +262,12 @@ class MacExecutor:
     def move_relative(self, dx: int, dy: int, duration_ms: int = 250) -> None:
         if not _QUARTZ_OK:
             return
+        try:
+            from ..config import CONFIG
+
+            duration_ms = max(40, int(duration_ms / max(0.25, min(4.0, float(CONFIG.cursor_speed)))))
+        except Exception:
+            pass
         self._mark_synthetic_mouse()
         try:
             loc = CGEventGetLocation(CGEventCreate(None))

@@ -34,6 +34,34 @@ _NUMERIC_INT_FIELDS = ("x", "y", "x2", "y2", "dx", "dy", "ms", "duration_ms")
 _BOOL_FIELDS = ("clear", "press_enter", "click_first", "circle")
 
 
+_sync_client: httpx.Client | None = None
+_async_client: httpx.AsyncClient | None = None
+
+
+def _get_sync_client() -> httpx.Client:
+    global _sync_client
+    if _sync_client is None or _sync_client.is_closed:
+        _sync_client = httpx.Client(limits=httpx.Limits(max_connections=10, max_keepalive_connections=5))
+    return _sync_client
+
+
+def _get_async_client() -> httpx.AsyncClient:
+    global _async_client
+    if _async_client is None or _async_client.is_closed:
+        _async_client = httpx.AsyncClient(limits=httpx.Limits(max_connections=20, max_keepalive_connections=10))
+    return _async_client
+
+
+async def aclose_async_client() -> None:
+    global _async_client
+    if _async_client is not None and not _async_client.is_closed:
+        try:
+            await _async_client.aclose()
+        except Exception:
+            pass
+    _async_client = None
+
+
 class ModelError(RuntimeError):
     pass
 
@@ -432,25 +460,25 @@ def plan_step(req: PlanRequest) -> StepResult:
     timeout = httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT)
     _, variants = _plan_payload_variants(req)
     last_err: Exception | None = None
-    with httpx.Client() as client:
-        for variant in variants:
-            try:
-                raw = _sync_stream_once(client, url, headers, variant, timeout)
-                step = normalize_step(raw)
-                _ensure_explanation_sync(client, url, headers, req, step)
-                apply_style_request(req.user_text, step)
-                return step
-            except _HTTPStatusError as e:
-                last_err = e
-                if e.status in (400, 404, 422):
-                    continue
-                raise ModelError(str(e)) from e
-            except ModelError as e:
-                last_err = e
+    client = _get_sync_client()
+    for variant in variants:
+        try:
+            raw = _sync_stream_once(client, url, headers, variant, timeout)
+            step = normalize_step(raw)
+            _ensure_explanation_sync(client, url, headers, req, step)
+            apply_style_request(req.user_text, step)
+            return step
+        except _HTTPStatusError as e:
+            last_err = e
+            if e.status in (400, 404, 422):
                 continue
-            except Exception as e:  # network / timeout
-                last_err = ModelError(f"model request failed: {type(e).__name__}: {e}")
-                continue
+            raise ModelError(str(e)) from e
+        except ModelError as e:
+            last_err = e
+            continue
+        except Exception as e:  # network / timeout
+            last_err = ModelError(f"model request failed: {type(e).__name__}: {e}")
+            continue
     raise ModelError(str(last_err) if last_err else "model request failed")
 
 
@@ -571,25 +599,25 @@ async def plan_step_async(req: PlanRequest) -> StepResult:
     timeout = httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT)
     _, variants = _plan_payload_variants(req)
     last_err: Exception | None = None
-    async with httpx.AsyncClient() as client:
-        for variant in variants:
-            try:
-                raw = await _async_stream_once(client, url, headers, variant, timeout)
-                step = normalize_step(raw)
-                await _ensure_explanation_async(client, url, headers, req, step)
-                apply_style_request(req.user_text, step)
-                return step
-            except _HTTPStatusError as e:
-                last_err = e
-                if e.status in (400, 404, 422):
-                    continue
-                raise ModelError(str(e)) from e
-            except ModelError as e:
-                last_err = e
+    client = _get_async_client()
+    for variant in variants:
+        try:
+            raw = await _async_stream_once(client, url, headers, variant, timeout)
+            step = normalize_step(raw)
+            await _ensure_explanation_async(client, url, headers, req, step)
+            apply_style_request(req.user_text, step)
+            return step
+        except _HTTPStatusError as e:
+            last_err = e
+            if e.status in (400, 404, 422):
                 continue
-            except Exception as e:
-                last_err = ModelError(f"model request failed: {type(e).__name__}: {e}")
-                continue
+            raise ModelError(str(e)) from e
+        except ModelError as e:
+            last_err = e
+            continue
+        except Exception as e:
+            last_err = ModelError(f"model request failed: {type(e).__name__}: {e}")
+            continue
     raise ModelError(str(last_err) if last_err else "model request failed")
 
 

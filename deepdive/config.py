@@ -67,6 +67,7 @@ class Config:
     show_status: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_STATUS", True))
     max_steps: int = field(default_factory=lambda: int(os.environ.get("DEEPDIVE_MAX_STEPS", "10")))
     tts_voice: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_TTS_VOICE", ""))
+    cursor_speed: float = field(default_factory=lambda: max(0.25, min(4.0, float(os.environ.get("DEEPDIVE_CURSOR_SPEED", "1.0")))))
 
     @property
     def sensevoice_dir(self) -> Path:
