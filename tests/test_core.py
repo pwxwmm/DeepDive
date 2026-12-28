@@ -383,6 +383,9 @@ def _make_controller(monkeypatch, client, ink_hook=None):
         def add_event(self, **kw):
             self.events.append(kw)
 
+        def clear(self):
+            self.events.clear()
+
     class FakeTelemetry:
         def __init__(self, *a, **k):
             self.events = []
@@ -410,6 +413,9 @@ def _make_controller(monkeypatch, client, ink_hook=None):
         },
     )
     monkeypatch.setattr(app_mod, "detect_call_app", lambda: False)
+    monkeypatch.setattr(app_mod, "is_private_window", lambda *a, **k: False)
+    monkeypatch.setattr(app_mod, "frontmost_app", lambda: {"app": "MockApp", "pid": 1, "bundle_id": ""})
+    monkeypatch.setattr(app_mod, "frontmost_title", lambda pid=None: "")
     monkeypatch.setattr(app_mod, "get_screen_size", lambda: (1440, 900))
 
     bridge = _FakeBridge()
@@ -461,7 +467,9 @@ def test_controller_sensitive_confirm_resumes_multistep(monkeypatch):
     assert len(client.requests) == 2
     assert client.requests[1]["step"] == 2
     assert len(controller.memory.events) == 1
-    assert "删除文件" in controller.memory.events[0]["user_text"]
+    # Sensitive/high-risk tasks are stored redacted (never keep the original wording).
+    assert controller.memory.events[0]["user_text"] == "[敏感任务已脱敏]"
+    assert "脱敏" in controller.memory.events[0]["summary"]
 
 
 def test_controller_duplex_routing_stop_steer_queue_and_sleep(monkeypatch):

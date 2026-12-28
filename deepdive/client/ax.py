@@ -32,6 +32,31 @@ MAX_VISITED = 260
 MAX_DEPTH = 8
 
 
+def is_secure_control(role: str, subrole: str = "") -> bool:
+    """Secure/password fields must never be extracted or uploaded."""
+    r = str(role or "")
+    s = str(subrole or "")
+    return r in ("AXSecureTextField",) or s == "AXSecureTextField"
+
+
+def control_display_title(title: Any, description: Any) -> str:
+    """Model-visible title comes from AXTitle/AXDescription only — never AXValue."""
+    t = str(title or "").strip()
+    if t:
+        return t
+    return str(description or "").strip()
+
+
+def frontmost_title(pid: int | None = None) -> str:
+    """Title of the frontmost window (used for private-window detection)."""
+    try:
+        if pid is None:
+            pid = int(frontmost_app().get("pid", 0))
+        return _window_title(int(pid)) if pid and int(pid) > 0 else ""
+    except Exception:
+        return ""
+
+
 def is_trusted() -> bool:
     try:
         from ApplicationServices import AXIsProcessTrusted
@@ -177,6 +202,7 @@ def extract_controls(
             kAXChildrenAttribute,
             kAXDescriptionAttribute,
             kAXRoleAttribute,
+            kAXSubroleAttribute,
             kAXTitleAttribute,
             kAXValueAttribute,
         )
@@ -195,16 +221,21 @@ def extract_controls(
             try:
                 role = _copy_attr(el, kAXRoleAttribute) or ""
                 role = str(role)
+                subrole = str(_copy_attr(el, kAXSubroleAttribute) or "")
                 if role in INTERACTIVE_ROLES:
-                    title = _copy_attr(el, kAXTitleAttribute) or _copy_attr(el, kAXDescriptionAttribute) or ""
-                    title = str(title).strip()
+                    # Never read or upload secure/password fields at all.
+                    if is_secure_control(role, subrole):
+                        continue
+                    title = control_display_title(
+                        _copy_attr(el, kAXTitleAttribute) or "",
+                        _copy_attr(el, kAXDescriptionAttribute) or "",
+                    )
                     raw_value = _copy_attr(el, kAXValueAttribute)
                     value_str = raw_value if isinstance(raw_value, str) else ""
-                    if not title and value_str:
-                        title = value_str.strip()
+                    # Values (unsent drafts, recipient names, etc.) stay local-only:
+                    # they feed the confirmation fingerprint hash, never model-visible titles.
                     pos = _point_of(el)
                     size = _size_of(el)
-                    # Local fingerprint: include values even when not shown to the model.
                     try:
                         hasher.update(
                             f"{role}|{title}|{value_str}|{pos}|{size}".encode("utf-8", errors="ignore")

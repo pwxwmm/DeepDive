@@ -142,6 +142,9 @@ def _make_qt_env(monkeypatch, qapp, client):
         },
     )
     monkeypatch.setattr(app_mod, "detect_call_app", lambda: False)
+    monkeypatch.setattr(app_mod, "is_private_window", lambda *a, **k: False)
+    monkeypatch.setattr(app_mod, "frontmost_app", lambda: {"app": "MockApp", "pid": 1, "bundle_id": ""})
+    monkeypatch.setattr(app_mod, "frontmost_title", lambda pid=None: "")
     monkeypatch.setattr(app_mod, "get_screen_size", lambda: (1440, 900))
 
     bridge = OverlayBridge()

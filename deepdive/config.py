@@ -77,6 +77,7 @@ class Config:
     metrics_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_METRICS", True))
     memory_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_MEMORY_ENABLED", True))
     memory_days: float = field(default_factory=lambda: max(0.1, float(os.environ.get("DEEPDIVE_MEMORY_DAYS", "7"))))
+    private_apps: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_PRIVATE_APPS", ""))
 
     @property
     def sensevoice_dir(self) -> Path:

@@ -31,13 +31,14 @@ from ..safety import (
     targets_unchanged,
 )
 from .audio import AudioEngine, Transcript
-from .ax import collect_context, frontmost_app, is_trusted, list_open_windows
+from .ax import collect_context, frontmost_app, frontmost_title, is_trusted, list_open_windows
 from .capture import capture_jpeg, get_screen_size
 from .executor import APP_ALIASES, MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
 from .memory import MemoryStore
 from ..metrics import Telemetry
 from .overlay import ConfirmBarWindow, InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
+from .privacy import is_private_window
 from .settle import target_apps_from_actions, wait_for_app_settle
 
 log = logging.getLogger("deepdive.client")
@@ -127,6 +128,18 @@ def is_clear_command(text: str) -> bool:
     if any(w in s for w in CLEAR_WORDS) and any(k in s for k in ("卡片", "标注", "屏幕", "红笔", "画", "这些", "全部", "东西")):
         return True
     return s in ("清除标注", "清除卡片", "清空标注", "清空卡片", "清除红笔", "关闭卡片", "关掉卡片")
+
+
+MEMORY_RESET_WORDS = ("清除记忆", "清空记忆", "忘记之前", "清除上下文", "重置上下文", "清空上下文", "忘记这些", "清除历史")
+MEMORY_SHOW_WORDS = ("查看记忆", "看看记忆", "最近做了什么", "最近任务", "显示记忆")
+
+
+def is_memory_reset_command(text: str) -> bool:
+    return _squash(text) in MEMORY_RESET_WORDS
+
+
+def is_memory_show_command(text: str) -> bool:
+    return _squash(text) in MEMORY_SHOW_WORDS
 
 
 def detect_call_app() -> bool:
@@ -691,6 +704,45 @@ class DeepDiveController:
             self.bridge.clear_annotations()
             self.bridge.set_status("已清除标注")
             return
+        if is_memory_reset_command(text):
+            if self._early_action is not None:
+                early = self._early_action
+                self._early_action = None
+                self._revert_early_action(early, "memory_reset")
+            if self._has_pending_confirm():
+                self._reject_pending_confirm("已清除记忆与上下文")
+            try:
+                self.memory.clear()
+            except Exception:
+                pass
+            self.history.clear()
+            self._last_ai_ts = 0.0
+            self._last_ai_said = ""
+            self._last_mouse_pos = None
+            self.bridge.clear_annotations()
+            self.bridge.set_status("已清除记忆与上下文")
+            show_toast = getattr(self.bridge, "show_toast", None)
+            if show_toast is not None:
+                try:
+                    show_toast("已清除记忆与上下文", 3000)
+                except Exception:
+                    pass
+            return
+        if is_memory_show_command(text):
+            recent = self.memory.recent(limit=5, max_age_s=86400.0) if CONFIG.memory_enabled else []
+            card = "\n".join(recent) if recent else "暂无近期记忆"
+            self.bridge.show_callout(
+                {
+                    "x": 500,
+                    "y": 360,
+                    "title": "近期记忆",
+                    "text": card[:400],
+                    "circle": False,
+                    "duration_ms": 12000,
+                }
+            )
+            self.bridge.set_status("已显示近期记忆")
+            return
         if self._early_action is not None and zone == "text":
             maybe = self._reconcile_early_action(text)
             if maybe:
@@ -987,11 +1039,20 @@ class DeepDiveController:
         if token is not None and token != self._plan_token:
             return
         try:
-            hist = state.get("hist") or []
-            actions_txt = " | ".join(hist[-4:])
             outcome = str(state.get("outcome") or "")
             if outcome == "cancelled":
                 return
+            if state.get("redact_memory"):
+                self.memory.add_event(
+                    user_text="[敏感任务已脱敏]",
+                    app=str(state.get("last_app", "")),
+                    window="",
+                    summary=f"[{outcome}] 敏感任务已脱敏，不保存原文",
+                    actions="敏感操作已脱敏",
+                )
+                return
+            hist = state.get("hist") or []
+            actions_txt = " | ".join(hist[-4:])
             summary = state.get("last_summary") or (hist[-1] if hist else "")
             if outcome and outcome != "completed":
                 summary = f"[{outcome}] {summary}"
@@ -1265,6 +1326,33 @@ class DeepDiveController:
                 step_metrics["step_total_ms"] = round((time.monotonic() - t_step) * 1000.0, 1)
                 self._telemetry_safe(dict(step_metrics))
 
+            # Privacy boundary: never screenshot / read AX from password managers or
+            # private browsing windows.
+            try:
+                fg_info = frontmost_app()
+                fg_app = str(fg_info.get("app") or "")
+                fg_pid = int(fg_info.get("pid", 0)) if fg_info.get("pid") else 0
+                fg_title = frontmost_title(fg_pid if fg_pid > 0 else None) if fg_app else ""
+            except Exception:
+                fg_app, fg_title = "", ""
+            if is_private_window(fg_app, fg_title):
+                hist.append("当前窗口受隐私保护，已跳过截屏与读取")
+                state["outcome"] = "private_window_blocked"
+                state["last_error"] = "private window blocked"
+                self.bridge.show_callout(
+                    {
+                        "x": 520,
+                        "y": 360,
+                        "title": "隐私窗口已跳过",
+                        "text": "当前窗口属于隐私/密码类应用或无痕浏览窗口，DeepDive 不会截屏或读取其内容。请切换到其他窗口后再试。",
+                        "circle": False,
+                        "duration_ms": 12000,
+                    }
+                )
+                self.bridge.set_status("隐私窗口：未截屏")
+                emit_step("private_window_blocked")
+                break
+
             # Ink may be added mid-task; always reflect the latest strokes.
             draw_ink = bool(self.ink_state)
             t_cap = time.monotonic()
@@ -1399,7 +1487,8 @@ class DeepDiveController:
             if gw_latency is not None:
                 step_metrics["gateway_ms"] = gw_latency
             if not coerce_bool(resp.get("addressed", True), True):
-                hist.append(f"用户: {text} -> 未对你说话({str(resp.get('reason', ''))[:24]})")
+                # Privacy: overheard/third-party speech is not retained in history.
+                hist.append("上一句未对助手说话（已忽略，不保留原文）")
                 state["outcome"] = "not_addressed"
                 emit_step("not_addressed")
                 break
@@ -1543,6 +1632,7 @@ class DeepDiveController:
                 state["was_done"] = coerce_bool(resp.get("done", True), True)
                 state["next_step"] = step + 1
                 state["outcome"] = "awaiting_confirm"
+                state["redact_memory"] = True
                 summary = summarize_pending(actions, ctx, reasons, self.confirm_ttl)
                 self.bridge.show_callout(
                     {
