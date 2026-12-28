@@ -42,6 +42,8 @@ def main() -> int:
     steps = [e for e in events if e.get("event") == "step"]
     tasks = [e for e in events if e.get("event") == "task"]
     confirms = [e for e in events if e.get("event") == "confirm"]
+    early = [e for e in events if e.get("event") == "early_action"]
+    early_accepted = [float(e.get("lead_ms") or 0) for e in early if e.get("outcome") == "accepted"]
 
     stages = {
         "capture_ms": [float(e.get("capture_ms") or 0) for e in steps],
@@ -60,6 +62,12 @@ def main() -> int:
         "step_outcomes": dict(Counter(str(e.get("outcome")) for e in steps)),
         "task_outcomes": dict(Counter(str(e.get("outcome")) for e in tasks)),
         "confirm_outcomes": dict(Counter(str(e.get("outcome")) for e in confirms)),
+        "early_actions": {
+            "events": len(early),
+            "outcomes": dict(Counter(str(e.get("outcome")) for e in early)),
+            "lead_ms_p50": pct(early_accepted, 0.50),
+            "lead_ms_p95": pct(early_accepted, 0.95),
+        },
         "frame_bytes": {
             "p50": pct([float(e.get("frame_bytes") or 0) for e in steps], 0.50),
             "p95": pct([float(e.get("frame_bytes") or 0) for e in steps], 0.95),
@@ -77,6 +85,7 @@ def main() -> int:
         print("Step outcomes :", summary["step_outcomes"])
         print("Task outcomes :", summary["task_outcomes"])
         print("Confirm       :", summary["confirm_outcomes"])
+        print("Early actions :", summary["early_actions"])
         print("Stage latency (ms)        p50      p95      n")
         for name, stat in summary["stages_ms"].items():
             p50 = "-" if stat["p50"] is None else f"{stat['p50']:.1f}"

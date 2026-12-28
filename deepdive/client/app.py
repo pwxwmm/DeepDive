@@ -75,6 +75,45 @@ def is_filler_text(text: str) -> bool:
     return len(s) <= 4 and (s in FILLER_WORDS or len(s) <= 1)
 
 
+EARLY_ACTION_ZONES = ("owner", "disabled")
+EARLY_CONTINUATION_PREFIXES = (
+    "然后", "接着", "再", "顺便", "并", "输入", "计算", "按", "帮我", "把", "开始", "下一步", "算",
+)
+EARLY_CORRECTION_CUES = ("不对", "不是", "错了", "换成", "改成", "别打开", "不要打开", "取消", "算了", "重新")
+
+
+def extract_quick_open_intent(text: str) -> str | None:
+    """Return a canonical app name for a clear, low-risk leading '打开 X' clause."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    m = re.match(r"^(?:请|帮我|麻烦)?\s*(打开|启动|开一下|切到|切换到)\s*(.+)$", t)
+    if not m:
+        return None
+    rest = m.group(2)
+    clause = re.split(r"[，,。.!！?？；;]|然后|接着|并且|顺便|不对|不是|换成|改成", rest, maxsplit=1)[0].strip()
+    clause = re.sub(r"(吧|呢|一下|好吗|谢谢|呀|啊)$", "", clause).strip()
+    if not clause or clause.lower().startswith(("http://", "https://", "mailto:")):
+        return None
+    key = re.sub(r"\s+", " ", clause).lower()
+    for k, v in APP_ALIASES.items():
+        if key == k.lower():
+            return v
+    vals = {str(v).lower(): v for v in APP_ALIASES.values()}
+    if key in vals:
+        return vals[key]
+    return None
+
+
+def _early_target_aliases(target: str) -> list[str]:
+    out = {target.lower()}
+    for k, v in APP_ALIASES.items():
+        if str(v).lower() == target.lower():
+            out.add(str(k).lower())
+            out.add(str(v).lower())
+    return [x for x in out if x]
+
+
 CLEAR_WORDS = ("清除", "清空", "清掉", "清屏", "擦掉")
 
 
@@ -175,6 +214,10 @@ class DeepDiveController:
         self._pending_auth: PendingAuth | None = None
         self.confirm_ttl = float(os.environ.get("DEEPDIVE_CONFIRM_TTL", "30"))
         self._text_input_open = False
+        self._partial_prev_intent: str | None = None
+        self._partial_intent_count = 0
+        self._early_action: dict[str, Any] | None = None
+        self._last_early_ts = 0.0
         self.pending_sensitive: list[dict[str, Any]] | None = None
         self._pending_confirm_state: dict[str, Any] | None = None
         self.memory = MemoryStore()
@@ -316,7 +359,7 @@ class DeepDiveController:
                 continue
             try:
                 if kind == "partial":
-                    self._handle_partial(str(payload))
+                    self._handle_partial(payload)
                 elif kind == "final":
                     self._handle_final(payload)
                 elif kind == "text":
@@ -363,12 +406,161 @@ class DeepDiveController:
                 }
             )
 
-    def _handle_partial(self, text: str) -> None:
+    def _revert_early_action(self, early: dict[str, Any], reason: str) -> None:
+        target = str(early.get("target") or "")
+        prev = str(early.get("prev_app") or "")
+        restored = False
+        if prev and prev != target:
+            fn = getattr(self.executor, "focus_window", None)
+            if fn is not None:
+                try:
+                    restored = bool(fn(prev))
+                except Exception:
+                    restored = False
+        lead_ms = round((time.monotonic() - float(early.get("ts", time.monotonic()))) * 1000.0, 1)
+        self._telemetry_safe(
+            {
+                "event": "early_action",
+                "phase": "reconcile",
+                "outcome": "undone",
+                "target": target,
+                "reason": reason[:60],
+                "restored_prev": restored,
+                "lead_ms": lead_ms,
+            }
+        )
+        self.bridge.set_status("已撤销提前动作")
+
+    def _reconcile_early_action(self, final_text: str) -> str | None:
+        early = self._early_action
+        if early is None:
+            return None
+        self._early_action = None
+        target = str(early.get("target") or "")
+        squashed = _squash(final_text)
+        target_aliases = _early_target_aliases(target)
+        mentions_target = any(a and a in squashed for a in target_aliases)
+        correction = any(c in squashed for c in EARLY_CORRECTION_CUES)
+        final_intent = extract_quick_open_intent(final_text)
+        continuation = any(squashed.startswith(p) for p in EARLY_CONTINUATION_PREFIXES)
+        accepted = False
+        reason = ""
+        if correction:
+            reason = "correction"
+        elif final_intent is not None and final_intent != target:
+            reason = "different_intent"
+        elif mentions_target or continuation:
+            accepted = True
+        else:
+            reason = "no_target_mention"
+        if accepted:
+            lead_ms = round((time.monotonic() - float(early.get("ts", time.monotonic()))) * 1000.0, 1)
+            self._telemetry_safe(
+                {
+                    "event": "early_action",
+                    "phase": "reconcile",
+                    "outcome": "accepted",
+                    "target": target,
+                    "lead_ms": lead_ms,
+                }
+            )
+            self.bridge.set_status(f"已提前打开 {target}")
+            return target
+        self._revert_early_action(early, reason)
+        return None
+
+    def _fire_early_open(self, target: str, partial_text: str, zone: str) -> None:
+        prev = ""
+        try:
+            prev = str(frontmost_app().get("app") or "")
+        except Exception:
+            prev = ""
+        fn = getattr(self.executor, "open_app", None)
+        ok = False
+        if fn is not None:
+            try:
+                ok = bool(fn(target))
+            except Exception:
+                ok = False
+        now = time.monotonic()
+        self._last_early_ts = now
+        self._telemetry_safe(
+            {
+                "event": "early_action",
+                "phase": "fired",
+                "outcome": "fired" if ok else "failed",
+                "action": "open_app",
+                "target": target,
+                "ok": bool(ok),
+                "zone": zone,
+                "trigger": "stable_partial",
+                "partial_chars": len(partial_text),
+            }
+        )
+        if not ok:
+            return
+        self._early_action = {
+            "target": target,
+            "prev_app": prev,
+            "ts": now,
+            "partial": partial_text,
+            "ok": True,
+            "zone": zone,
+        }
+        self.bridge.show_toast(f"提前打开 {target}…", 2500)
+        self.bridge.set_status(f"已提前打开 {target}")
+
+    def _handle_partial(self, payload: Any) -> None:
+        if isinstance(payload, str):
+            text, zone = payload, "unknown"
+        elif isinstance(payload, Transcript):
+            text, zone = payload.text or "", payload.voiceprint_zone or "unknown"
+        elif isinstance(payload, (tuple, list)) and payload:
+            text = str(payload[0] or "")
+            zone = str(payload[1]) if len(payload) > 1 else "unknown"
+        else:
+            text, zone = str(payload or ""), "unknown"
+        text = text.strip()
         if self.busy and is_stop_text(text):
             self._request_stop("语音打断")
             return
-        if not self.busy and not self._has_pending_confirm() and text.strip():
-            self.bridge.set_status(f"正在听：{text.strip()[-18:]}")
+        if not text:
+            return
+        if self._early_action is not None and self._has_pending_confirm():
+            early = self._early_action
+            self._early_action = None
+            self._revert_early_action(early, "pending_confirm")
+        if self.busy or self._has_pending_confirm() or not self.awake or self.pen_mode or self._text_input_open:
+            self._partial_prev_intent = None
+            self._partial_intent_count = 0
+            if not self.busy and not self._has_pending_confirm():
+                self.bridge.set_status(f"正在听：{text[-18:]}")
+            return
+        self.bridge.set_status(f"正在听：{text[-18:]}")
+        # Stable low-risk early first step: only a calibrated owner (or explicitly
+        # disabled voiceprint) saying a clear leading "打开 X" clause twice in a row.
+        intent = extract_quick_open_intent(text)
+        if intent is None:
+            self._partial_prev_intent = None
+            self._partial_intent_count = 0
+            return
+        if intent == self._partial_prev_intent:
+            self._partial_intent_count += 1
+        else:
+            self._partial_prev_intent = intent
+            self._partial_intent_count = 1
+        if (
+            self._partial_intent_count >= 2
+            and zone in EARLY_ACTION_ZONES
+            and (time.monotonic() - self._last_early_ts) >= 2.0
+        ):
+            if self._early_action is not None:
+                if self._early_action.get("target") == intent:
+                    return
+                early = self._early_action
+                self._early_action = None
+                self._revert_early_action(early, "new_intent")
+            self._fire_early_open(intent, text, zone)
 
     def _build_addressee_meta(self, text: str, zone: str) -> dict[str, Any]:
         age = (time.monotonic() - self._last_ai_ts) if self._last_ai_ts else 999.0
@@ -448,30 +640,61 @@ class DeepDiveController:
 
     def _handle_final(self, tr: Transcript) -> None:
         if not tr.voiceprint_pass:
+            if self._early_action is not None:
+                early = self._early_action
+                self._early_action = None
+                self._revert_early_action(early, "voiceprint_failed")
             self.bridge.set_status("声纹不匹配，已忽略")
             return
         # Late voice finals after sleep must be discarded (typed input stays allowed).
         audio_awake = bool(getattr(self.audio, "awake", self.awake))
         if not self.awake or not audio_awake:
             return
-        self._handle_user_text((tr.text or "").strip(), tr.embedding, tr.voiceprint_zone)
+        text = (tr.text or "").strip()
+        if not text:
+            return
+        early_opened = self._reconcile_early_action(text) if self._early_action is not None else None
+        self._handle_user_text(
+            text,
+            tr.embedding,
+            tr.voiceprint_zone,
+            [early_opened] if early_opened else None,
+        )
 
-    def _handle_user_text(self, text: str, emb: Any = None, zone: str = "text") -> None:
+    def _handle_user_text(
+        self,
+        text: str,
+        emb: Any = None,
+        zone: str = "text",
+        early_opened: list[str] | None = None,
+    ) -> None:
         text = (text or "").strip()
         if not text:
             return
         # Stop / reject has highest priority and must run BEFORE probing windows/AX.
         if is_stop_text(text):
+            if self._early_action is not None:
+                early = self._early_action
+                self._early_action = None
+                self._revert_early_action(early, "stop")
             if self.busy or self._has_pending_confirm():
                 self._request_stop("语音停止" if zone != "text" else "文字停止")
             return
         if is_clear_command(text):
+            if self._early_action is not None:
+                early = self._early_action
+                self._early_action = None
+                self._revert_early_action(early, "clear")
             if self._has_pending_confirm():
                 self._reject_pending_confirm("已清除")
                 return
             self.bridge.clear_annotations()
             self.bridge.set_status("已清除标注")
             return
+        if self._early_action is not None and zone == "text":
+            maybe = self._reconcile_early_action(text)
+            if maybe:
+                early_opened = [maybe]
         # While awaiting authorization the ordinary queue is frozen.
         if self._has_pending_confirm():
             if is_reject_text(text):
@@ -484,6 +707,8 @@ class DeepDiveController:
             self.bridge.set_status("等待确认：请点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
             return
         meta = self._build_addressee_meta(text, zone)
+        if early_opened:
+            meta["early_opened"] = list(early_opened)
         # Voiceprint self-calibration is deferred until the planner verifies this
         # utterance was actually addressed to us (never learn from overheard talk).
         if emb is not None:
@@ -960,6 +1185,7 @@ class DeepDiveController:
             "voice_emb": voice_emb,
             "voiceprint_zone": str(meta.get("voiceprint_zone") or ""),
             "in_call_app": bool(meta.get("in_call_app")),
+            "early_opened": list(meta.get("early_opened") or []),
             "outcome": "pending",
             "steps_executed": 0,
             "last_error": "",
@@ -1115,6 +1341,7 @@ class DeepDiveController:
                     )
                 },
                 "memory_recent": list(state.get("memory_recent") or []),
+                "early_opened": list(state.get("early_opened") or []),
                 "user_drew_ink": draw_ink,
                 "stuck_hint": str(state.get("stuck_hint") or ""),
             }

@@ -276,7 +276,9 @@ class LocalSenseVoice:
             return Transcript(text="")
 
         vp_pass, vp_zone, vp_score, vp_ms, emb = (True, "partial", None, 0.0, None)
-        if not is_partial and voiceprint:
+        if voiceprint:
+            # Evaluating the voiceprint on partials lets the client keep early,
+            # low-risk actions restricted to a calibrated owner voice.
             vp_pass, vp_zone, vp_score, vp_ms, emb = self.voiceprint.evaluate(audio_f32, SAMPLE_RATE)
 
         t0 = time.perf_counter()
@@ -459,7 +461,7 @@ class AudioEngine:
 
     def __init__(
         self,
-        on_partial: Callable[[str], None],
+        on_partial: Callable[[Any], None],
         on_final: Callable[[Transcript], None],
         on_state: Callable[[str], None],
         start_awake: bool | None = None,
@@ -683,9 +685,9 @@ class AudioEngine:
                     if sum(int(f.size) for f in speech_buf) >= int(0.35 * SAMPLE_RATE):
                         audio = np.concatenate(speech_buf)
                         try:
-                            tr = self.engine.transcribe(audio, is_partial=True, voiceprint=False)
-                            if tr.text and tr.text.strip():
-                                self.on_partial(tr.text)
+                            tr = self.engine.transcribe(audio, is_partial=True, voiceprint=True)
+                            if tr.text and tr.text.strip() and tr.voiceprint_pass:
+                                self.on_partial((tr.text, tr.voiceprint_zone))
                         except Exception:
                             pass
                 if silence_frames * (FRAME_SIZE / SAMPLE_RATE) >= SILENCE_END_S:

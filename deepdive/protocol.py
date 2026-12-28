@@ -31,6 +31,7 @@ class PlanRequest(BaseModel):
     addressee_hint: str = ""  # "" | "force" | "uncertain"
     addressee_ctx: dict[str, Any] = Field(default_factory=dict)
     memory_recent: list[str] = Field(default_factory=list)
+    early_opened: list[str] = Field(default_factory=list)
     user_drew_ink: bool = False
     stuck_hint: str = ""
 
