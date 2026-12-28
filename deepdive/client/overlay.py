@@ -380,6 +380,15 @@ class OverlayWindow(QWidget):
 
     def paintEvent(self, event: Any) -> None:
         painter = QPainter(self)
+        try:
+            self._paint_all(painter)
+        except Exception:
+            # Never let a rendering error leave an active painter / crash Qt.
+            pass
+        finally:
+            painter.end()
+
+    def _paint_all(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
 
@@ -420,7 +429,6 @@ class OverlayWindow(QWidget):
             self._paint_hint(painter, "圈选模式：按住拖动画红圈 · Esc 清除退出")
         elif self.show_status:
             self._paint_status(painter)
-        painter.end()
 
     @staticmethod
     def _parse_color(value: Any, default: QColor, alpha: int = 236) -> QColor:

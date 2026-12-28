@@ -232,6 +232,12 @@ class GatewayClient:
             raise RuntimeError(f"gateway HTTP {r.status_code}: {detail[:300]}")
         return r.json()
 
+    def close(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
+
 
 class DeepDiveController:
     def __init__(self, bridge: OverlayBridge, ink_state: InkState) -> None:
@@ -277,6 +283,7 @@ class DeepDiveController:
         self._last_ai_said = ""
         self._last_mouse_pos: tuple[float, float] | None = None
         self._threads: list[threading.Thread] = []
+        self._resources_closed = False
 
         self.audio = AudioEngine(
             on_partial=lambda t: self.event_q.put(("partial", t)),
@@ -325,6 +332,21 @@ class DeepDiveController:
         self.hotkeys.stop()
         self.mouse_monitor.stop()
         self._kill_tts()
+        for t in list(self._threads):
+            if t.is_alive() and t is not threading.current_thread():
+                try:
+                    t.join(timeout=0.3)
+                except Exception:
+                    pass
+        if not self._resources_closed:
+            self._resources_closed = True
+            for obj in (self.client, self.memory):
+                close = getattr(obj, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        pass
 
     def _startup_checks(self) -> None:
         # gateway health
