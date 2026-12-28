@@ -34,6 +34,7 @@ from .capture import capture_jpeg, get_screen_size
 from .executor import MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
 from .memory import MemoryStore
+from ..metrics import Telemetry
 from .overlay import ConfirmBarWindow, InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
 
 log = logging.getLogger("deepdive.client")
@@ -174,6 +175,8 @@ class DeepDiveController:
         self.pending_sensitive: list[dict[str, Any]] | None = None
         self._pending_confirm_state: dict[str, Any] | None = None
         self.memory = MemoryStore()
+        self.telemetry = Telemetry()
+        self._frame_seq = 0
         self.history: list[str] = []
         self._tts_proc: subprocess.Popen | None = None
         self._last_stop_ts = 0.0
@@ -294,6 +297,12 @@ class DeepDiveController:
 
     def _on_draw(self, data: dict[str, Any]) -> None:
         self.bridge.show_drawing(data)
+
+    def _telemetry_safe(self, event: dict[str, Any]) -> None:
+        try:
+            self.telemetry.record(event)
+        except Exception:
+            pass
 
     # -- event loop (audio / hotkey events) --------------------------------
     def _event_loop(self) -> None:
@@ -416,6 +425,18 @@ class DeepDiveController:
     def _reject_pending_confirm(self, status: str = "已取消操作") -> None:
         if not self._has_pending_confirm():
             return
+        pstate = self._pending_confirm_state
+        auth = self._pending_auth
+        if auth is not None:
+            self._telemetry_safe(
+                {
+                    "event": "task",
+                    "task_id": auth.task_gen,
+                    "outcome": "rejected",
+                    "steps_executed": int((pstate or {}).get("steps_executed", 0)),
+                    "error": status[:60],
+                }
+            )
         self._clear_pending_confirm(invalidate=True)
         clear_confirm = getattr(self.bridge, "clear_confirm", None)
         if clear_confirm is None:
@@ -728,7 +749,7 @@ class DeepDiveController:
         state["voice_emb"] = None
 
     def _record_memory(self, state: dict[str, Any], gen: int | None = None, token: int | None = None) -> None:
-        if not state.get("addressed_once") or self.memory is None:
+        if not CONFIG.memory_enabled or not state.get("addressed_once") or self.memory is None:
             return
         # Never persist a stale/cancelled task as completed.
         if self._stop_requested.is_set():
@@ -740,16 +761,50 @@ class DeepDiveController:
         try:
             hist = state.get("hist") or []
             actions_txt = " | ".join(hist[-4:])
+            outcome = str(state.get("outcome") or "")
+            if outcome == "cancelled":
+                return
             summary = state.get("last_summary") or (hist[-1] if hist else "")
+            if outcome and outcome != "completed":
+                summary = f"[{outcome}] {summary}"
             self.memory.add_event(
                 user_text=str(state.get("text", "")),
                 app=str(state.get("last_app", "")),
                 window=str(state.get("last_title", "")),
-                summary=str(summary),
+                summary=str(summary)[:300],
                 actions=actions_txt,
             )
         except Exception:
             pass
+
+    def _finalize_task(self, state: dict[str, Any], gen: int, token: int) -> None:
+        if self._stop_requested.is_set() or gen != self._task_gen:
+            state["outcome"] = "cancelled"
+        elif state.get("outcome") in (None, "", "running", "pending"):
+            state["outcome"] = "max_steps"
+            state.setdefault("hist", []).append("达到最大步数上限，任务未完成")
+            self.bridge.show_callout(
+                {
+                    "x": 500,
+                    "y": 420,
+                    "title": "任务尚未完成",
+                    "text": "已达到最大步数上限，请查看当前界面或补充指令后继续。",
+                    "circle": False,
+                    "duration_ms": 10000,
+                }
+            )
+            self.bridge.set_status("任务未完成（步数上限）")
+        self._record_memory(state, gen, token)
+        self._telemetry_safe(
+            {
+                "event": "task",
+                "task_id": gen,
+                "outcome": str(state.get("outcome") or "unknown"),
+                "steps_executed": int(state.get("steps_executed", 0)),
+                "max_steps": CONFIG.max_steps,
+                "error": str(state.get("last_error") or "")[:80],
+            }
+        )
 
     def _execute_confirmed(self) -> None:
         auth = self._pending_auth
@@ -769,11 +824,29 @@ class DeepDiveController:
             else:
                 err = auth.check_window_and_targets(cur_ctx)
         if err:
+            self._telemetry_safe(
+                {
+                    "event": "confirm",
+                    "task_id": auth.task_gen,
+                    "outcome": "rejected",
+                    "reason": err[:80],
+                    "wait_ms": round((time.monotonic() - auth.created) * 1000.0, 1),
+                }
+            )
             self._reject_pending_confirm(f"确认无效：{err}")
             return
         actions = list(auth.actions)
         errors = validate_actions(actions)
         if errors:
+            self._telemetry_safe(
+                {
+                    "event": "confirm",
+                    "task_id": auth.task_gen,
+                    "outcome": "rejected",
+                    "reason": "validation: " + "; ".join(errors)[:60],
+                    "wait_ms": round((time.monotonic() - auth.created) * 1000.0, 1),
+                }
+            )
             self._clear_pending_confirm(invalidate=True)
             self.bridge.clear_annotations()
             self.bridge.set_status("确认动作校验失败，已取消")
@@ -800,17 +873,54 @@ class DeepDiveController:
 
         sw, sh = get_screen_size()
         self.bridge.set_status("DeepDive 执行已确认操作…")
+        t_exec = time.monotonic()
         results = self.executor.execute_batch(actions, sw, sh)
+        exec_ms = (time.monotonic() - t_exec) * 1000.0
         desc = ", ".join(f"{r['act']}:{'ok' if r['ok'] else r.get('error', 'failed')}" for r in results)
         pstate["hist"].append("确认执行: " + desc)
-        if self._stop_requested.is_set() or auth.task_gen != self._task_gen:
+        pstate["steps_executed"] = int(pstate.get("steps_executed", 0)) + 1
+        failed = [r for r in results if not r.get("ok")]
+        self._telemetry_safe(
+            {
+                "event": "confirm",
+                "task_id": auth.task_gen,
+                "outcome": "action_failed" if failed else "executed",
+                "wait_ms": round((time.monotonic() - auth.created) * 1000.0, 1),
+                "execute_ms": round(exec_ms, 1),
+                "action_count": len(actions),
+                "actions": [str(a.get("act", "")) for a in actions],
+            }
+        )
+        if failed:
+            msg = "; ".join(f"{r.get('act')}:{r.get('error') or 'failed'}" for r in failed)
+            pstate["outcome"] = "action_failed"
+            pstate["last_error"] = msg
+            self.bridge.show_callout(
+                {
+                    "x": 500,
+                    "y": 420,
+                    "title": "操作未完成",
+                    "text": msg[:140],
+                    "circle": False,
+                    "duration_ms": 10000,
+                }
+            )
+            self.bridge.set_status("操作未完成")
             self.history = pstate["hist"][-8:]
+            self._finalize_task(pstate, auth.task_gen, auth.plan_token)
+            return
+        if self._stop_requested.is_set() or auth.task_gen != self._task_gen:
+            pstate["outcome"] = "cancelled"
+            self.history = pstate["hist"][-8:]
+            self._finalize_task(pstate, auth.task_gen, auth.plan_token)
             return
         if pstate.get("was_done", True):
+            pstate["outcome"] = "completed"
             self.history = pstate["hist"][-8:]
-            self._record_memory(pstate, auth.task_gen, auth.plan_token)
+            self._finalize_task(pstate, auth.task_gen, auth.plan_token)
             return
         # Sensitive action was only one step of a multi-step goal: keep going.
+        pstate["outcome"] = "running"
         self._plan_loop(pstate, start_step=int(pstate.get("next_step", 2)))
         self.history = pstate["hist"][-8:]
 
@@ -847,6 +957,9 @@ class DeepDiveController:
             "voice_emb": voice_emb,
             "voiceprint_zone": str(meta.get("voiceprint_zone") or ""),
             "in_call_app": bool(meta.get("in_call_app")),
+            "outcome": "pending",
+            "steps_executed": 0,
+            "last_error": "",
         }
         self._plan_loop(state, start_step=1)
         self.history = state["hist"][-8:]
@@ -879,6 +992,7 @@ class DeepDiveController:
         hist: list[str] = state["hist"]
         gen = self._task_gen
         token = self._plan_token
+        state["outcome"] = "running"
 
         for step in range(max(1, int(start_step)), max(1, CONFIG.max_steps) + 1):
             if self._stop_requested.is_set() or gen != self._task_gen:
@@ -891,19 +1005,53 @@ class DeepDiveController:
             if live:
                 self.bridge.set_status(f"执行纠偏：{live[-1][:16]}")
 
+            t_step = time.monotonic()
+            step_metrics: dict[str, Any] = {
+                "event": "step",
+                "task_id": gen,
+                "plan_token": token,
+                "step": step,
+                "frame_id": 0,
+                "frame_bytes": 0,
+                "screen_w": 0,
+                "screen_h": 0,
+                "capture_ms": 0.0,
+                "context_ms": 0.0,
+                "plan_ms": 0.0,
+                "gateway_ms": None,
+                "execute_ms": 0.0,
+                "settle_ms": 0.0,
+                "action_count": 0,
+                "actions": [],
+                "outcome": "running",
+            }
+
+            def emit_step(outcome: str, **extra: Any) -> None:
+                step_metrics.update(extra)
+                step_metrics["outcome"] = outcome
+                step_metrics["step_total_ms"] = round((time.monotonic() - t_step) * 1000.0, 1)
+                self._telemetry_safe(dict(step_metrics))
+
             # Ink may be added mid-task; always reflect the latest strokes.
             draw_ink = bool(self.ink_state)
+            t_cap = time.monotonic()
             try:
-                frame_b64, sw, sh, _ = capture_jpeg(
+                frame_b64, sw, sh, jpeg_bytes = capture_jpeg(
                     strokes=self.ink_state.snapshot(),
                     before=self.bridge.hide_overlay,
                     after=self.bridge.show_overlay,
                 )
             except Exception as e:
+                step_metrics["capture_ms"] = round((time.monotonic() - t_cap) * 1000.0, 1)
                 if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
                     break
                 if token != self._plan_token:
+                    emit_step("superseded")
                     continue
+                emit_step("capture_error", note=str(e)[:80])
+                state["outcome"] = "capture_error"
+                state["last_error"] = str(e)[:120]
                 self.bridge.show_callout(
                     {
                         "x": 500,
@@ -915,17 +1063,33 @@ class DeepDiveController:
                     }
                 )
                 self.bridge.set_status("截屏失败")
+                self._finalize_task(state, gen, token)
                 return
+            step_metrics["capture_ms"] = round((time.monotonic() - t_cap) * 1000.0, 1)
+            frame_bytes = len(jpeg_bytes) if jpeg_bytes is not None else len(frame_b64)
+            self._frame_seq += 1
+            step_metrics.update(
+                frame_id=self._frame_seq,
+                frame_bytes=int(frame_bytes),
+                screen_w=int(sw),
+                screen_h=int(sh),
+            )
             if self._stop_requested.is_set() or gen != self._task_gen:
+                emit_step("cancelled")
                 break
             if token != self._plan_token:
+                emit_step("superseded")
                 continue
             self.executor.set_screen(sw, sh)
+            t_ctx = time.monotonic()
             ctx = collect_context(mode=mode)
+            step_metrics["context_ms"] = round((time.monotonic() - t_ctx) * 1000.0, 1)
             ctx["mode"] = mode
             if self._stop_requested.is_set() or gen != self._task_gen:
+                emit_step("cancelled")
                 break
             if token != self._plan_token:
+                emit_step("superseded")
                 continue
             payload = {
                 "frame_b64": frame_b64,
@@ -949,16 +1113,25 @@ class DeepDiveController:
             }
             self.bridge.set_status("DeepDive 思考中…")
             if self._stop_requested.is_set() or gen != self._task_gen:
+                emit_step("cancelled")
                 break
             if token != self._plan_token:
+                emit_step("superseded")
                 continue
+            t_plan = time.monotonic()
             try:
                 resp = self._request_plan_cancellable(payload, token, gen, timeout=80.0)
             except Exception as e:
+                step_metrics["plan_ms"] = round((time.monotonic() - t_plan) * 1000.0, 1)
                 if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
                     break
                 if token != self._plan_token:
+                    emit_step("superseded")
                     continue
+                emit_step("model_error", note=str(e)[:80])
+                state["outcome"] = "model_error"
+                state["last_error"] = str(e)[:120]
                 self.bridge.show_callout(
                     {
                         "x": 500,
@@ -970,21 +1143,31 @@ class DeepDiveController:
                     }
                 )
                 self.bridge.set_status("模型请求失败")
+                self._finalize_task(state, gen, token)
                 return
+            step_metrics["plan_ms"] = round((time.monotonic() - t_plan) * 1000.0, 1)
             if resp is None:
                 if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
                     break
                 # Steering invalidated this revision: re-plan immediately with the correction.
+                emit_step("superseded")
                 continue
             # Never apply a late response after stop/sleep/steering.
             if self._stop_requested.is_set() or gen != self._task_gen:
+                emit_step("cancelled")
                 break
             if token != self._plan_token:
+                emit_step("superseded")
                 continue
 
-            resp.pop("_latency_ms", None)
+            gw_latency = resp.pop("_latency_ms", None)
+            if gw_latency is not None:
+                step_metrics["gateway_ms"] = gw_latency
             if not coerce_bool(resp.get("addressed", True), True):
                 hist.append(f"用户: {text} -> 未对你说话({str(resp.get('reason', ''))[:24]})")
+                state["outcome"] = "not_addressed"
+                emit_step("not_addressed")
                 break
             state["addressed_once"] = True
             self._maybe_learn_voiceprint(state)
@@ -1025,6 +1208,8 @@ class DeepDiveController:
             if errors:
                 msg = "；".join(errors)[:180]
                 hist.append(f"步骤{step}: 计划被安全校验拒绝: {msg}")
+                state["outcome"] = "rejected_invalid"
+                state["last_error"] = msg
                 self.bridge.show_callout(
                     {
                         "x": 500,
@@ -1036,11 +1221,19 @@ class DeepDiveController:
                     }
                 )
                 self.bridge.set_status("已拒绝执行无效计划")
+                emit_step(
+                    "rejected_invalid",
+                    note=msg[:80],
+                    action_count=len(actions),
+                    actions=[str(a.get("act", "")) for a in actions],
+                )
                 break
 
             if self._stop_requested.is_set() or gen != self._task_gen:
+                emit_step("cancelled")
                 break
             if token != self._plan_token:
+                emit_step("superseded")
                 continue
 
             # Authorization gate: model `sensitive` OR independent local risk assessment.
@@ -1048,8 +1241,10 @@ class DeepDiveController:
             model_sensitive = coerce_bool(resp.get("sensitive", False), False)
             if actions and (model_sensitive or local_reasons):
                 if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
                     break
                 if token != self._plan_token:
+                    emit_step("superseded")
                     continue
                 reasons = local_reasons or ["模型标记为高风险操作"]
                 auth = PendingAuth(actions, ctx, reasons, token, gen, self.confirm_ttl)
@@ -1058,6 +1253,7 @@ class DeepDiveController:
                 self._pending_auth = auth
                 state["was_done"] = coerce_bool(resp.get("done", True), True)
                 state["next_step"] = step + 1
+                state["outcome"] = "awaiting_confirm"
                 summary = summarize_pending(actions, ctx, reasons, self.confirm_ttl)
                 self.bridge.show_callout(
                     {
@@ -1077,12 +1273,19 @@ class DeepDiveController:
                     except Exception:
                         pass
                 hist.append(f"用户: {text} -> 等待确认({len(actions)} actions)")
+                emit_step(
+                    "awaiting_confirm",
+                    action_count=len(actions),
+                    actions=[str(a.get("act", "")) for a in actions],
+                )
                 return
 
             if actions:
                 if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
                     break
                 if token != self._plan_token:
+                    emit_step("superseded")
                     continue
                 self.bridge.set_status("DeepDive 执行中…")
                 sig = json.dumps(actions, sort_keys=True, ensure_ascii=False)
@@ -1093,25 +1296,52 @@ class DeepDiveController:
                     state["repeat_count"] = 1
                 if int(state.get("repeat_count", 0)) >= 3:
                     state["stuck_hint"] = "连续多次相同动作未完成，请立即换策略或结束。"
+                t_exec = time.monotonic()
                 results = self.executor.execute_batch(actions, sw, sh)
+                step_metrics["execute_ms"] = round((time.monotonic() - t_exec) * 1000.0, 1)
+                step_metrics["action_count"] = len(actions)
+                step_metrics["actions"] = [str(a.get("act", "")) for a in actions]
                 acts_desc = ", ".join(
                     f"{r.get('act')}:{'ok' if r.get('ok') else (r.get('error') or 'failed')}" for r in results
                 )
                 hist.append(f"步骤{step}: {acts_desc}")
+                state["steps_executed"] = int(state.get("steps_executed", 0)) + 1
+                failed = [r for r in results if not r.get("ok")]
+                step_metrics["failed_actions"] = len(failed)
+                if failed:
+                    msg = "; ".join(f"{r.get('act')}:{r.get('error') or 'failed'}" for r in failed)
+                    state["outcome"] = "action_failed"
+                    state["last_error"] = msg
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 420,
+                            "title": "操作未完成",
+                            "text": msg[:140],
+                            "circle": False,
+                            "duration_ms": 10000,
+                        }
+                    )
+                    self.bridge.set_status("操作未完成")
+                    emit_step("action_failed", note=msg[:80])
+                    break
             else:
                 hist.append(f"步骤{step}: 无动作 speak={speak[:30]}")
 
             if self._stop_requested.is_set() or gen != self._task_gen:
+                emit_step("cancelled")
                 break
             if token != self._plan_token:
                 # Steering arrived during execution: discard this revision's `done` and re-plan.
+                emit_step("superseded")
                 continue
             done_flag = coerce_bool(resp.get("done", True), True)
             if actions and not done_flag:
                 # Let the UI settle before the next fresh frame, but cut short on stop/steering.
                 acts = {str(a.get("act", "")) for a in actions}
                 settle_s = 0.55 if acts & {"open_app", "focus_window"} else 0.30
-                settle_end = time.monotonic() + settle_s
+                t_settle = time.monotonic()
+                settle_end = t_settle + settle_s
                 while time.monotonic() < settle_end:
                     if (
                         self._stop_requested.is_set()
@@ -1121,13 +1351,20 @@ class DeepDiveController:
                     ):
                         break
                     time.sleep(0.03)
+                step_metrics["settle_ms"] = round((time.monotonic() - t_settle) * 1000.0, 1)
                 if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
                     break
                 if token != self._plan_token:
+                    emit_step("superseded")
                     continue
             if done_flag:
+                state["outcome"] = "completed"
+                emit_step("completed")
                 break
-        self._record_memory(state, gen, token)
+            state["outcome"] = "running"
+            emit_step("continue")
+        self._finalize_task(state, gen, token)
 
     # -- TTS ---------------------------------------------------------------
     def _speak(self, text: str) -> None:

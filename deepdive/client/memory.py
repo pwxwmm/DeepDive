@@ -41,20 +41,33 @@ class MemoryStore:
         if self._conn is None:
             return
         now = time.time()
+        cutoff = now - float(CONFIG.memory_days) * 86400.0
         with self._lock:
             try:
                 self._conn.execute(
                     "INSERT INTO events (ts, user_text, app, window, summary, actions) VALUES (?, ?, ?, ?, ?, ?)",
                     (now, (user_text or "")[:300], (app or "")[:80], (window or "")[:120], (summary or "")[:300], (actions or "")[:600]),
                 )
+                # Retention: keep at most 300 rows and drop entries older than memory_days.
+                self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
                 self._conn.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 300)")
+                self._conn.commit()
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        if self._conn is None:
+            return
+        with self._lock:
+            try:
+                self._conn.execute("DELETE FROM events")
                 self._conn.commit()
             except Exception:
                 pass
 
     def recent(self, limit: int = 5, max_age_s: float = 3600.0) -> list[str]:
         """Return compact recent-task strings, oldest -> newest."""
-        if self._conn is None:
+        if self._conn is None or not CONFIG.memory_enabled:
             return []
         cutoff = time.time() - max(0.0, max_age_s)
         with self._lock:

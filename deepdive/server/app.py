@@ -60,16 +60,16 @@ async def api_plan(req: PlanRequest, token: str | None = Header(default=None, al
     try:
         step = await plan_step_async(req)
     except ModelError as e:
-        log.warning("plan failed: %s", e)
+        # Privacy: never log instruction text or upstream response bodies.
+        log.warning("plan failed: %s", type(e).__name__)
         raise HTTPException(status_code=502, detail=str(e)) from e
     except Exception as e:  # defensive: never leak stack traces with secrets
         log.exception("unexpected plan error")
         raise HTTPException(status_code=500, detail=f"internal error: {type(e).__name__}") from e
     ms = (time.perf_counter() - t0) * 1000.0
     log.info(
-        "plan step=%s text=%r -> addressed=%s done=%s actions=%s %.0fms",
+        "plan step=%s addressed=%s done=%s actions=%s %.0fms",
         req.step,
-        req.user_text[:40],
         step.addressed,
         step.done,
         [a.get("act") for a in step.actions],

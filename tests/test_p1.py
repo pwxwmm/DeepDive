@@ -121,9 +121,17 @@ class _FakeMemory:
 def _make_qt_env(monkeypatch, qapp, client):
     import deepdive.client.app as app_mod
 
+    class _FakeTelemetry:
+        def __init__(self, *a, **k):
+            self.events = []
+
+        def record(self, event):
+            self.events.append(dict(event))
+
     monkeypatch.setattr(app_mod, "AudioEngine", _FakeAudio)
     monkeypatch.setattr(app_mod, "MacExecutor", _FakeExecutor)
     monkeypatch.setattr(app_mod, "MemoryStore", _FakeMemory)
+    monkeypatch.setattr(app_mod, "Telemetry", _FakeTelemetry)
     monkeypatch.setattr(app_mod, "capture_jpeg", lambda **kw: ("FRAME", 1440, 900, b"jpeg"))
     monkeypatch.setattr(
         app_mod,

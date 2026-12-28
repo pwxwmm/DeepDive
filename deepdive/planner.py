@@ -8,9 +8,12 @@ Supports:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -36,6 +39,70 @@ _BOOL_FIELDS = ("clear", "press_enter", "click_first", "circle")
 
 _sync_client: httpx.Client | None = None
 _async_client: httpx.AsyncClient | None = None
+
+# Verified payload-variant cache per (endpoint, model), persisted locally so a
+# provider that rejects json_schema doesn't cost 3 attempts on every single step.
+_caps_lock = threading.Lock()
+_caps_loaded = False
+_caps_cache: dict[str, int] = {}
+
+
+def _cap_key() -> str:
+    raw = f"{CONFIG.api_base}|{CONFIG.model}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _caps_path() -> Path:
+    return CONFIG.data_dir / "planner_caps.json"
+
+
+def _load_caps_locked() -> None:
+    global _caps_loaded
+    if _caps_loaded:
+        return
+    _caps_loaded = True
+    try:
+        p = _caps_path()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, int) and 0 <= v <= 2:
+                        _caps_cache[k] = v
+    except Exception:
+        pass
+
+
+def _get_cached_variant_index() -> int | None:
+    key = _cap_key()
+    with _caps_lock:
+        _load_caps_locked()
+        return _caps_cache.get(key)
+
+
+def _save_cached_variant_index(index: int) -> None:
+    key = _cap_key()
+    with _caps_lock:
+        _load_caps_locked()
+        if _caps_cache.get(key) == index:
+            return
+        _caps_cache[key] = int(index)
+        try:
+            p = _caps_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(_caps_cache, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            pass
+
+
+def reset_capability_cache() -> None:
+    """Test/helper hook: forget in-memory persisted variant choices."""
+    global _caps_loaded
+    with _caps_lock:
+        _caps_loaded = False
+        _caps_cache.clear()
 
 
 def _get_sync_client() -> httpx.Client:
@@ -563,6 +630,15 @@ def _variants(stream: bool, max_tokens: int, schema: dict[str, Any] | None) -> l
     return [full, mid, minimal]
 
 
+def _ordered_variants(variants: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+    cached = _get_cached_variant_index()
+    if cached is not None and 0 <= cached < len(variants):
+        order = [cached] + [i for i in range(len(variants)) if i != cached]
+    else:
+        order = list(range(len(variants)))
+    return [(i, variants[i]) for i in order]
+
+
 def _extract_content_from_sse_line(line: str) -> str:
     if not line.startswith("data:"):
         return ""
@@ -662,24 +738,25 @@ def plan_step(req: PlanRequest) -> StepResult:
     _, variants = _plan_payload_variants(req)
     last_err: Exception | None = None
     client = _get_sync_client()
-    for variant in variants:
+    for idx, variant in _ordered_variants(variants):
         try:
             raw = _sync_stream_once(client, url, headers, variant, timeout)
             step = normalize_step(raw)
             _ensure_explanation_sync(client, url, headers, req, step)
             apply_style_request(req.user_text, step)
+            _save_cached_variant_index(idx)
             return step
         except _HTTPStatusError as e:
             last_err = e
             if e.status in (400, 404, 422):
                 continue
+            if e.status in (401, 403):
+                raise ModelError(f"model authentication failed (HTTP {e.status})") from e
             raise ModelError(str(e)) from e
         except ModelError as e:
-            last_err = e
-            continue
-        except Exception as e:  # network / timeout
-            last_err = ModelError(f"model request failed: {type(e).__name__}: {e}")
-            continue
+            raise ModelError(str(e)) from e
+        except Exception as e:  # network / timeout -> don't multiply uploads by retries
+            raise ModelError(f"model request failed: {type(e).__name__}: {e}") from e
     raise ModelError(str(last_err) if last_err else "model request failed")
 
 
@@ -801,24 +878,25 @@ async def plan_step_async(req: PlanRequest) -> StepResult:
     _, variants = _plan_payload_variants(req)
     last_err: Exception | None = None
     client = _get_async_client()
-    for variant in variants:
+    for idx, variant in _ordered_variants(variants):
         try:
             raw = await _async_stream_once(client, url, headers, variant, timeout)
             step = normalize_step(raw)
             await _ensure_explanation_async(client, url, headers, req, step)
             apply_style_request(req.user_text, step)
+            _save_cached_variant_index(idx)
             return step
         except _HTTPStatusError as e:
             last_err = e
             if e.status in (400, 404, 422):
                 continue
+            if e.status in (401, 403):
+                raise ModelError(f"model authentication failed (HTTP {e.status})") from e
             raise ModelError(str(e)) from e
         except ModelError as e:
-            last_err = e
-            continue
+            raise ModelError(str(e)) from e
         except Exception as e:
-            last_err = ModelError(f"model request failed: {type(e).__name__}: {e}")
-            continue
+            raise ModelError(f"model request failed: {type(e).__name__}: {e}") from e
     raise ModelError(str(last_err) if last_err else "model request failed")
 
 

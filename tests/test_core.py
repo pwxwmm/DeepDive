@@ -383,9 +383,17 @@ def _make_controller(monkeypatch, client, ink_hook=None):
         def add_event(self, **kw):
             self.events.append(kw)
 
+    class FakeTelemetry:
+        def __init__(self, *a, **k):
+            self.events = []
+
+        def record(self, event):
+            self.events.append(dict(event))
+
     monkeypatch.setattr(app_mod, "AudioEngine", FakeAudio)
     monkeypatch.setattr(app_mod, "MacExecutor", FakeExecutor)
     monkeypatch.setattr(app_mod, "MemoryStore", FakeMemory)
+    monkeypatch.setattr(app_mod, "Telemetry", FakeTelemetry)
     monkeypatch.setattr(app_mod, "capture_jpeg", lambda **kw: ("FRAME", 1440, 900, b"jpeg"))
     monkeypatch.setattr(
         app_mod,

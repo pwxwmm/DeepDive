@@ -48,4 +48,6 @@ if [[ "$HEALTH_OK" -ne 1 ]]; then
 fi
 
 echo "[DeepDive] gateway: http://$HOST:$PORT  (log: $LOG)"
+# Client process never receives the model API key; only the gateway does.
+export DEEPDIVE_CLIENT_ONLY=1
 exec "$PY" -m deepdive.client.app "$@"
