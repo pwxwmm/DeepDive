@@ -142,6 +142,23 @@ def is_memory_show_command(text: str) -> bool:
     return _squash(text) in MEMORY_SHOW_WORDS
 
 
+SLEEP_COMMANDS = ("休眠", "睡眠", "关闭麦克风", "静音", "暂停聆听")
+WAKE_COMMANDS = ("唤醒", "打开麦克风", "开始聆听", "取消静音", "开始监听")
+DIAGNOSE_COMMANDS = ("诊断", "自检", "系统状态", "健康检查", "状态如何")
+
+
+def is_sleep_command(text: str) -> bool:
+    return _squash(text) in SLEEP_COMMANDS
+
+
+def is_wake_command(text: str) -> bool:
+    return _squash(text) in WAKE_COMMANDS
+
+
+def is_diagnose_command(text: str) -> bool:
+    return _squash(text) in DIAGNOSE_COMMANDS
+
+
 def detect_call_app() -> bool:
     """Best-effort: is the user likely in a meeting / call app right now?"""
     try:
@@ -183,8 +200,8 @@ class GatewayClient:
             h["X-DeepDive-Token"] = self.token
         return h
 
-    def health(self) -> dict[str, Any]:
-        r = self._client.get(f"{self.base_url}/api/health", headers=self._headers(), timeout=5.0)
+    def health(self, timeout: float = 5.0) -> dict[str, Any]:
+        r = self._client.get(f"{self.base_url}/api/health", headers=self._headers(), timeout=timeout)
         r.raise_for_status()
         return r.json()
 
@@ -401,8 +418,56 @@ class DeepDiveController:
                     self._reject_pending_confirm("已取消操作")
                 elif kind == "notice":
                     self._handle_notice(str(payload))
+                elif kind == "diagnose":
+                    self._handle_diagnose()
+                elif kind == "memory_show":
+                    self._handle_user_text("查看记忆", None, "text")
+                elif kind == "memory_reset":
+                    self._handle_user_text("清除记忆", None, "text")
             except Exception:
                 log.exception("event handler error (%s)", kind)
+
+    def _handle_diagnose(self) -> None:
+        lines: list[str] = []
+        try:
+            h = self.client.health(timeout=2.0)
+            configured = "已配置 API" if h.get("api_configured") else "未配置 API"
+            lines.append(f"模型网关: OK · {h.get('model', '?')} · {configured}")
+        except Exception as e:
+            lines.append(f"模型网关: 不可用（{type(e).__name__}）")
+        try:
+            ax_ok = bool(is_trusted())
+        except Exception:
+            ax_ok = False
+        screen_txt = "?"
+        try:
+            from Quartz import CGPreflightScreenCaptureAccess
+
+            screen_txt = "✓" if CGPreflightScreenCaptureAccess() else "✗"
+        except Exception:
+            pass
+        lines.append(f"权限: 辅助功能 {'✓' if ax_ok else '✗'} · 屏幕录制 {screen_txt}")
+        eng = getattr(self.audio, "engine", None)
+        audio_ok = bool(getattr(eng, "ready", False))
+        vp = getattr(eng, "voiceprint", None) if eng is not None else None
+        if vp is not None:
+            vp_txt = "已校准" if bool(getattr(vp, "is_calibrated", False)) else "学习中/未校准"
+        else:
+            vp_txt = "未加载"
+        lines.append(f"端侧语音: 模型 {'✓' if audio_ok else '✗'} · 声纹 {vp_txt}")
+        lines.append(f"会话: {'唤醒' if self.awake else '休眠'} · 语音回复 {'开' if CONFIG.voice_reply else '关'}")
+        lines.append(f"待确认: {'是' if self._has_pending_confirm() else '否'} · 任务: {'执行中' if self.busy else '空闲'}")
+        self.bridge.show_callout(
+            {
+                "x": 520,
+                "y": 340,
+                "title": "DeepDive 自检",
+                "text": "\n".join(lines)[:400],
+                "circle": False,
+                "duration_ms": 14000,
+            }
+        )
+        self.bridge.set_status("自检完成")
 
     def _handle_notice(self, msg: str) -> None:
         log.warning("notice: %s", msg)
@@ -742,6 +807,22 @@ class DeepDiveController:
                 }
             )
             self.bridge.set_status("已显示近期记忆")
+            return
+        if is_diagnose_command(text):
+            self._handle_diagnose()
+            return
+        if is_sleep_command(text):
+            if self.awake:
+                self._handle_awake()
+            else:
+                self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
+            return
+        if is_wake_command(text):
+            if not self.awake:
+                self._early_action = None
+                self.audio.set_awake(True)
+                self.awake = True
+                self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)")
             return
         if self._early_action is not None and zone == "text":
             maybe = self._reconcile_early_action(text)
@@ -1939,11 +2020,18 @@ def main() -> int:
     act_text = menu.addAction("文字指令  (⌥T)")
     act_clear = menu.addAction("清除 / 停止  (Esc)")
     menu.addSeparator()
+    act_mem_show = menu.addAction("查看近期记忆")
+    act_mem_reset = menu.addAction("清除记忆与上下文")
+    act_diag = menu.addAction("自检 / 状态")
+    menu.addSeparator()
     act_quit = menu.addAction("退出 DeepDive")
     act_awake.triggered.connect(lambda: controller.event_q.put(("awake", None)))
     act_pen.triggered.connect(lambda: controller.event_q.put(("pen", None)))
     act_text.triggered.connect(lambda: controller.event_q.put(("text_input", None)))
     act_clear.triggered.connect(lambda: controller.event_q.put(("escape", None)))
+    act_mem_show.triggered.connect(lambda: controller.event_q.put(("memory_show", None)))
+    act_mem_reset.triggered.connect(lambda: controller.event_q.put(("memory_reset", None)))
+    act_diag.triggered.connect(lambda: controller.event_q.put(("diagnose", None)))
     act_quit.triggered.connect(app.quit)
     tray.setContextMenu(menu)
 
