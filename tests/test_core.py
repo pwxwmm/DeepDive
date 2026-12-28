@@ -252,6 +252,275 @@ def test_full_duplex_text_helpers():
     assert not is_confirm_text("好的，帮我打开计算器并输入内容")
 
 
+class _FakeBridge:
+    def __init__(self):
+        self.statuses = []
+        self.callouts = []
+        self.annotations = []
+        self.drawings = []
+        self.toasts = []
+        self.busy = []
+        self.cleared = 0
+        self.pen = False
+
+    def set_status(self, s):
+        self.statuses.append(s)
+
+    def show_callout(self, d):
+        self.callouts.append(d)
+
+    def show_annotation(self, d):
+        self.annotations.append(d)
+
+    def show_drawing(self, d):
+        self.drawings.append(d)
+
+    def show_toast(self, t, duration_ms=3500):
+        self.toasts.append(t)
+
+    def set_busy(self, b):
+        self.busy.append(b)
+
+    def set_pen_mode(self, b):
+        self.pen = b
+
+    def clear_annotations(self):
+        self.cleared += 1
+
+    def hide_overlay(self, timeout=0.3):
+        pass
+
+    def show_overlay(self, timeout=0.3):
+        pass
+
+
+def _make_controller(monkeypatch, client, ink_hook=None):
+    import threading
+    from types import SimpleNamespace
+
+    import deepdive.client.app as app_mod
+
+    class FakeAudio:
+        def __init__(self, *a, **k):
+            self.awake = True
+            self.engine = SimpleNamespace(ready=True)
+            self.stop_calls = 0
+
+        def start(self):
+            pass
+
+        def stop(self):
+            self.stop_calls += 1
+
+        def set_awake(self, v):
+            self.awake = bool(v)
+
+        def toggle_awake(self):
+            self.awake = not self.awake
+            return self.awake
+
+        def confirm_owner(self, emb):
+            pass
+
+    class FakeExecutor:
+        def __init__(self, on_callout=None, on_annotate=None, on_draw=None):
+            self.on_callout = on_callout
+            self.on_annotate = on_annotate
+            self.on_draw = on_draw
+            self.abort_event = threading.Event()
+            self.calls = []
+            self.screen = (1440, 900)
+
+        def reset_abort(self):
+            self.abort_event.clear()
+
+        def cancel(self):
+            self.abort_event.set()
+
+        def set_screen(self, w, h):
+            self.screen = (w, h)
+
+        def execute_batch(self, actions, w=None, h=None):
+            self.calls.append(list(actions))
+            if ink_hook is not None:
+                ink_hook()
+            for a in actions:
+                if a.get("act") == "callout" and self.on_callout:
+                    self.on_callout(a)
+                if a.get("act") == "draw" and self.on_draw:
+                    self.on_draw(a)
+            return [{"act": a.get("act"), "ok": True, "error": ""} for a in actions]
+
+        def release_all(self):
+            pass
+
+    class FakeMemory:
+        def __init__(self):
+            self.events = []
+
+        def recent(self, limit=5, max_age_s=3600):
+            return []
+
+        def add_event(self, **kw):
+            self.events.append(kw)
+
+    monkeypatch.setattr(app_mod, "AudioEngine", FakeAudio)
+    monkeypatch.setattr(app_mod, "MacExecutor", FakeExecutor)
+    monkeypatch.setattr(app_mod, "MemoryStore", FakeMemory)
+    monkeypatch.setattr(app_mod, "capture_jpeg", lambda **kw: ("FRAME", 1440, 900, b"jpeg"))
+    monkeypatch.setattr(
+        app_mod,
+        "collect_context",
+        lambda mode="control": {
+            "screen_w": 1440,
+            "screen_h": 900,
+            "foreground_app": "MockApp",
+            "foreground_title": "Test",
+            "open_windows": ["MockApp | Test"],
+            "ax_controls": [],
+            "mode": mode,
+            "platform": "macos",
+        },
+    )
+    monkeypatch.setattr(app_mod, "detect_call_app", lambda: False)
+    monkeypatch.setattr(app_mod, "get_screen_size", lambda: (1440, 900))
+
+    bridge = _FakeBridge()
+    from deepdive.client.overlay import InkState
+
+    ink = InkState()
+    controller = app_mod.DeepDiveController(bridge, ink)
+    controller.client = client
+    return controller, bridge, ink
+
+
+def test_controller_sensitive_confirm_resumes_multistep(monkeypatch):
+    class FakeClient:
+        def __init__(self):
+            self.requests = []
+            self.responses = [
+                {
+                    "addressed": True, "done": False, "sensitive": True, "speak": "要删除吗",
+                    "plan": ["删除文件", "确认结果"], "completed": [],
+                    "actions": [{"act": "click", "x": 100, "y": 100}],
+                },
+                {
+                    "addressed": True, "done": True, "sensitive": False, "speak": "已完成",
+                    "plan": ["删除文件", "确认结果"], "completed": ["删除文件", "确认结果"],
+                    "actions": [{"act": "callout", "x": 500, "y": 400, "title": "完成", "text": "已完成删除并确认结果"}],
+                },
+            ]
+
+        def plan(self, payload, timeout=80):
+            self.requests.append(payload)
+            return dict(self.responses.pop(0))
+
+    client = FakeClient()
+    controller, bridge, ink = _make_controller(monkeypatch, client)
+    controller._run_task("删除文件", {"addressee_hint": "force"})
+
+    assert controller.pending_sensitive is not None
+    assert controller._pending_confirm_state is not None
+    assert controller.executor.calls == []  # high-risk action not executed yet
+    assert any("需要确认" == c.get("title") for c in bridge.callouts)
+    assert controller.memory.events == []
+
+    controller._run_confirm()
+
+    # First call executes the confirmed action; second call is the resumed step-2 callout
+    assert len(controller.executor.calls) == 2
+    assert controller.executor.calls[0][0]["act"] == "click"
+    assert controller.executor.calls[1][0]["act"] == "callout"
+    assert len(client.requests) == 2
+    assert client.requests[1]["step"] == 2
+    assert len(controller.memory.events) == 1
+    assert "删除文件" in controller.memory.events[0]["user_text"]
+
+
+def test_controller_duplex_routing_stop_steer_queue_and_sleep(monkeypatch):
+    client = type("C", (), {"plan": lambda self, p, timeout=80: {}, "requests": []})()
+    controller, bridge, ink = _make_controller(monkeypatch, client)
+
+    # busy: stop wins
+    controller.busy = True
+    controller._handle_user_text("停", None, "text")
+    assert controller._stop_requested.is_set()
+    assert controller.executor.abort_event.is_set()
+    assert bridge.cleared >= 1
+    controller._stop_requested.clear()
+    controller.executor.reset_abort()
+
+    # busy: live steering interrupts current batch
+    controller.busy = True
+    controller._handle_user_text("不对，点左边那个", None, "text")
+    with controller._steering_lock:
+        assert "不对，点左边那个" in controller._steering
+    assert controller.executor.abort_event.is_set()
+    controller.executor.reset_abort()
+
+    # busy: next command queued
+    controller._handle_user_text("然后打开计算器", None, "text")
+    kind, text, _emb, meta = controller.task_q.get_nowait()
+    assert kind == "task" and text == "然后打开计算器" and meta["addressee_hint"] == "force"
+
+    # idle: short filler ignored for voice (L2 filter)
+    controller.busy = False
+    controller._handle_user_text("嗯", None, "owner")
+    assert controller.task_q.empty()
+    assert bridge.statuses[-1] == "忽略闲聊"
+
+    # sleep stops an in-flight task
+    controller.busy = True
+    controller._handle_user_text("打开计算器", None, "text")
+    while not controller.task_q.empty():
+        controller.task_q.get_nowait()
+    controller._handle_awake()
+    assert controller.audio.awake is False
+    assert controller._stop_requested.is_set()
+    assert bridge.statuses[-1].startswith("DeepDive 已休眠")
+
+
+def test_controller_midtask_ink_and_multistep_loop(monkeypatch):
+    class FakeClient:
+        def __init__(self):
+            self.requests = []
+
+        def plan(self, payload, timeout=80):
+            self.requests.append(payload)
+            if len(self.requests) == 1:
+                return {
+                    "addressed": True, "done": False, "sensitive": False, "speak": "",
+                    "plan": ["打开设置", "找到声音"], "completed": ["打开设置"],
+                    "actions": [{"act": "click", "x": 200, "y": 300}],
+                }
+            return {
+                "addressed": True, "done": True, "sensitive": False, "speak": "完成",
+                "plan": ["打开设置", "找到声音"], "completed": ["打开设置", "找到声音"],
+                "actions": [{"act": "draw", "shape": "circle", "x": 400, "y": 300, "x2": 600, "y2": 500}],
+            }
+
+    client = FakeClient()
+    drawn = {"done": False}
+
+    def add_ink():
+        if not drawn["done"]:
+            drawn["done"] = True
+            ink.add_stroke([(10, 10), (200, 200)])
+
+    controller, bridge, ink = _make_controller(monkeypatch, client, ink_hook=add_ink)
+    controller._run_task("打开设置并找到声音", {"addressee_hint": "force"})
+
+    assert len(client.requests) == 2
+    assert client.requests[0]["user_drew_ink"] is False
+    # ink drawn mid-task is reflected in the next step
+    assert client.requests[1]["user_drew_ink"] is True
+    assert client.requests[1]["step"] == 2
+    assert client.requests[1]["goal_plan"] == ["打开设置", "找到声音"]
+    assert len(bridge.drawings) == 1 and bridge.drawings[0]["shape"] == "circle"
+    assert any("完成" in t for t in bridge.toasts)
+    assert len(controller.memory.events) == 1
+
+
 def test_gateway_plan_and_auth(monkeypatch):
     from fastapi.testclient import TestClient
 

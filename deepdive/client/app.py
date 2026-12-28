@@ -222,8 +222,30 @@ class DeepDiveController:
         # model / permission hints
         if not self.audio.engine.ready:
             self.bridge.set_status("缺少端侧语音模型：运行 scripts/download_models.py")
+        missing: list[str] = []
         if not is_trusted():
+            missing.append("辅助功能（Accessibility）")
             log.warning("Accessibility permission not granted: AX tree + global hotkeys + input control may be limited")
+        try:
+            from Quartz import CGPreflightScreenCaptureAccess
+
+            if not CGPreflightScreenCaptureAccess():
+                missing.append("屏幕录制")
+        except Exception:
+            pass
+        if missing:
+            self.bridge.show_callout(
+                {
+                    "x": 520,
+                    "y": 360,
+                    "title": "DeepDive 需要系统授权",
+                    "text": "请在「系统设置 → 隐私与安全性」中给终端 / Python 开启："
+                    + "、".join(missing)
+                    + "。授权后请重启 DeepDive；未授权时对应能力会降级或不可用。",
+                    "circle": False,
+                    "duration_ms": 20000,
+                }
+            )
 
     # -- executor callbacks ------------------------------------------------
     def _on_callout(self, data: dict[str, Any]) -> None:
@@ -404,13 +426,27 @@ class DeepDiveController:
         self._kill_tts()
         awake = self.audio.toggle_awake()
         self.awake = awake
-        self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)" if awake else "DeepDive 已休眠 (⌥S 唤醒)")
+        if not awake:
+            # Ending the session also stops any in-flight task and clears queues.
+            self.pending_sensitive = None
+            self._pending_confirm_state = None
+            if self.busy:
+                self._request_stop("休眠")
+            else:
+                with self._steering_lock:
+                    self._steering.clear()
+                try:
+                    while True:
+                        self.task_q.get_nowait()
+                except queue.Empty:
+                    pass
+                self.bridge.clear_annotations()
+            self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
+            return
+        self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)")
 
     def _request_stop(self, reason: str = "") -> None:
-        now = time.monotonic()
-        if now - self._last_stop_ts < 0.35:
-            return
-        self._last_stop_ts = now
+        self._last_stop_ts = time.monotonic()
         self._stop_requested.set()
         self.executor.cancel()
         self._kill_tts()
@@ -668,7 +704,10 @@ class DeepDiveController:
                 break
             if actions and not bool(resp.get("done", True)):
                 # Let the UI settle before the next fresh frame, but cut short on stop/steering.
-                settle_end = time.monotonic() + 0.35
+                # App launches / window switches need a little extra time to appear.
+                acts = {str(a.get("act", "")) for a in actions}
+                settle_s = 0.55 if acts & {"open_app", "focus_window"} else 0.30
+                settle_end = time.monotonic() + settle_s
                 while time.monotonic() < settle_end:
                     if self._stop_requested.is_set() or self.executor.abort_event.is_set():
                         break

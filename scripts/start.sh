@@ -10,29 +10,42 @@ if [[ ! -x "$PY" ]]; then
   PY="$(command -v python3)"
 fi
 
-# Load .env for shell-side defaults (both processes also load it themselves).
-if [[ -f .env ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source .env
-  set +a
-fi
+# Read simple KEY=VALUE lines from .env without sourcing arbitrary shell code.
+envval() {
+  local key="$1"
+  [[ -f .env ]] || return 0
+  grep -E "^${key}=" .env | tail -n 1 | cut -d= -f2- | sed -E "s/^[\"']//; s/[\"']\$//"
+}
 
-HOST="${DEEPDIVE_GATEWAY_HOST:-127.0.0.1}"
-PORT="${DEEPDIVE_GATEWAY_PORT:-8151}"
-export DEEPDIVE_GATEWAY_URL="${DEEPDIVE_GATEWAY_URL:-http://$HOST:$PORT}"
+HOST="${DEEPDIVE_GATEWAY_HOST:-$(envval DEEPDIVE_GATEWAY_HOST)}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${DEEPDIVE_GATEWAY_PORT:-$(envval DEEPDIVE_GATEWAY_PORT)}"
+PORT="${PORT:-8151}"
+GW_URL="${DEEPDIVE_GATEWAY_URL:-$(envval DEEPDIVE_GATEWAY_URL)}"
+GW_URL="${GW_URL:-http://$HOST:$PORT}"
+export DEEPDIVE_GATEWAY_URL="$GW_URL"
+export DEEPDIVE_GATEWAY_HOST="$HOST"
+export DEEPDIVE_GATEWAY_PORT="$PORT"
 
 LOG="${DEEPDIVE_GATEWAY_LOG:-${TMPDIR:-/tmp}/deepdive-gateway.log}"
 "$PY" -m uvicorn deepdive.server.app:app --host "$HOST" --port "$PORT" >"$LOG" 2>&1 &
 GW_PID=$!
 trap 'kill "$GW_PID" 2>/dev/null || true' EXIT
 
+HEALTH_OK=0
 for _ in $(seq 1 40); do
-  if curl -sf "http://$HOST:$PORT/api/health" >/dev/null 2>&1; then
+  CODE="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$HOST:$PORT/api/health" 2>/dev/null || true)"
+  if [[ "$CODE" == "200" || "$CODE" == "401" ]]; then
+    HEALTH_OK=1
     break
   fi
   sleep 0.25
 done
+
+if [[ "$HEALTH_OK" -ne 1 ]]; then
+  echo "[DeepDive] gateway did not become healthy; log tail ($LOG):" >&2
+  tail -n 20 "$LOG" >&2 || true
+fi
 
 echo "[DeepDive] gateway: http://$HOST:$PORT  (log: $LOG)"
 exec "$PY" -m deepdive.client.app "$@"

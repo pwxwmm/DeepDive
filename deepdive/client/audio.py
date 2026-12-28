@@ -38,6 +38,10 @@ TECH_HOMOPHONE_MAP: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"vs\s*扣的|vs\s*考的|v\s*s\s*code", re.I), "VS Code"),
     (re.compile(r"pyython|派森|拍森", re.I), "Python"),
     (re.compile(r"chorme|克罗姆", re.I), "Chrome"),
+    (re.compile(r"萨法里|撒法里", re.I), "Safari"),
+    (re.compile(r"被忘录", re.I), "备忘录"),
+    (re.compile(r"截平(?!板)", re.I), "截屏"),
+    (re.compile(r"威信(?!信)", re.I), "微信"),
     (re.compile(r"deep\s*seek|迪普\s*seek|深度求索", re.I), "DeepSeek"),
 )
 
