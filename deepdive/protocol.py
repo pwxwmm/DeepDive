@@ -13,6 +13,7 @@ class ScreenContext(BaseModel):
     foreground_title: str = ""
     open_windows: list[str] = Field(default_factory=list)
     ax_controls: list[dict[str, Any]] = Field(default_factory=list)
+    ax_fingerprint: str = ""
     mode: str = "control"  # "control" | "annotate"
     platform: str = "macos"
 
@@ -48,3 +49,4 @@ class StepResult(BaseModel):
     speak: str = ""
     explanation: str = ""
     actions: list[dict[str, Any]] = Field(default_factory=list)
+    validation_errors: list[str] = Field(default_factory=list)

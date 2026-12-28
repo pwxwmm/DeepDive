@@ -5,6 +5,7 @@ still gets a screenshot, just without AX control hints.
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from .capture import get_screen_size
@@ -153,8 +154,21 @@ def list_open_windows(front_pid: int = 0) -> list[str]:
     return out
 
 
-def extract_controls(pid: int, screen_w: int, screen_h: int, max_controls: int = 28) -> list[dict[str, Any]]:
-    """BFS the application's AX tree and return interactive controls with coords."""
+def extract_controls(
+    pid: int,
+    screen_w: int,
+    screen_h: int,
+    max_controls: int = 28,
+    meta: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """BFS the application's AX tree and return interactive controls with coords.
+
+    A local-only digest of interactive control values (including text field
+    contents such as an email recipient) is stored in ``meta['fingerprint']``
+    for confirmation binding; raw values are never sent to the model.
+    """
+    if meta is not None:
+        meta["fingerprint"] = ""
     if pid <= 0 or not is_trusted():
         return []
     try:
@@ -169,6 +183,7 @@ def extract_controls(pid: int, screen_w: int, screen_h: int, max_controls: int =
     except Exception:
         return []
 
+    hasher = hashlib.sha256()
     controls: list[dict[str, Any]] = []
     try:
         root = AXUIElementCreateApplication(pid)
@@ -183,12 +198,19 @@ def extract_controls(pid: int, screen_w: int, screen_h: int, max_controls: int =
                 if role in INTERACTIVE_ROLES:
                     title = _copy_attr(el, kAXTitleAttribute) or _copy_attr(el, kAXDescriptionAttribute) or ""
                     title = str(title).strip()
-                    if not title:
-                        value = _copy_attr(el, kAXValueAttribute)
-                        if isinstance(value, str):
-                            title = value.strip()
+                    raw_value = _copy_attr(el, kAXValueAttribute)
+                    value_str = raw_value if isinstance(raw_value, str) else ""
+                    if not title and value_str:
+                        title = value_str.strip()
                     pos = _point_of(el)
                     size = _size_of(el)
+                    # Local fingerprint: include values even when not shown to the model.
+                    try:
+                        hasher.update(
+                            f"{role}|{title}|{value_str}|{pos}|{size}".encode("utf-8", errors="ignore")
+                        )
+                    except Exception:
+                        pass
                     if title and pos is not None and size is not None:
                         cx = pos[0] + size[0] / 2.0
                         cy = pos[1] + size[1] / 2.0
@@ -211,6 +233,8 @@ def extract_controls(pid: int, screen_w: int, screen_h: int, max_controls: int =
                 continue
     except Exception:
         pass
+    if meta is not None and visited > 0:
+        meta["fingerprint"] = hasher.hexdigest()[:32]
     return controls
 
 
@@ -220,7 +244,8 @@ def collect_context(mode: str = "control") -> dict[str, Any]:
     info = frontmost_app()
     pid = int(info.get("pid", 0))
     title = _window_title(pid) if pid > 0 else ""
-    controls = extract_controls(pid, screen_w, screen_h) if pid > 0 else []
+    meta: dict[str, Any] = {}
+    controls = extract_controls(pid, screen_w, screen_h, meta=meta) if pid > 0 else []
     windows = list_open_windows(pid)
     return {
         "screen_w": screen_w,
@@ -229,6 +254,7 @@ def collect_context(mode: str = "control") -> dict[str, Any]:
         "foreground_title": title,
         "open_windows": windows,
         "ax_controls": controls,
+        "ax_fingerprint": str(meta.get("fingerprint") or ""),
         "mode": mode,
         "platform": "macos",
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 try:
@@ -127,13 +128,53 @@ class MacExecutor:
         self.screen_w = 1440
         self.screen_h = 900
         self._last_synthetic_mouse_ts = 0.0
+        self._synthetic_mouse_marks: deque[tuple[float, float, float]] = deque(maxlen=256)
+        self._synthetic_key_marks: deque[tuple[float, int]] = deque(maxlen=256)
 
     def recent_synthetic(self, age: float = 0.25) -> bool:
         """True if we posted synthetic mouse events very recently."""
         return (time.monotonic() - self._last_synthetic_mouse_ts) < age
 
-    def _mark_synthetic_mouse(self) -> None:
-        self._last_synthetic_mouse_ts = time.monotonic()
+    def _mark_synthetic_mouse(self, x: float | None = None, y: float | None = None) -> None:
+        now = time.monotonic()
+        self._last_synthetic_mouse_ts = now
+        if x is not None and y is not None:
+            self._synthetic_mouse_marks.append((now, float(x), float(y)))
+
+    def _mark_synthetic_key(self, keycode: int) -> None:
+        self._synthetic_key_marks.append((time.monotonic(), int(keycode)))
+
+    def is_synthetic_mouse(self, x: float, y: float, window: float = 0.20, tol: float = 4.0) -> bool:
+        """Exact-ish match: was this point one of our own recent synthetic mouse events?"""
+        now = time.monotonic()
+        for ts, mx, my in reversed(self._synthetic_mouse_marks):
+            if now - ts > window:
+                break
+            if abs(float(x) - mx) <= tol and abs(float(y) - my) <= tol:
+                return True
+        return False
+
+    def is_synthetic_key(self, vk: int | None, char: str | None = None, window: float = 0.15) -> bool:
+        """Was this key one of our own recent synthetic key presses?"""
+        now = time.monotonic()
+        candidates: set[int] = set()
+        if vk is not None:
+            try:
+                candidates.add(int(vk))
+            except Exception:
+                pass
+        if char:
+            code = KEYCODES.get(str(char).lower())
+            if code is not None:
+                candidates.add(code)
+        if not candidates:
+            return False
+        for ts, code in reversed(self._synthetic_key_marks):
+            if now - ts > window:
+                break
+            if code in candidates:
+                return True
+        return False
 
     # -- lifecycle ---------------------------------------------------------
     def reset_abort(self) -> None:
@@ -149,9 +190,15 @@ class MacExecutor:
 
     # -- coordinate helpers ------------------------------------------------
     def _px(self, a: dict[str, Any]) -> tuple[int, int]:
-        x = float(a.get("x", 500)) / 1000.0 * self.screen_w
-        y = float(a.get("y", 500)) / 1000.0 * self.screen_h
-        return int(round(x)), int(round(y))
+        x, y = a.get("x"), a.get("y")
+        if not isinstance(x, int) or isinstance(x, bool) or not isinstance(y, int) or isinstance(y, bool):
+            raise ValueError("missing or non-integer coordinates")
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            raise ValueError("coordinates out of range")
+        # Normalized 1000 maps to the LAST valid pixel on screen.
+        px = int(round(x / 1000.0 * max(0, self.screen_w - 1)))
+        py = int(round(y / 1000.0 * max(0, self.screen_h - 1)))
+        return px, py
 
     @staticmethod
     def _norm(app: str) -> str:
@@ -175,32 +222,46 @@ class MacExecutor:
     def _mouse_event(self, ev_type: int, x: int, y: int, button: int) -> None:
         if not _QUARTZ_OK:
             return
-        self._mark_synthetic_mouse()
+        self._mark_synthetic_mouse(x, y)
         ev = CGEventCreateMouseEvent(self._src, ev_type, (x, y), button)
         self._post(ev)
 
     def _key_event(self, keycode: int, down: bool, flags: int = 0) -> None:
         if not _QUARTZ_OK:
             return
+        self._mark_synthetic_key(keycode)
         ev = CGEventCreateKeyboardEvent(self._src, keycode, down)
         if flags:
             CGEventSetFlags(ev, flags)
         self._post(ev)
 
+    def _tap_key(self, keycode: int, flags: int = 0, hold: float = 0.02) -> None:
+        """Press + release one key, respecting cancellation before the press."""
+        if self.abort_event.is_set():
+            return
+        self._key_event(keycode, True, flags)
+        time.sleep(hold)
+        # Always send the release for a key we pressed.
+        self._key_event(keycode, False, flags)
+
     # -- mouse actions -----------------------------------------------------
     def click(self, x: int, y: int, button: str = "left", count: int = 1) -> None:
-        if not _QUARTZ_OK:
+        if not _QUARTZ_OK or self.abort_event.is_set():
             return
         b = kCGMouseButtonRight if button == "right" else kCGMouseButtonLeft
         down_t = kCGEventRightMouseDown if button == "right" else kCGEventLeftMouseDown
         up_t = kCGEventRightMouseUp if button == "right" else kCGEventLeftMouseUp
-        self._mark_synthetic_mouse()
+        self._mark_synthetic_mouse(x, y)
         try:
             CGWarpMouseCursorPosition((x, y))
         except Exception:
             pass
+        if self.abort_event.is_set():
+            return
         time.sleep(0.02)
         for i in range(1, max(1, count) + 1):
+            if self.abort_event.is_set():
+                break
             down = CGEventCreateMouseEvent(self._src, down_t, (x, y), b)
             up = CGEventCreateMouseEvent(self._src, up_t, (x, y), b)
             try:
@@ -208,14 +269,17 @@ class MacExecutor:
                 CGEventSetIntegerValueField(up, 1, i)
             except Exception:
                 pass
+            self._mark_synthetic_mouse(x, y)
             self._post(down)
             time.sleep(0.025)
+            # Always release a button we pressed.
+            self._mark_synthetic_mouse(x, y)
             self._post(up)
             if i < count:
                 time.sleep(0.07)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 400) -> None:
-        if not _QUARTZ_OK:
+        if not _QUARTZ_OK or self.abort_event.is_set():
             return
         try:
             from ..config import CONFIG
@@ -223,12 +287,17 @@ class MacExecutor:
             duration_ms = max(60, int(duration_ms / max(0.25, min(4.0, float(CONFIG.cursor_speed)))))
         except Exception:
             pass
-        self._mark_synthetic_mouse()
+        self._mark_synthetic_mouse(x1, y1)
         try:
             CGWarpMouseCursorPosition((x1, y1))
         except Exception:
             pass
+        if self.abort_event.is_set():
+            return
         time.sleep(0.03)
+        if self.abort_event.is_set():
+            return
+        last_x, last_y = x1, y1
         down = CGEventCreateMouseEvent(self._src, kCGEventLeftMouseDown, (x1, y1), kCGMouseButtonLeft)
         self._post(down)
         steps = max(6, min(60, int(duration_ms / 16)))
@@ -239,28 +308,33 @@ class MacExecutor:
             px = int(x1 + (x2 - x1) * t)
             py = int(y1 + (y2 - y1) * t)
             ev = CGEventCreateMouseEvent(self._src, kCGEventLeftMouseDragged, (px, py), kCGMouseButtonLeft)
-            self._mark_synthetic_mouse()
+            self._mark_synthetic_mouse(px, py)
             self._post(ev)
+            last_x, last_y = px, py
             time.sleep(max(0.005, duration_ms / 1000.0 / steps))
-        up = CGEventCreateMouseEvent(self._src, kCGEventLeftMouseUp, (x2, y2), kCGMouseButtonLeft)
+        # Release at the last valid position (never teleport to the planned endpoint on abort).
+        self._mark_synthetic_mouse(last_x, last_y)
+        up = CGEventCreateMouseEvent(self._src, kCGEventLeftMouseUp, (last_x, last_y), kCGMouseButtonLeft)
         self._post(up)
 
     def scroll(self, x: int | None, y: int | None, dy: int) -> None:
-        if not _QUARTZ_OK:
+        if not _QUARTZ_OK or self.abort_event.is_set():
             return
-        self._mark_synthetic_mouse()
         if x is not None and y is not None:
+            self._mark_synthetic_mouse(x, y)
             try:
                 CGWarpMouseCursorPosition((x, y))
                 time.sleep(0.02)
             except Exception:
                 pass
+        if self.abort_event.is_set():
+            return
         # Model convention: dy > 0 scrolls DOWN; Quartz positive wheel = up.
         ev = CGEventCreateScrollWheelEvent(self._src, kCGScrollEventUnitPixel, 1, -int(dy))
         self._post(ev)
 
     def move_relative(self, dx: int, dy: int, duration_ms: int = 250) -> None:
-        if not _QUARTZ_OK:
+        if not _QUARTZ_OK or self.abort_event.is_set():
             return
         try:
             from ..config import CONFIG
@@ -268,12 +342,12 @@ class MacExecutor:
             duration_ms = max(40, int(duration_ms / max(0.25, min(4.0, float(CONFIG.cursor_speed)))))
         except Exception:
             pass
-        self._mark_synthetic_mouse()
         try:
             loc = CGEventGetLocation(CGEventCreate(None))
             sx, sy = float(loc.x), float(loc.y)
         except Exception:
             sx, sy = float(self.screen_w // 2), float(self.screen_h // 2)
+        self._mark_synthetic_mouse(sx, sy)
         tx = max(0.0, min(float(self.screen_w - 1), sx + dx / 1000.0 * self.screen_w))
         ty = max(0.0, min(float(self.screen_h - 1), sy + dy / 1000.0 * self.screen_h))
         steps = max(4, min(40, int(duration_ms / 16)))
@@ -283,7 +357,7 @@ class MacExecutor:
             t = i / steps
             px, py = int(sx + (tx - sx) * t), int(sy + (ty - sy) * t)
             ev = CGEventCreateMouseEvent(self._src, kCGEventMouseMoved, (px, py), kCGMouseButtonLeft)
-            self._mark_synthetic_mouse()
+            self._mark_synthetic_mouse(px, py)
             self._post(ev)
             time.sleep(max(0.005, duration_ms / 1000.0 / steps))
 
@@ -292,21 +366,24 @@ class MacExecutor:
         keycode, flags = parse_hotkey(keys)
         if keycode is None:
             return
-        self._key_event(keycode, True, flags)
-        time.sleep(0.02)
-        self._key_event(keycode, False, flags)
+        self._tap_key(keycode, flags)
 
     def key_hold(self, key: str, duration_ms: int) -> None:
+        if self.abort_event.is_set():
+            return
         keycode, _flags = parse_hotkey([key])
         if keycode is None:
             return
         self._key_event(keycode, True)
         self._held_keys.add(keycode)
         self._sleep(duration_ms / 1000.0)
+        # Always release a key we pressed.
         self._key_event(keycode, False)
         self._held_keys.discard(keycode)
 
     def key_edge(self, key: str, down: bool) -> None:
+        if down and self.abort_event.is_set():
+            return
         keycode, flags = parse_hotkey([key])
         if keycode is None:
             return
@@ -315,6 +392,44 @@ class MacExecutor:
             self._held_keys.add(keycode)
         else:
             self._held_keys.discard(keycode)
+
+    def _front_pid(self) -> int | None:
+        try:
+            from AppKit import NSWorkspace
+
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            return int(app.processIdentifier()) if app is not None else None
+        except Exception:
+            return None
+
+    def _focus_accepts_text(self) -> bool:
+        """Best-effort AX check that the focused control accepts text input."""
+        try:
+            from ApplicationServices import (
+                AXUIElementCopyAttributeValue,
+                AXUIElementCreateSystemWide,
+                kAXFocusedUIElementAttribute,
+                kAXRoleAttribute,
+            )
+
+            el = AXUIElementCreateSystemWide()
+            err, focused = AXUIElementCopyAttributeValue(el, kAXFocusedUIElementAttribute, None)
+            if err != 0 or focused is None:
+                return True  # cannot verify (e.g. permission missing) -> fall back
+            err2, role = AXUIElementCopyAttributeValue(focused, kAXRoleAttribute, None)
+            if err2 != 0 or not role:
+                return True
+            role_s = str(role)
+            return role_s in ("AXTextField", "AXTextArea", "AXComboBox", "AXSearchField") or "Text" in role_s or "Combo" in role_s
+        except Exception:
+            return True
+
+    def _verify_input_target(self, pid0: int | None) -> None:
+        cur = self._front_pid()
+        if pid0 is not None and cur is not None and cur != pid0:
+            raise RuntimeError("foreground app changed; typing aborted")
+        if not self._focus_accepts_text():
+            raise RuntimeError("focused control does not accept text input")
 
     def type_text(
         self,
@@ -325,30 +440,58 @@ class MacExecutor:
         press_enter: bool = False,
         click_first: bool = False,
     ) -> None:
+        if self.abort_event.is_set():
+            return
+        pid0 = self._front_pid()
         if click_first and x is not None and y is not None:
             self.click(x, y)
+            if self.abort_event.is_set():
+                return
             time.sleep(0.05)
+            pid0 = self._front_pid()
+        if self.abort_event.is_set():
+            return
+        self._verify_input_target(pid0)
         if clear:
             self.hotkey(["cmd", "a"])
+            if self.abort_event.is_set():
+                return
             time.sleep(0.05)
+            self._verify_input_target(pid0)
             keycode, _ = parse_hotkey(["backspace"])
             if keycode is not None:
-                self._key_event(keycode, True)
-                self._key_event(keycode, False)
+                self._tap_key(keycode)
+            if self.abort_event.is_set():
+                return
             time.sleep(0.05)
         if text:
+            if self.abort_event.is_set():
+                return
+            self._verify_input_target(pid0)
             try:
-                subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), timeout=3, check=False)
-            except Exception:
-                pass
+                proc = subprocess.run(
+                    ["/usr/bin/pbcopy"],
+                    input=text.encode("utf-8"),
+                    timeout=3,
+                    capture_output=True,
+                    check=False,
+                )
+            except Exception as e:
+                raise RuntimeError(f"pbcopy failed: {type(e).__name__}") from e
+            if proc.returncode != 0:
+                raise RuntimeError(f"pbcopy failed (exit {proc.returncode})")
+            if self.abort_event.is_set():
+                return
+            self._verify_input_target(pid0)
             self.hotkey(["cmd", "v"])
             time.sleep(0.12)
         if press_enter:
+            if self.abort_event.is_set():
+                return
+            self._verify_input_target(pid0)
             keycode, _ = parse_hotkey(["enter"])
             if keycode is not None:
-                self._key_event(keycode, True)
-                time.sleep(0.02)
-                self._key_event(keycode, False)
+                self._tap_key(keycode)
 
     # -- apps / windows ----------------------------------------------------
     def focus_window(self, app: str) -> bool:
@@ -524,4 +667,11 @@ class MacExecutor:
                 ok = False
                 err = f"{type(e).__name__}: {e}"
             results.append({"act": act, "ok": ok, "error": err})
+            if not ok:
+                # A failed prerequisite cancels the rest of the batch.
+                self.release_all()
+                break
+            if self.abort_event.is_set():
+                self.release_all()
+                break
         return results

@@ -85,12 +85,14 @@ def test_normalize_step_clamps_and_injects_callout():
     }
     step = normalize_step(raw)
     acts = step.actions
-    assert acts[0]["x"] == 1000 and acts[0]["y"] == 0
+    # Out-of-range coordinates and unknown actions are no longer silently "fixed"/dropped:
+    assert acts[0]["x"] == 1200 and acts[0]["y"] == -20
     assert acts[1]["keys"] == ["cmd", "c"]
-    assert acts[2]["ms"] == 16000
+    assert acts[2]["ms"] == 99999
     assert acts[3] == {"act": "click", "x": 100, "y": 200}
-    # invalid action dropped, explanation auto-attached as callout
-    assert all(a["act"] != "not_a_real_action" for a in acts)
+    # invalid actions are preserved for validation (whole batch will be rejected)
+    assert any(a["act"] == "not_a_real_action" for a in acts)
+    assert step.validation_errors  # invalid batch
     assert any(a["act"] == "callout" and a["text"] == step.explanation for a in acts)
 
 
@@ -167,9 +169,10 @@ def test_draw_and_callout_style_normalization():
     }
     step = normalize_step(raw)
     a0, a1, a2 = step.actions
-    assert a0["shape"] == "arrow" and a0["color"] == "#ff3b30" and a0["duration_ms"] == 60000
-    assert a1["shape"] == "arrow" and "color" not in a1
+    assert a0["shape"] == "arrow" and a0["color"] == "#ff3b30" and a0["duration_ms"] == 999999
+    assert a1["shape"] == "not-a-shape" and "color" not in a1
     assert a2["bg_color"] == "#ff0000" and "fg_color" not in a2 and a2["duration_ms"] == 0
+    assert step.validation_errors  # out-of-range duration and invalid shape
 
 
 def test_style_request_detection_and_application():
@@ -248,7 +251,11 @@ def test_full_duplex_text_helpers():
     assert is_steer_text("不对，点左边那个")
     assert not is_steer_text("然后打开计算器")
     assert is_confirm_text("确认")
-    assert is_confirm_text("好的")
+    assert is_confirm_text("确认执行", "owner")
+    assert not is_confirm_text("好的")
+    assert not is_confirm_text("可以")
+    assert not is_confirm_text("确认取消")
+    assert not is_confirm_text("确认", "uncertain")
     assert not is_confirm_text("好的，帮我打开计算器并输入内容")
 
 
@@ -286,6 +293,12 @@ class _FakeBridge:
 
     def clear_annotations(self):
         self.cleared += 1
+
+    def set_confirm_pending(self, pending):
+        self.confirm_pending = bool(pending)
+
+    def request_text_input(self):
+        pass
 
     def hide_overlay(self, timeout=0.3):
         pass
@@ -353,6 +366,12 @@ def _make_controller(monkeypatch, client, ink_hook=None):
 
         def release_all(self):
             pass
+
+        def is_synthetic_mouse(self, x, y, **kw):
+            return False
+
+        def is_synthetic_key(self, vk, char=None, **kw):
+            return False
 
     class FakeMemory:
         def __init__(self):
@@ -422,7 +441,7 @@ def test_controller_sensitive_confirm_resumes_multistep(monkeypatch):
     assert controller.pending_sensitive is not None
     assert controller._pending_confirm_state is not None
     assert controller.executor.calls == []  # high-risk action not executed yet
-    assert any("需要确认" == c.get("title") for c in bridge.callouts)
+    assert any("需要确认" in str(c.get("title", "")) for c in bridge.callouts)
     assert controller.memory.events == []
 
     controller._run_confirm()

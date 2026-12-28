@@ -62,8 +62,12 @@ class OverlayBridge(QObject):
     hide_requested = Signal(object)
     show_requested = Signal(object)
     stop_requested = Signal()
+    confirm_requested = Signal()
+    cancel_requested = Signal()
+    confirm_ui_changed = Signal(bool)
     text_submitted = Signal(str)
     text_input_requested = Signal()
+    text_input_visibility = Signal(bool)
     toggle_awake_requested = Signal()
     toggle_pen_requested = Signal()
     clear_requested = Signal()
@@ -89,6 +93,15 @@ class OverlayBridge(QObject):
 
     def request_stop(self) -> None:
         self.stop_requested.emit()
+
+    def request_confirm(self) -> None:
+        self.confirm_requested.emit()
+
+    def request_cancel(self) -> None:
+        self.cancel_requested.emit()
+
+    def set_confirm_pending(self, pending: bool) -> None:
+        self.confirm_ui_changed.emit(bool(pending))
 
     def emit_text(self, text: str) -> None:
         self.text_submitted.emit(text)
@@ -688,6 +701,94 @@ class StopButtonWindow(QWidget):
         painter.end()
 
 
+class ConfirmBarWindow(QWidget):
+    """Dedicated clickable Confirm / Cancel bar shown while awaiting authorization."""
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._pending = False
+        self._ns_win: Any = None
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFixedSize(270, 42)
+        self.setCursor(Qt.PointingHandCursor)
+        self.hide()
+        bridge.confirm_ui_changed.connect(self.set_pending)
+        bridge.hide_requested.connect(self._on_hide)
+        bridge.show_requested.connect(self._on_show)
+
+    def set_pending(self, pending: bool) -> None:
+        self._pending = bool(pending)
+        if self._pending:
+            screen = QApplication.primaryScreen()
+            geo = screen.geometry() if screen is not None else None
+            if geo is not None:
+                self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 56)
+            self.show()
+            self.raise_()
+        else:
+            self.hide()
+        self.update()
+
+    def _on_hide(self, evt: threading.Event) -> None:
+        self.hide()
+
+    def _on_show(self, evt: threading.Event) -> None:
+        if self._pending:
+            self.show()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        try:
+            if QApplication.platformName() != "cocoa":
+                return
+            import objc
+            from ctypes import c_void_p
+
+            view = objc.objc_object(c_void_p=c_void_p(int(self.winId())))
+            ns_win = view.window() if view is not None else None
+            if ns_win is not None:
+                self._ns_win = ns_win
+                ns_win.setSharingType_(0)
+                ns_win.setIgnoresMouseEvents_(False)
+        except Exception:
+            self._ns_win = None
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() != Qt.LeftButton or not self._pending:
+            return
+        x = event.position().x()
+        if x < self.width() / 2:
+            self.bridge.confirm_requested.emit()
+        else:
+            self.bridge.cancel_requested.emit()
+
+    def paintEvent(self, event: Any) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        font = QFont("PingFang SC", 13)
+        font.setBold(True)
+        painter.setFont(font)
+        half = self.width() / 2.0
+        confirm_rect = QRectF(2, 2, half - 4, self.height() - 4)
+        cancel_rect = QRectF(half + 2, 2, half - 4, self.height() - 4)
+        painter.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
+        painter.setBrush(QBrush(QColor(28, 150, 88, 240)))
+        painter.drawRoundedRect(confirm_rect, 16.0, 16.0)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(confirm_rect, Qt.AlignCenter, "确认执行")
+        painter.setPen(QPen(QColor(255, 90, 80, 150), 1.2))
+        painter.setBrush(QBrush(QColor(24, 25, 32, 235)))
+        painter.drawRoundedRect(cancel_rect, 16.0, 16.0)
+        painter.setPen(QColor(255, 220, 216))
+        painter.drawText(cancel_rect, Qt.AlignCenter, "取消")
+        painter.end()
+
+
 class TextInputWindow(QWidget):
     """Skydive-style mixed input: type instructions and press Enter."""
 
@@ -724,6 +825,13 @@ class TextInputWindow(QWidget):
                 return True
         return super().eventFilter(obj, event)
 
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        try:
+            self.bridge.text_input_visibility.emit(False)
+        except Exception:
+            pass
+
     def show_input(self) -> None:
         screen = QApplication.primaryScreen()
         geo = screen.geometry() if screen is not None else None
@@ -731,6 +839,10 @@ class TextInputWindow(QWidget):
             self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 72)
         self.show()
         self.raise_()
+        try:
+            self.bridge.text_input_visibility.emit(True)
+        except Exception:
+            pass
         try:
             from AppKit import NSApplication
 

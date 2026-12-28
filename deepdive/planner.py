@@ -123,12 +123,31 @@ def extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    """Strict-ish boolean coercion: string 'false' must NOT become True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", "", "none", "null"):
+            return False
+    return default
+
+
+coerce_bool = _coerce_bool
+
+
 def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_actions, list):
         return []
     out: list[dict[str, Any]] = []
     for item in raw_actions:
         if not isinstance(item, dict):
+            out.append({"act": "__invalid__", "raw": repr(item)[:80]})
             continue
         a: dict[str, Any] | None = None
         if item.get("act"):
@@ -141,7 +160,7 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
                     a["act"] = k
                     if k == "open_app" and isinstance(val, str):
                         a.setdefault("app", val)
-                    elif k == "wait" and isinstance(val, (int, float)):
+                    elif k == "wait" and isinstance(val, (int, float)) and not isinstance(val, bool):
                         a.setdefault("ms", int(val))
                     elif k == "hotkey" and isinstance(val, (list, tuple)):
                         a.setdefault("keys", list(val))
@@ -150,33 +169,21 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
                         a.setdefault("y", val[1])
                     break
         if a is None:
+            out.append({"act": ""})
             continue
         act = str(a.get("act", "")).strip()
-        if act not in ACTION_TYPES:
-            continue
         a["act"] = act
         for f in _NUMERIC_INT_FIELDS:
             if f in a and a[f] is not None:
+                if isinstance(a[f], bool):
+                    continue  # keep raw bool so validation rejects it
                 try:
                     a[f] = int(float(a[f]))
                 except Exception:
-                    a.pop(f, None)
-        for f in ("x", "y", "x2", "y2"):
-            if f in a:
-                a[f] = max(0, min(1000, int(a[f])))
-        for f in ("dx", "dy"):
-            if f in a:
-                a[f] = max(-5000, min(5000, int(a[f])))
-        if "duration_ms" in a:
-            if act in ("callout", "annotate", "draw"):
-                a["duration_ms"] = max(0, min(60000, int(a["duration_ms"])))
-            else:
-                a["duration_ms"] = max(1, min(5000, int(a["duration_ms"])))
-        if "ms" in a:
-            a["ms"] = max(0, min(16000, int(a["ms"])))
+                    pass  # keep raw value so validation rejects it
         for f in _BOOL_FIELDS:
             if f in a:
-                a[f] = bool(a[f])
+                a[f] = _coerce_bool(a[f], False)
         for f in ("color", "bg_color", "fg_color"):
             if f in a:
                 val = str(a[f] or "").strip()
@@ -184,10 +191,7 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
                 if not a[f]:
                     a.pop(f, None)
         if "shape" in a:
-            shape = str(a["shape"] or "").strip().lower()
-            if shape not in ("line", "arrow", "circle", "rect", "text", "highlight"):
-                shape = "arrow"
-            a["shape"] = shape
+            a["shape"] = str(a["shape"] or "").strip().lower()
         if "keys" in a:
             if isinstance(a["keys"], str):
                 a["keys"] = [k.strip() for k in a["keys"].split("+") if k.strip()]
@@ -198,7 +202,7 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
         if "key" in a:
             a["key"] = str(a["key"])
         if "button" in a:
-            a["button"] = "right" if str(a["button"]).lower() == "right" else "left"
+            a["button"] = str(a["button"]).lower()
         for f in ("app", "text", "title", "label"):
             if f in a and a[f] is not None:
                 a[f] = str(a[f])
@@ -206,19 +210,215 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Action validation (client refuses to execute a batch containing ANY error)
+# ---------------------------------------------------------------------------
+
+MAX_BATCH_ACTIONS = 12
+MAX_BATCH_MS = 16000
+
+_MODIFIER_TOKENS = {"cmd", "command", "meta", "super", "ctrl", "control", "alt", "option", "opt", "shift"}
+_BASE_KEY_TOKENS = set("abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`") | {
+    "enter", "return", "esc", "escape", "tab", "space", "backspace", "delete", "forwarddelete", "del",
+    "home", "end", "pageup", "page_up", "pagedown", "page_down", "left", "right", "up", "down",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+}
+_SHAPES = {"line", "arrow", "circle", "rect", "text", "highlight"}
+_CLICK_ACTS = {"click", "double_click", "right_click"}
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _coord_ok(a: dict[str, Any]) -> bool:
+    x, y = a.get("x"), a.get("y")
+    return _is_int(x) and _is_int(y) and 0 <= x <= 1000 and 0 <= y <= 1000
+
+
+def _valid_key_token(token: str) -> bool:
+    k = str(token or "").strip().lower()
+    return k in _MODIFIER_TOKENS or k in _BASE_KEY_TOKENS
+
+
+def validate_actions(actions: Any, mode: str | None = None) -> list[str]:
+    """Validate a complete action batch; return human-readable errors."""
+    if not isinstance(actions, list):
+        return ["actions must be a list"]
+    errors: list[str] = []
+    if len(actions) > MAX_BATCH_ACTIONS:
+        errors.append(f"too many actions: {len(actions)} > {MAX_BATCH_ACTIONS}")
+    total_ms = 0
+    key_down: dict[str, int] = {}
+    mouse_down: dict[str, int] = {}
+    display_only = {"annotate", "callout", "draw"}
+
+    for i, a in enumerate(actions):
+        tag = f"action[{i}]"
+        if not isinstance(a, dict):
+            errors.append(f"{tag}: not an object")
+            continue
+        act = str(a.get("act", "")).strip()
+        tag = f"{tag}:{act or '?'}"
+        if act not in ACTION_TYPES:
+            errors.append(f"{tag}: unknown action")
+            continue
+        if mode == "annotate" and act not in display_only:
+            errors.append(f"{tag}: blocked in explain-only mode")
+            continue
+
+        for f in ("x", "y", "x2", "y2"):
+            if f in a and not _is_int(a[f]):
+                errors.append(f"{tag}: {f} must be an integer")
+        for f in ("x", "y", "x2", "y2"):
+            if _is_int(a.get(f)) and not (0 <= a[f] <= 1000):
+                errors.append(f"{tag}: {f} out of range (0..1000)")
+        for f in ("dx", "dy"):
+            if f in a and not _is_int(a[f]):
+                errors.append(f"{tag}: {f} must be an integer")
+            elif f in a and not (-5000 <= a[f] <= 5000):
+                errors.append(f"{tag}: {f} out of range")
+        if "duration_ms" in a:
+            if not _is_int(a["duration_ms"]):
+                errors.append(f"{tag}: duration_ms must be an integer")
+            elif act in display_only:
+                if not (0 <= a["duration_ms"] <= 60000):
+                    errors.append(f"{tag}: duration_ms out of range")
+            elif not (1 <= a["duration_ms"] <= 5000):
+                errors.append(f"{tag}: duration_ms out of range")
+
+        if act in _CLICK_ACTS:
+            if not _coord_ok(a):
+                errors.append(f"{tag}: missing/invalid x,y")
+        elif act in ("focus_window", "open_app"):
+            if not str(a.get("app") or "").strip():
+                errors.append(f"{tag}: app is required")
+        elif act == "type":
+            text = a.get("text")
+            if not isinstance(text, str):
+                errors.append(f"{tag}: text must be a string")
+            elif len(text) > 5000:
+                errors.append(f"{tag}: text too long")
+            elif not (text.strip() or a.get("clear") or a.get("press_enter")):
+                errors.append(f"{tag}: empty type action")
+            if a.get("click_first") or ("x" in a) or ("y" in a):
+                if not _coord_ok(a):
+                    errors.append(f"{tag}: click_first/x/y must be valid coordinates")
+            if not isinstance(a.get("clear", False), bool) or not isinstance(a.get("press_enter", False), bool):
+                errors.append(f"{tag}: clear/press_enter must be booleans")
+        elif act == "hotkey":
+            keys = a.get("keys")
+            if not isinstance(keys, list) or not keys:
+                errors.append(f"{tag}: keys is required")
+            else:
+                if not all(_valid_key_token(k) for k in keys):
+                    errors.append(f"{tag}: invalid key token")
+                if not any(str(k).strip().lower() not in _MODIFIER_TOKENS for k in keys):
+                    errors.append(f"{tag}: hotkey needs a non-modifier key")
+        elif act == "scroll":
+            if not _is_int(a.get("dy")) or not (-5000 <= a.get("dy", 0) <= 5000):
+                errors.append(f"{tag}: dy must be an integer in range")
+            elif a.get("dy") == 0:
+                errors.append(f"{tag}: dy must be non-zero")
+            if ("x" in a) != ("y" in a):
+                errors.append(f"{tag}: x and y must be provided together")
+            elif ("x" in a) and not _coord_ok(a):
+                errors.append(f"{tag}: invalid x,y")
+        elif act == "drag":
+            if not _coord_ok(a):
+                errors.append(f"{tag}: missing/invalid x,y")
+            if not (_is_int(a.get("x2")) and _is_int(a.get("y2"))):
+                errors.append(f"{tag}: missing/invalid x2,y2")
+            elif not (0 <= a["x2"] <= 1000 and 0 <= a["y2"] <= 1000):
+                errors.append(f"{tag}: x2/y2 out of range")
+            total_ms += int(a.get("duration_ms", 400)) if _is_int(a.get("duration_ms", 400)) else 400
+        elif act == "wait":
+            if not _is_int(a.get("ms")) or not (0 <= a["ms"] <= 16000):
+                errors.append(f"{tag}: ms must be an integer 0..16000")
+            else:
+                total_ms += a["ms"]
+        elif act in ("key_hold", "key_down", "key_up"):
+            key = str(a.get("key", "")).strip().lower()
+            if not key or key in _MODIFIER_TOKENS or not _valid_key_token(key):
+                errors.append(f"{tag}: invalid key")
+            if act == "key_hold":
+                if not _is_int(a.get("duration_ms")) or not (1 <= a["duration_ms"] <= 5000):
+                    errors.append(f"{tag}: invalid duration_ms")
+                elif _is_int(a.get("duration_ms")):
+                    total_ms += a["duration_ms"]
+            elif act == "key_down":
+                key_down[key] = key_down.get(key, 0) + 1
+            else:
+                key_down[key] = key_down.get(key, 0) - 1
+        elif act in ("mouse_down", "mouse_up"):
+            btn = str(a.get("button", "left")).lower()
+            if btn not in ("left", "right"):
+                errors.append(f"{tag}: invalid button")
+            elif act == "mouse_down":
+                mouse_down[btn] = mouse_down.get(btn, 0) + 1
+            else:
+                mouse_down[btn] = mouse_down.get(btn, 0) - 1
+        elif act == "mouse_hold":
+            btn = str(a.get("button", "left")).lower()
+            if btn not in ("left", "right"):
+                errors.append(f"{tag}: invalid button")
+            if not _is_int(a.get("duration_ms")) or not (1 <= a["duration_ms"] <= 5000):
+                errors.append(f"{tag}: invalid duration_ms")
+            elif _is_int(a.get("duration_ms")):
+                total_ms += a["duration_ms"]
+        elif act == "mouse_move_relative":
+            if not _is_int(a.get("dx")) or not _is_int(a.get("dy")):
+                errors.append(f"{tag}: dx and dy are required integers")
+            total_ms += int(a.get("duration_ms", 250)) if _is_int(a.get("duration_ms", 250)) else 250
+        elif act == "release_all":
+            pass
+        elif act in ("annotate", "callout"):
+            if not _coord_ok(a):
+                errors.append(f"{tag}: missing/invalid x,y")
+            if act == "callout":
+                text = a.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    errors.append(f"{tag}: callout text is required")
+                elif len(text) > 2000:
+                    errors.append(f"{tag}: callout text too long")
+        elif act == "draw":
+            if not _coord_ok(a):
+                errors.append(f"{tag}: missing/invalid x,y")
+            shape = str(a.get("shape", "")).lower()
+            if shape not in _SHAPES:
+                errors.append(f"{tag}: invalid shape")
+            if shape in ("line", "arrow", "circle", "rect", "highlight"):
+                if not (_is_int(a.get("x2")) and _is_int(a.get("y2"))):
+                    errors.append(f"{tag}: x2,y2 required for {shape}")
+                elif not (0 <= a["x2"] <= 1000 and 0 <= a["y2"] <= 1000):
+                    errors.append(f"{tag}: x2/y2 out of range")
+            if shape == "text" and not str(a.get("text") or a.get("label") or "").strip():
+                errors.append(f"{tag}: text draw requires text/label")
+
+    for k, bal in key_down.items():
+        if bal != 0:
+            errors.append(f"unpaired key_down/key_up: {k}")
+    for b, bal in mouse_down.items():
+        if bal != 0:
+            errors.append(f"unpaired mouse_down/mouse_up: {b}")
+    if total_ms > MAX_BATCH_MS:
+        errors.append(f"batch duration budget exceeded: {total_ms}ms > {MAX_BATCH_MS}ms")
+    return errors
+
+
 def normalize_step(raw: dict[str, Any]) -> StepResult:
     raw = raw or {}
     plan = raw.get("plan") if isinstance(raw.get("plan"), list) else []
     completed = raw.get("completed") if isinstance(raw.get("completed"), list) else []
     step = StepResult(
-        addressed=bool(raw.get("addressed", True)),
+        addressed=_coerce_bool(raw.get("addressed", True), True),
         reason=str(raw.get("reason", "") or ""),
         plan=[str(x) for x in plan][:6],
         completed=[str(x) for x in completed][:6],
         next_step=str(raw.get("next_step", "") or ""),
         progress=str(raw.get("progress", "") or ""),
-        done=bool(raw.get("done", True)),
-        sensitive=bool(raw.get("sensitive", False)),
+        done=_coerce_bool(raw.get("done", True), True),
+        sensitive=_coerce_bool(raw.get("sensitive", False), False),
         speak=str(raw.get("speak", "") or "")[:120],
         explanation=str(raw.get("explanation", "") or "")[:500],
         actions=_normalize_actions(raw.get("actions")),
@@ -255,6 +455,7 @@ def normalize_step(raw: dict[str, Any]) -> StepResult:
                 seen_callouts.add(key)
         deduped.append(a)
     step.actions = deduped
+    step.validation_errors = validate_actions(step.actions)
     return step
 
 

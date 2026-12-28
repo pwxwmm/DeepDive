@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import re
 import subprocess
@@ -17,14 +18,23 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ..config import CONFIG
+from ..planner import coerce_bool, validate_actions
 from ..prompts import is_annotate_only
+from ..safety import (
+    DISPLAY_ACTIONS,
+    PendingAuth,
+    assess_risk,
+    is_reject_text,
+    is_strict_confirm,
+    summarize_pending,
+)
 from .audio import AudioEngine, Transcript
 from .ax import collect_context, frontmost_app, is_trusted, list_open_windows
 from .capture import capture_jpeg, get_screen_size
 from .executor import MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
 from .memory import MemoryStore
-from .overlay import InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
+from .overlay import ConfirmBarWindow, InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
 
 log = logging.getLogger("deepdive.client")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,7 +44,7 @@ STEER_CUES = (
     "不对", "错了", "不是", "改成", "换一个", "换一下", "别点", "不要点", "点错了",
     "重新", "应该", "回到", "别打开", "不用了",
 )
-CONFIRM_WORDS = ("确认", "继续", "可以", "好的", "执行", "同意", "确定", "确认执行")
+CONFIRM_WORDS = ("确认", "确认执行")  # kept for compatibility; strict logic lives in safety.is_strict_confirm
 FILLER_WORDS = {
     "嗯", "啊", "哦", "噢", "好", "好的", "可以", "行", "对", "是的", "谢谢", "ok", "okay", "嗯嗯",
 }
@@ -85,11 +95,9 @@ def is_steer_text(text: str) -> bool:
     return any(c in s for c in STEER_CUES)
 
 
-def is_confirm_text(text: str) -> bool:
-    s = _squash(text)
-    if not s:
-        return False
-    return any(s == w or s.startswith(w) for w in CONFIRM_WORDS) and len(s) <= 8
+def is_confirm_text(text: str, zone: str = "text") -> bool:
+    """Only explicit exact confirmation phrases from a trusted source."""
+    return is_strict_confirm(text, zone)
 
 
 class GatewayClient:
@@ -141,6 +149,13 @@ class DeepDiveController:
         self.busy = False
         self.pen_mode = False
         self.awake = CONFIG.start_awake
+        self._task_gen = 0
+        self._plan_token = 0
+        self._confirm_flag = threading.Event()
+        self._reject_flag = threading.Event()
+        self._pending_auth: PendingAuth | None = None
+        self.confirm_ttl = float(os.environ.get("DEEPDIVE_CONFIRM_TTL", "30"))
+        self._text_input_open = False
         self.pending_sensitive: list[dict[str, Any]] | None = None
         self._pending_confirm_state: dict[str, Any] | None = None
         self.memory = MemoryStore()
@@ -164,11 +179,13 @@ class DeepDiveController:
             on_escape=lambda: self.event_q.put(("escape", None)),
             on_awake=lambda: self.event_q.put(("awake", None)),
             on_text=lambda: self.event_q.put(("text_input", None)),
-            on_error=lambda e: log.warning("hotkeys: %s", e),
+            on_error=lambda e: self.event_q.put(("notice", f"热键监听异常：{e}")),
         )
         self.mouse_monitor = MouseTakeoverMonitor(
             on_move=lambda x, y: self.event_q.put(("mouse_move", (x, y))),
-            on_error=lambda e: log.warning("mouse monitor: %s", e),
+            on_key=lambda vk, ch: self.event_q.put(("user_key", (vk, ch))),
+            on_click=lambda x, y: self.event_q.put(("mouse_click", (x, y))),
+            on_error=lambda e: self.event_q.put(("notice", f"输入监听异常：{e}")),
         )
 
     # -- lifecycle ---------------------------------------------------------
@@ -181,7 +198,13 @@ class DeepDiveController:
         self.hotkeys.start()
         self.mouse_monitor.start()
         self.bridge.stop_requested.connect(lambda: self.event_q.put(("escape", None)))
+        self.bridge.confirm_requested.connect(lambda: self.event_q.put(("confirm_button", None)))
+        self.bridge.cancel_requested.connect(lambda: self.event_q.put(("reject", None)))
         self.bridge.text_submitted.connect(lambda t: self.event_q.put(("text", t)))
+        if hasattr(self.bridge, "text_input_visibility"):
+            self.bridge.text_input_visibility.connect(
+                lambda visible: self.event_q.put(("text_ui_visibility", bool(visible)))
+            )
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
 
     def stop(self) -> None:
@@ -273,8 +296,14 @@ class DeepDiveController:
                     self._handle_user_text(str(payload), None, "text")
                 elif kind == "text_input":
                     self.bridge.request_text_input()
+                elif kind == "text_ui_visibility":
+                    self._text_input_open = bool(payload)
                 elif kind == "mouse_move":
                     self._handle_mouse_move(payload)
+                elif kind == "mouse_click":
+                    self._handle_mouse_click(payload)
+                elif kind == "user_key":
+                    self._handle_user_key(payload)
                 elif kind == "audio_state":
                     self._handle_audio_state(str(payload))
                 elif kind == "pen":
@@ -283,14 +312,35 @@ class DeepDiveController:
                     self._handle_escape()
                 elif kind == "awake":
                     self._handle_awake()
+                elif kind == "confirm_button":
+                    self._handle_confirm_button()
+                elif kind == "reject":
+                    self._reject_pending_confirm("已取消操作")
+                elif kind == "notice":
+                    self._handle_notice(str(payload))
             except Exception:
                 log.exception("event handler error (%s)", kind)
+
+    def _handle_notice(self, msg: str) -> None:
+        log.warning("notice: %s", msg)
+        fn = getattr(self.bridge, "show_callout", None)
+        if fn is not None:
+            fn(
+                {
+                    "x": 520,
+                    "y": 360,
+                    "title": "DeepDive 输入监听异常",
+                    "text": str(msg)[:200],
+                    "circle": False,
+                    "duration_ms": 12000,
+                }
+            )
 
     def _handle_partial(self, text: str) -> None:
         if self.busy and is_stop_text(text):
             self._request_stop("语音打断")
             return
-        if not self.busy and text.strip():
+        if not self.busy and not self._has_pending_confirm() and text.strip():
             self.bridge.set_status(f"正在听：{text.strip()[-18:]}")
 
     def _build_addressee_meta(self, text: str, zone: str) -> dict[str, Any]:
@@ -312,24 +362,80 @@ class DeepDiveController:
             "addressee_hint": hint,
         }
 
+    def _has_pending_confirm(self) -> bool:
+        return (
+            self.pending_sensitive is not None
+            or self._pending_confirm_state is not None
+            or self._pending_auth is not None
+        )
+
+    def _clear_pending_confirm(self, invalidate: bool = True) -> None:
+        self.pending_sensitive = None
+        self._pending_confirm_state = None
+        self._pending_auth = None
+        self._confirm_flag.clear()
+        self._reject_flag.clear()
+        fn = getattr(self.bridge, "set_confirm_pending", None)
+        if fn is not None:
+            try:
+                fn(False)
+            except Exception:
+                pass
+        if invalidate:
+            self._plan_token += 1
+            self._task_gen += 1
+
+    def _handle_confirm_button(self) -> None:
+        if self._has_pending_confirm():
+            self._confirm_flag.set()
+            self.bridge.set_status("正在复核确认…")
+        else:
+            self.bridge.set_status("没有待确认的操作")
+
+    def _reject_pending_confirm(self, status: str = "已取消操作") -> None:
+        if not self._has_pending_confirm():
+            return
+        self._clear_pending_confirm(invalidate=True)
+        self.bridge.clear_annotations()
+        self.bridge.set_status(status)
+
     def _handle_final(self, tr: Transcript) -> None:
         if not tr.voiceprint_pass:
             self.bridge.set_status("声纹不匹配，已忽略")
             return
+        # Late voice finals after sleep must be discarded (typed input stays allowed).
+        audio_awake = bool(getattr(self.audio, "awake", self.awake))
+        if not self.awake or not audio_awake:
+            return
         self._handle_user_text((tr.text or "").strip(), tr.embedding, tr.voiceprint_zone)
 
     def _handle_user_text(self, text: str, emb: Any = None, zone: str = "text") -> None:
+        text = (text or "").strip()
         if not text:
+            return
+        # Stop / reject has highest priority and must run BEFORE probing windows/AX.
+        if is_stop_text(text):
+            if self.busy or self._has_pending_confirm():
+                self._request_stop("语音停止" if zone != "text" else "文字停止")
+            return
+        # While awaiting authorization the ordinary queue is frozen.
+        if self._has_pending_confirm():
+            if is_reject_text(text):
+                self._reject_pending_confirm("已取消操作")
+                return
+            if is_strict_confirm(text, zone):
+                self._confirm_flag.set()
+                self.bridge.set_status("正在复核确认…")
+                return
+            self.bridge.set_status("等待确认：请点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
             return
         meta = self._build_addressee_meta(text, zone)
         if self.busy:
-            if is_stop_text(text):
-                self._request_stop("语音停止" if zone != "text" else "文字停止")
-                return
             if is_steer_text(text):
                 with self._steering_lock:
                     self._steering.append(text)
-                # cut the current batch short so the next planning step obeys the correction
+                    # Invalidate the in-flight revision so its late response is discarded.
+                    self._plan_token += 1
                 self.executor.abort_event.set()
                 self.bridge.set_status(f"收到纠偏：{text[:16]}")
                 if emb is not None:
@@ -341,14 +447,7 @@ class DeepDiveController:
             if emb is not None:
                 self.audio.confirm_owner(emb)
             return
-        # idle
-        if self.pending_sensitive is not None and is_confirm_text(text):
-            self.task_q.put(("confirm", text, emb, meta))
-            self.bridge.set_status("确认执行…")
-            if emb is not None:
-                self.audio.confirm_owner(emb)
-            return
-        # L2 fast filter: ignore short conversational filler outside the 15s dialogue window
+        # idle: L2 fast filter for short conversational filler outside the 15s window
         if zone != "text" and is_filler_text(text) and not meta.get("recent_turn"):
             self.bridge.set_status("忽略闲聊")
             return
@@ -366,17 +465,44 @@ class DeepDiveController:
         self._last_mouse_pos = (x, y)
         if not self.busy or self.pen_mode or last is None:
             return
-        if self.executor.recent_synthetic(0.25):
+        synth = getattr(self.executor, "is_synthetic_mouse", None)
+        if synth is not None and synth(x, y):
             return
         if abs(x - last[0]) + abs(y - last[1]) >= 4.0:
             self._request_stop("用户接管鼠标")
             self.bridge.set_status("已交还控制权")
 
+    def _handle_mouse_click(self, pos: Any) -> None:
+        try:
+            x, y = float(pos[0]), float(pos[1])
+        except Exception:
+            return
+        if not self.busy or self.pen_mode:
+            return
+        synth = getattr(self.executor, "is_synthetic_mouse", None)
+        if synth is not None and synth(x, y):
+            return
+        self._request_stop("用户接管鼠标点击")
+        self.bridge.set_status("已交还控制权")
+
+    def _handle_user_key(self, payload: Any) -> None:
+        if not self.busy or self.pen_mode or self._text_input_open:
+            return
+        try:
+            vk, ch = payload
+        except Exception:
+            vk, ch = None, ""
+        synth = getattr(self.executor, "is_synthetic_key", None)
+        if synth is not None and synth(vk, ch):
+            return
+        self._request_stop("用户接管键盘输入")
+        self.bridge.set_status("已交还控制权")
+
     def _handle_audio_state(self, state: str) -> None:
         if state.startswith("audio-error"):
             self.bridge.set_status(state[:40])
             return
-        if self.busy:
+        if self.busy or self._has_pending_confirm():
             return
         if state == "speech":
             self.bridge.set_status("DeepDive 正在听…")
@@ -401,13 +527,11 @@ class DeepDiveController:
         if self.pen_mode:
             self.pen_mode = False
             self.bridge.set_pen_mode(False)
-        self.bridge.clear_annotations()
         self._kill_tts()
-        self.pending_sensitive = None
-        self._pending_confirm_state = None
-        if self.busy:
+        if self.busy or self._has_pending_confirm():
             self._request_stop("Esc")
         else:
+            self.bridge.clear_annotations()
             with self._steering_lock:
                 self._steering.clear()
             try:
@@ -418,6 +542,9 @@ class DeepDiveController:
             self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
         if double_escape:
             # Skydive-style: double Esc exits the session (sleep + hide UI).
+            self._clear_pending_confirm(invalidate=True)
+            if self.busy:
+                self._request_stop("Esc 退出会话")
             self.audio.set_awake(False)
             self.awake = False
             self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
@@ -428,8 +555,7 @@ class DeepDiveController:
         self.awake = awake
         if not awake:
             # Ending the session also stops any in-flight task and clears queues.
-            self.pending_sensitive = None
-            self._pending_confirm_state = None
+            self._clear_pending_confirm(invalidate=True)
             if self.busy:
                 self._request_stop("休眠")
             else:
@@ -448,6 +574,9 @@ class DeepDiveController:
     def _request_stop(self, reason: str = "") -> None:
         self._last_stop_ts = time.monotonic()
         self._stop_requested.set()
+        # A stop invalidates everything in flight: task revision and plan revision.
+        self._plan_token += 1
+        self._task_gen += 1
         self.executor.cancel()
         self._kill_tts()
         with self._steering_lock:
@@ -457,61 +586,101 @@ class DeepDiveController:
                 self.task_q.get_nowait()
         except queue.Empty:
             pass
+        self._clear_pending_confirm(invalidate=False)
         self.bridge.clear_annotations()
         self.bridge.set_status("已停止")
         if reason:
             log.info("stop requested: %s", reason)
 
     # -- worker ------------------------------------------------------------
+    def _begin_busy(self) -> None:
+        self.busy = True
+        self._stop_requested.clear()
+        self.executor.reset_abort()
+        self.bridge.set_busy(True)
+
+    def _finish_busy(self) -> None:
+        self.busy = False
+        self._stop_requested.clear()
+        self.bridge.set_busy(False)
+        self.executor.release_all()
+        self.executor.reset_abort()
+        with self._steering_lock:
+            self._steering.clear()
+        awaiting_confirm = self._has_pending_confirm()
+        if not awaiting_confirm:
+            self.bridge.clear_annotations()
+            self.ink_state.clear()
+        if not self._worker_stop.is_set():
+            if awaiting_confirm:
+                self.bridge.set_status("等待确认：点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
+            else:
+                self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
+
+    def _show_task_error(self, e: Exception) -> None:
+        log.exception("task failed")
+        self.bridge.show_callout(
+            {
+                "x": 520,
+                "y": 380,
+                "title": "DeepDive 出错了",
+                "text": f"{type(e).__name__}: {str(e)[:120]}",
+                "circle": False,
+                "duration_ms": 10000,
+            }
+        )
+        self.bridge.set_status("出错了")
+
     def _worker_loop(self) -> None:
         while not self._worker_stop.is_set():
+            # While authorization is pending, freeze the ordinary task queue.
+            if self._has_pending_confirm():
+                auth = self._pending_auth
+                if auth is not None and time.monotonic() > auth.expires:
+                    self._reject_pending_confirm("确认已过期，已取消")
+                    continue
+                if self._reject_flag.is_set():
+                    self._reject_flag.clear()
+                    self._reject_pending_confirm("已取消操作")
+                    continue
+                if self._confirm_flag.is_set():
+                    self._confirm_flag.clear()
+                    self._begin_busy()
+                    try:
+                        self._execute_confirmed()
+                    except Exception as e:
+                        self._show_task_error(e)
+                    finally:
+                        self._finish_busy()
+                    continue
+                time.sleep(0.02)
+                continue
+
             try:
-                item = self.task_q.get(timeout=0.08)
+                item = self.task_q.get(timeout=0.05)
             except queue.Empty:
                 continue
             kind, text, emb, meta = item
-            self.busy = True
-            self._stop_requested.clear()
-            self.executor.reset_abort()
-            self.bridge.set_busy(True)
+            self._begin_busy()
             try:
                 if kind == "confirm":
-                    self._run_confirm()
+                    self._execute_confirmed()
                 else:
                     self._run_task(text, meta or {})
             except Exception as e:
-                log.exception("task failed")
-                self.bridge.show_callout(
-                    {
-                        "x": 520,
-                        "y": 380,
-                        "title": "DeepDive 出错了",
-                        "text": f"{type(e).__name__}: {str(e)[:120]}",
-                        "circle": False,
-                        "duration_ms": 10000,
-                    }
-                )
-                self.bridge.set_status("出错了")
+                self._show_task_error(e)
             finally:
-                self.busy = False
-                self._stop_requested.clear()
-                self.bridge.set_busy(False)
-                self.executor.release_all()
-                self.executor.reset_abort()
-                with self._steering_lock:
-                    self._steering.clear()
-                awaiting_confirm = self.pending_sensitive is not None or self._pending_confirm_state is not None
-                if not awaiting_confirm:
-                    self.bridge.clear_annotations()
-                    self.ink_state.clear()
-                if not self._worker_stop.is_set():
-                    if awaiting_confirm:
-                        self.bridge.set_status("等待确认：说「确认」或按 Esc 取消")
-                    else:
-                        self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
+                self._finish_busy()
 
-    def _record_memory(self, state: dict[str, Any]) -> None:
+    def _record_memory(self, state: dict[str, Any], gen: int | None = None, token: int | None = None) -> None:
         if not state.get("addressed_once") or self.memory is None:
+            return
+        # Never persist a stale/cancelled task as completed.
+        if self._stop_requested.is_set():
+            return
+        if gen is not None and gen != self._task_gen:
+            return
+        if token is not None and token != self._plan_token:
             return
         try:
             hist = state.get("hist") or []
@@ -527,35 +696,77 @@ class DeepDiveController:
         except Exception:
             pass
 
-    def _run_confirm(self) -> None:
-        actions = self.pending_sensitive or []
+    def _execute_confirmed(self) -> None:
+        auth = self._pending_auth
         pstate = self._pending_confirm_state
-        self.pending_sensitive = None
-        self._pending_confirm_state = None
-        if not actions:
+        if auth is None or pstate is None or self.pending_sensitive is None:
+            self._clear_pending_confirm(invalidate=False)
             self.bridge.set_status("没有待确认的操作")
             return
+        err = auth.check_validity(self._plan_token, self._task_gen)
+        if err is None:
+            try:
+                cur_ctx = collect_context(mode="control")
+            except Exception:
+                cur_ctx = {}
+            if not cur_ctx:
+                err = "无法复核当前窗口"
+            else:
+                err = auth.check_window_and_targets(cur_ctx)
+        if err:
+            self._reject_pending_confirm(f"确认无效：{err}")
+            return
+        actions = list(auth.actions)
+        errors = validate_actions(actions)
+        if errors:
+            self._clear_pending_confirm(invalidate=True)
+            self.bridge.clear_annotations()
+            self.bridge.set_status("确认动作校验失败，已取消")
+            return
+
+        # One-time use: consume the authorization BEFORE executing anything.
+        auth.used = True
+        self.pending_sensitive = None
+        self._pending_auth = None
+        self._pending_confirm_state = None
+        self._confirm_flag.clear()
+        set_pending = getattr(self.bridge, "set_confirm_pending", None)
+        if set_pending is not None:
+            try:
+                set_pending(False)
+            except Exception:
+                pass
+
         sw, sh = get_screen_size()
         self.bridge.set_status("DeepDive 执行已确认操作…")
         results = self.executor.execute_batch(actions, sw, sh)
-        desc = ", ".join(f"{r['act']}:{'ok' if r['ok'] else r['error']}" for r in results)
-        if pstate is None:
-            self.history.append("确认执行: " + desc)
-            self.history = self.history[-8:]
-            return
+        desc = ", ".join(f"{r['act']}:{'ok' if r['ok'] else r.get('error', 'failed')}" for r in results)
         pstate["hist"].append("确认执行: " + desc)
+        if self._stop_requested.is_set() or auth.task_gen != self._task_gen:
+            self.history = pstate["hist"][-8:]
+            return
         if pstate.get("was_done", True):
             self.history = pstate["hist"][-8:]
-            self._record_memory(pstate)
+            self._record_memory(pstate, auth.task_gen, auth.plan_token)
             return
         # Sensitive action was only one step of a multi-step goal: keep going.
         self._plan_loop(pstate, start_step=int(pstate.get("next_step", 2)))
         self.history = pstate["hist"][-8:]
 
+    def _run_confirm(self) -> None:
+        """Backward-compatible wrapper for direct callers/tests."""
+        self._execute_confirmed()
+
     def _run_task(self, text: str, meta: dict[str, Any] | None = None) -> None:
         meta = dict(meta or {})
         self.pending_sensitive = None
         self._pending_confirm_state = None
+        self._pending_auth = None
+        self._confirm_flag.clear()
+        self._reject_flag.clear()
+        self._stop_requested.clear()
+        self._task_gen += 1
+        self._plan_token += 1
         state: dict[str, Any] = {
             "text": text,
             "meta": meta,
@@ -575,19 +786,43 @@ class DeepDiveController:
         self._plan_loop(state, start_step=1)
         self.history = state["hist"][-8:]
 
+    def _request_plan_cancellable(self, payload: dict[str, Any], token: int, gen: int, timeout: float = 80.0) -> dict[str, Any] | None:
+        """Run the blocking HTTP plan in a helper thread; abandon it immediately on stop/steering."""
+        result: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _call() -> None:
+            try:
+                result["resp"] = self.client.plan(payload, timeout=timeout)
+            except Exception as e:
+                result["err"] = e
+            finally:
+                done.set()
+
+        threading.Thread(target=_call, name="dd-plan", daemon=True).start()
+        while not done.wait(0.02):
+            if self._stop_requested.is_set() or gen != self._task_gen or token != self._plan_token:
+                return None
+        if "err" in result:
+            raise result["err"]
+        return result.get("resp")
+
     def _plan_loop(self, state: dict[str, Any], start_step: int = 1) -> None:
         text = str(state["text"])
         meta = dict(state.get("meta") or {})
         mode = str(state.get("mode") or "control")
         hist: list[str] = state["hist"]
+        gen = self._task_gen
+        token = self._plan_token
 
         for step in range(max(1, int(start_step)), max(1, CONFIG.max_steps) + 1):
-            if self._stop_requested.is_set():
+            if self._stop_requested.is_set() or gen != self._task_gen:
                 break
             self.executor.reset_abort()
             with self._steering_lock:
                 live = list(self._steering)
                 self._steering.clear()
+                token = self._plan_token
             if live:
                 self.bridge.set_status(f"执行纠偏：{live[-1][:16]}")
 
@@ -600,6 +835,10 @@ class DeepDiveController:
                     after=self.bridge.show_overlay,
                 )
             except Exception as e:
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    break
+                if token != self._plan_token:
+                    continue
                 self.bridge.show_callout(
                     {
                         "x": 500,
@@ -612,9 +851,17 @@ class DeepDiveController:
                 )
                 self.bridge.set_status("截屏失败")
                 return
+            if self._stop_requested.is_set() or gen != self._task_gen:
+                break
+            if token != self._plan_token:
+                continue
             self.executor.set_screen(sw, sh)
             ctx = collect_context(mode=mode)
             ctx["mode"] = mode
+            if self._stop_requested.is_set() or gen != self._task_gen:
+                break
+            if token != self._plan_token:
+                continue
             payload = {
                 "frame_b64": frame_b64,
                 "user_text": text,
@@ -636,9 +883,17 @@ class DeepDiveController:
                 "stuck_hint": str(state.get("stuck_hint") or ""),
             }
             self.bridge.set_status("DeepDive 思考中…")
+            if self._stop_requested.is_set() or gen != self._task_gen:
+                break
+            if token != self._plan_token:
+                continue
             try:
-                resp = self.client.plan(payload, timeout=80.0)
+                resp = self._request_plan_cancellable(payload, token, gen, timeout=80.0)
             except Exception as e:
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    break
+                if token != self._plan_token:
+                    continue
                 self.bridge.show_callout(
                     {
                         "x": 500,
@@ -651,8 +906,19 @@ class DeepDiveController:
                 )
                 self.bridge.set_status("模型请求失败")
                 return
+            if resp is None:
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    break
+                # Steering invalidated this revision: re-plan immediately with the correction.
+                continue
+            # Never apply a late response after stop/sleep/steering.
+            if self._stop_requested.is_set() or gen != self._task_gen:
+                break
+            if token != self._plan_token:
+                continue
+
             resp.pop("_latency_ms", None)
-            if not resp.get("addressed", True):
+            if not coerce_bool(resp.get("addressed", True), True):
                 hist.append(f"用户: {text} -> 未对你说话({str(resp.get('reason', ''))[:24]})")
                 break
             state["addressed_once"] = True
@@ -671,19 +937,86 @@ class DeepDiveController:
                 self.bridge.show_toast(speak, 3500)
                 if CONFIG.voice_reply:
                     self._speak(speak)
-            actions = resp.get("actions") or []
-            if resp.get("sensitive") and actions:
-                self.pending_sensitive = actions
-                card = str(resp.get("explanation") or f"{speak or '这个操作有风险'}。确认执行请说「确认」，取消按 Esc。")[:200]
+
+            actions_raw = resp.get("actions")
+            if actions_raw is None:
+                actions_raw = []
+            if not isinstance(actions_raw, list):
+                actions_raw = [actions_raw]
+            raw_has_invalid_obj = any(not isinstance(a, dict) for a in actions_raw)
+            actions = [a for a in actions_raw if isinstance(a, dict)]
+
+            # Client-side explain-only lock: control actions are stripped in annotate mode.
+            if mode == "annotate":
+                allowed = [a for a in actions if a.get("act") in DISPLAY_ACTIONS]
+                blocked = [str(a.get("act") or "?") for a in actions if a.get("act") not in DISPLAY_ACTIONS]
+                if blocked:
+                    hist.append(f"步骤{step}: 讲解模式已阻止操作 {','.join(blocked)}")
+                    self.bridge.set_status("讲解模式已阻止操作")
+                actions = allowed
+
+            errors = ["action: not an object"] if raw_has_invalid_obj else validate_actions(actions)
+            if errors:
+                msg = "；".join(errors)[:180]
+                hist.append(f"步骤{step}: 计划被安全校验拒绝: {msg}")
                 self.bridge.show_callout(
-                    {"x": 500, "y": 380, "title": "需要确认", "text": card, "circle": False, "duration_ms": 14000}
+                    {
+                        "x": 500,
+                        "y": 380,
+                        "title": "计划已被安全校验拒绝",
+                        "text": msg,
+                        "circle": False,
+                        "duration_ms": 10000,
+                    }
                 )
-                hist.append(f"用户: {text} -> 等待确认({len(actions)} actions)")
-                state["was_done"] = bool(resp.get("done", True))
-                state["next_step"] = step + 1
+                self.bridge.set_status("已拒绝执行无效计划")
+                break
+
+            if self._stop_requested.is_set() or gen != self._task_gen:
+                break
+            if token != self._plan_token:
+                continue
+
+            # Authorization gate: model `sensitive` OR independent local risk assessment.
+            local_reasons = assess_risk(actions, ctx, text) if actions else []
+            model_sensitive = coerce_bool(resp.get("sensitive", False), False)
+            if actions and (model_sensitive or local_reasons):
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    break
+                if token != self._plan_token:
+                    continue
+                reasons = local_reasons or ["模型标记为高风险操作"]
+                auth = PendingAuth(actions, ctx, reasons, token, gen, self.confirm_ttl)
+                self.pending_sensitive = actions
                 self._pending_confirm_state = state
+                self._pending_auth = auth
+                state["was_done"] = coerce_bool(resp.get("done", True), True)
+                state["next_step"] = step + 1
+                summary = summarize_pending(actions, ctx, reasons, self.confirm_ttl)
+                self.bridge.show_callout(
+                    {
+                        "x": 500,
+                        "y": 340,
+                        "title": "需要确认：高风险操作",
+                        "text": summary,
+                        "circle": False,
+                        "duration_ms": int(max(1.0, self.confirm_ttl) * 1000),
+                    }
+                )
+                set_pending = getattr(self.bridge, "set_confirm_pending", None)
+                if set_pending is not None:
+                    try:
+                        set_pending(True)
+                    except Exception:
+                        pass
+                hist.append(f"用户: {text} -> 等待确认({len(actions)} actions)")
                 return
+
             if actions:
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    break
+                if token != self._plan_token:
+                    continue
                 self.bridge.set_status("DeepDive 执行中…")
                 sig = json.dumps(actions, sort_keys=True, ensure_ascii=False)
                 if sig == state.get("last_sig"):
@@ -700,21 +1033,34 @@ class DeepDiveController:
                 hist.append(f"步骤{step}: {acts_desc}")
             else:
                 hist.append(f"步骤{step}: 无动作 speak={speak[:30]}")
-            if self._stop_requested.is_set():
+
+            if self._stop_requested.is_set() or gen != self._task_gen:
                 break
-            if actions and not bool(resp.get("done", True)):
+            if token != self._plan_token:
+                # Steering arrived during execution: discard this revision's `done` and re-plan.
+                continue
+            done_flag = coerce_bool(resp.get("done", True), True)
+            if actions and not done_flag:
                 # Let the UI settle before the next fresh frame, but cut short on stop/steering.
-                # App launches / window switches need a little extra time to appear.
                 acts = {str(a.get("act", "")) for a in actions}
                 settle_s = 0.55 if acts & {"open_app", "focus_window"} else 0.30
                 settle_end = time.monotonic() + settle_s
                 while time.monotonic() < settle_end:
-                    if self._stop_requested.is_set() or self.executor.abort_event.is_set():
+                    if (
+                        self._stop_requested.is_set()
+                        or gen != self._task_gen
+                        or token != self._plan_token
+                        or self.executor.abort_event.is_set()
+                    ):
                         break
                     time.sleep(0.03)
-            if bool(resp.get("done", True)):
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    break
+                if token != self._plan_token:
+                    continue
+            if done_flag:
                 break
-        self._record_memory(state)
+        self._record_memory(state, gen, token)
 
     # -- TTS ---------------------------------------------------------------
     def _speak(self, text: str) -> None:
@@ -774,6 +1120,7 @@ def main() -> int:
     bridge = OverlayBridge()
     overlay = OverlayWindow(ink_state, bridge, show_status=CONFIG.show_status)
     stop_button = StopButtonWindow(bridge)
+    confirm_bar = ConfirmBarWindow(bridge)
     text_input = TextInputWindow(bridge)
     overlay.show()
 
