@@ -273,34 +273,28 @@ class MacExecutor:
         except Exception:
             sx, sy = float(x), float(y)
         dist = math.hypot(x - sx, y - sy)
-        if dist < 3.0:
-            try:
-                CGWarpMouseCursorPosition((x, y))
-            except Exception:
-                pass
-            self._mark_synthetic_mouse(x, y)
-            return
-        base_ms = max(40.0, min(160.0, dist / max(1, self.screen_w) * 180.0))
-        duration_ms = max(20.0, base_ms / speed)
-        steps = max(3, min(24, int(round(duration_ms / 14.0))))
-        for i in range(1, steps + 1):
+        if dist >= 3.0:
+            base_ms = max(40.0, min(160.0, dist / max(1, self.screen_w) * 180.0))
+            duration_ms = max(20.0, base_ms / speed)
+            steps = max(3, min(24, int(round(duration_ms / 14.0))))
+            for i in range(1, steps + 1):
+                if self.abort_event.is_set():
+                    return
+                t = i / steps
+                px = int(round(sx + (x - sx) * t))
+                py = int(round(sy + (y - sy) * t))
+                ev = CGEventCreateMouseEvent(self._src, kCGEventMouseMoved, (px, py), kCGMouseButtonLeft)
+                self._mark_synthetic_mouse(px, py)
+                self._post(ev)
+                time.sleep(max(0.004, duration_ms / 1000.0 / steps))
             if self.abort_event.is_set():
                 return
-            t = i / steps
-            px = int(round(sx + (x - sx) * t))
-            py = int(round(sy + (y - sy) * t))
-            ev = CGEventCreateMouseEvent(self._src, kCGEventMouseMoved, (px, py), kCGMouseButtonLeft)
-            self._mark_synthetic_mouse(px, py)
-            self._post(ev)
-            time.sleep(max(0.004, duration_ms / 1000.0 / steps))
-        if self.abort_event.is_set():
-            return
         try:
             CGWarpMouseCursorPosition((x, y))
         except Exception:
             pass
         self._mark_synthetic_mouse(x, y)
-        if hover_ms > 0:
+        if hover_ms > 0 and not self.abort_event.is_set():
             self._sleep(hover_ms / 1000.0)
 
     def click(self, x: int, y: int, button: str = "left", count: int = 1) -> None:

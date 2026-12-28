@@ -1147,11 +1147,22 @@ class DeepDiveController:
         proc = self._tts_proc
         if proc is not None and proc.poll() is None:
             return  # never learn from our own read-aloud
+        vp = getattr(getattr(self.audio, "engine", None), "voiceprint", None)
+        was_calibrated = bool(getattr(vp, "is_calibrated", False)) if vp is not None else False
         try:
             self.audio.confirm_owner(emb)
         except Exception:
             pass
         state["voice_emb"] = None
+        now_calibrated = bool(getattr(vp, "is_calibrated", False)) if vp is not None else False
+        if not was_calibrated and now_calibrated:
+            self._telemetry_safe({"event": "voiceprint", "outcome": "calibrated"})
+            show_toast = getattr(self.bridge, "show_toast", None)
+            if show_toast is not None:
+                try:
+                    show_toast("主人声纹已自动校准", 3000)
+                except Exception:
+                    pass
 
     def _record_memory(self, state: dict[str, Any], gen: int | None = None, token: int | None = None) -> None:
         if not CONFIG.memory_enabled or not state.get("addressed_once") or self.memory is None:

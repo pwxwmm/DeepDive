@@ -13,6 +13,16 @@ from PIL import Image, ImageDraw
 from ..config import CONFIG
 
 
+def screen_capture_allowed() -> bool:
+    """Best-effort preflight so missing Screen Recording permission fails early."""
+    try:
+        from Quartz import CGPreflightScreenCaptureAccess
+
+        return bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        return True
+
+
 def get_screen_size() -> tuple[int, int]:
     """Logical size of the main display in points (overlay / AX coordinate space)."""
     try:
@@ -31,6 +41,10 @@ def get_screen_size() -> tuple[int, int]:
 
 
 def screenshot_image(before: Callable[[], None] | None = None, after: Callable[[], None] | None = None) -> Image.Image:
+    if not screen_capture_allowed():
+        raise RuntimeError(
+            "screencapture failed — 缺少「屏幕录制」权限，请在系统设置 → 隐私与安全性中给终端/Python 授权后重启"
+        )
     tmp = tempfile.NamedTemporaryFile(prefix="deepdive_", suffix=".jpg", delete=False)
     tmp.close()
     try:
