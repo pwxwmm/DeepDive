@@ -27,15 +27,18 @@ from ..safety import (
     is_reject_text,
     is_strict_confirm,
     summarize_pending,
+    target_snapshot,
+    targets_unchanged,
 )
 from .audio import AudioEngine, Transcript
 from .ax import collect_context, frontmost_app, is_trusted, list_open_windows
 from .capture import capture_jpeg, get_screen_size
-from .executor import MacExecutor
+from .executor import APP_ALIASES, MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
 from .memory import MemoryStore
 from ..metrics import Telemetry
 from .overlay import ConfirmBarWindow, InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
+from .settle import target_apps_from_actions, wait_for_app_settle
 
 log = logging.getLogger("deepdive.client")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -960,6 +963,7 @@ class DeepDiveController:
             "outcome": "pending",
             "steps_executed": 0,
             "last_error": "",
+            "stale_replans": 0,
         }
         self._plan_loop(state, start_step=1)
         self.history = state["hist"][-8:]
@@ -1017,10 +1021,13 @@ class DeepDiveController:
                 "screen_h": 0,
                 "capture_ms": 0.0,
                 "context_ms": 0.0,
+                "recheck_ms": 0.0,
                 "plan_ms": 0.0,
                 "gateway_ms": None,
                 "execute_ms": 0.0,
                 "settle_ms": 0.0,
+                "settle_reason": "",
+                "verified": False,
                 "action_count": 0,
                 "actions": [],
                 "outcome": "running",
@@ -1236,6 +1243,61 @@ class DeepDiveController:
                 emit_step("superseded")
                 continue
 
+            # Bind actions to a fresh observation right before acting. If the window
+            # or target controls changed while the model was planning, re-plan instead
+            # of clicking stale coordinates.
+            has_control_action = any(a.get("act") not in DISPLAY_ACTIONS for a in actions)
+            if actions and has_control_action:
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
+                    break
+                if token != self._plan_token:
+                    emit_step("superseded")
+                    continue
+                t_recheck = time.monotonic()
+                try:
+                    fresh_ctx = collect_context(mode=mode)
+                except Exception:
+                    fresh_ctx = {}
+                step_metrics["recheck_ms"] = round((time.monotonic() - t_recheck) * 1000.0, 1)
+                stale_reason = ""
+                if fresh_ctx:
+                    if (
+                        str(fresh_ctx.get("foreground_app") or "") != str(ctx.get("foreground_app") or "")
+                        or str(fresh_ctx.get("foreground_title") or "") != str(ctx.get("foreground_title") or "")
+                    ):
+                        stale_reason = "foreground window changed"
+                    else:
+                        snap = target_snapshot(actions, ctx.get("ax_controls") or [])
+                        if not targets_unchanged(snap, actions, fresh_ctx.get("ax_controls") or []):
+                            stale_reason = "target controls changed"
+                if stale_reason:
+                    state["stale_replans"] = int(state.get("stale_replans", 0)) + 1
+                    if state["stale_replans"] > 2:
+                        state["outcome"] = "stale_observation"
+                        state["last_error"] = stale_reason
+                        hist.append(f"步骤{step}: 界面持续变化，暂停自动操作")
+                        self.bridge.show_callout(
+                            {
+                                "x": 500,
+                                "y": 420,
+                                "title": "界面持续变化",
+                                "text": "连续多次观察到界面或目标控件变化，已暂停自动操作，请确认界面后重试。",
+                                "circle": False,
+                                "duration_ms": 10000,
+                            }
+                        )
+                        self.bridge.set_status("界面持续变化，已暂停")
+                        emit_step("stale_observation", note=stale_reason[:60])
+                        break
+                    hist.append(f"步骤{step}: 观察已过期({stale_reason})，重新观察后重规划")
+                    self.bridge.set_status("界面已变化，重新观察…")
+                    emit_step("stale_observation", note=stale_reason[:60])
+                    continue
+                if fresh_ctx:
+                    ctx = dict(fresh_ctx)
+                    ctx["mode"] = mode
+
             # Authorization gate: model `sensitive` OR independent local risk assessment.
             local_reasons = assess_risk(actions, ctx, text) if actions else []
             model_sensitive = coerce_bool(resp.get("sensitive", False), False)
@@ -1325,6 +1387,7 @@ class DeepDiveController:
                     self.bridge.set_status("操作未完成")
                     emit_step("action_failed", note=msg[:80])
                     break
+                state["stale_replans"] = 0
             else:
                 hist.append(f"步骤{step}: 无动作 speak={speak[:30]}")
 
@@ -1336,28 +1399,117 @@ class DeepDiveController:
                 emit_step("superseded")
                 continue
             done_flag = coerce_bool(resp.get("done", True), True)
-            if actions and not done_flag:
-                # Let the UI settle before the next fresh frame, but cut short on stop/steering.
-                acts = {str(a.get("act", "")) for a in actions}
-                settle_s = 0.55 if acts & {"open_app", "focus_window"} else 0.30
+            verify_targets = target_apps_from_actions(actions) if actions else []
+            need_settle = bool(actions) and (not done_flag or bool(verify_targets))
+            if need_settle:
                 t_settle = time.monotonic()
-                settle_end = t_settle + settle_s
-                while time.monotonic() < settle_end:
-                    if (
-                        self._stop_requested.is_set()
-                        or gen != self._task_gen
-                        or token != self._plan_token
-                        or self.executor.abort_event.is_set()
-                    ):
-                        break
-                    time.sleep(0.03)
-                step_metrics["settle_ms"] = round((time.monotonic() - t_settle) * 1000.0, 1)
+                settle_reason = "timeout"
+                adaptive_ms: float | None = None
+                if verify_targets:
+                    cands = list(verify_targets)
+                    for raw in list(verify_targets):
+                        try:
+                            mapped = MacExecutor._norm(raw).lower()
+                            if mapped and mapped not in cands:
+                                cands.append(mapped)
+                        except Exception:
+                            pass
+                    for key, val in APP_ALIASES.items():
+                        vlow = str(val).lower()
+                        klow = str(key).lower()
+                        if klow in cands or vlow in cands:
+                            if klow not in cands:
+                                cands.append(klow)
+                            if vlow not in cands:
+                                cands.append(vlow)
+
+                    def _probe() -> dict[str, Any]:
+                        try:
+                            fg = str(frontmost_app().get("app") or "")
+                        except Exception:
+                            fg = ""
+                        try:
+                            wins = list_open_windows(0)
+                        except Exception:
+                            wins = []
+                        return {"foreground_app": fg, "windows": wins}
+
+                    def _abort() -> bool:
+                        return (
+                            self._stop_requested.is_set()
+                            or gen != self._task_gen
+                            or token != self._plan_token
+                            or self.executor.abort_event.is_set()
+                        )
+
+                    res = wait_for_app_settle(
+                        cands, _probe, abort_check=_abort, timeout_s=1.5, interval_s=0.08
+                    )
+                    settle_reason = str(res.get("reason") or "timeout")
+                    if res.get("ms") is not None:
+                        try:
+                            adaptive_ms = float(res["ms"])
+                        except Exception:
+                            adaptive_ms = None
+                    step_metrics["verified"] = settle_reason in (
+                        "target_appeared",
+                        "new_window",
+                        "already_foreground",
+                    )
+                else:
+                    # Non-app action: short bounded wait, cut short on stop/steering.
+                    acts = {str(a.get("act", "")) for a in actions}
+                    settle_s = 0.55 if acts & {"open_app", "focus_window"} else 0.30
+                    settle_end = time.monotonic() + settle_s
+                    while time.monotonic() < settle_end:
+                        if (
+                            self._stop_requested.is_set()
+                            or gen != self._task_gen
+                            or token != self._plan_token
+                            or self.executor.abort_event.is_set()
+                        ):
+                            break
+                        time.sleep(0.03)
+                    settle_reason = (
+                        "aborted"
+                        if (
+                            self._stop_requested.is_set()
+                            or gen != self._task_gen
+                            or token != self._plan_token
+                            or self.executor.abort_event.is_set()
+                        )
+                        else "timeout"
+                    )
+                step_metrics["settle_ms"] = (
+                    round(adaptive_ms, 1)
+                    if adaptive_ms is not None
+                    else round((time.monotonic() - t_settle) * 1000.0, 1)
+                )
+                step_metrics["settle_reason"] = settle_reason
                 if self._stop_requested.is_set() or gen != self._task_gen:
                     emit_step("cancelled")
                     break
                 if token != self._plan_token:
                     emit_step("superseded")
                     continue
+                if verify_targets and settle_reason == "timeout":
+                    # Local verification failed: target app never appeared / came to front.
+                    state["outcome"] = "verification_failed"
+                    state["last_error"] = "target app did not appear"
+                    hist.append(f"步骤{step}: 验证失败：目标应用未出现")
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 420,
+                            "title": "操作未完成",
+                            "text": "目标应用未出现或未切到前台，已停止并等待你确认界面。",
+                            "circle": False,
+                            "duration_ms": 10000,
+                        }
+                    )
+                    self.bridge.set_status("操作未完成：目标应用未出现")
+                    emit_step("verification_failed", note="target app did not appear")
+                    break
             if done_flag:
                 state["outcome"] = "completed"
                 emit_step("completed")

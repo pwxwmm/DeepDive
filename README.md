@@ -48,7 +48,8 @@
 - **视觉输入**：`screencapture` 获取主屏画面，自动合成红笔圈选；JPEG 控制体积，每步重新取帧，杜绝多步任务看旧图误点。
 - **辅助功能树**：通过 macOS Accessibility API 提取前台窗口可交互控件（按钮/输入框/链接/菜单项等）及归一化 `0..1000` 坐标，与截图一起交给模型。
 - **原生动作执行**：Quartz CGEvent / AppKit —— 点击、双击、右键、粘贴输入、快捷键、滚动、拖拽、长按、相对移动、切换/打开应用（Calculator、TextEdit、Safari、Chrome、Terminal、System Settings、Finder、Notes、Mail、WeChat、VS Code、URL 等）。
-- **多步状态账本与任务终态**：`plan / completed / next_step / progress / done`，最多 10 步闭环；重复动作卡死检测 `STUCK_WARNING`；动作后自动等待界面稳定。任务终态区分 `completed / action_failed / rejected_invalid / cancelled / max_steps / model_error` 等，动作失败或步数耗尽不会被记忆误记为“已完成”。
+- **多步状态账本与任务终态**：`plan / completed / next_step / progress / done`，最多 10 步闭环；重复动作卡死检测 `STUCK_WARNING`；动作后自动等待界面稳定。任务终态区分 `completed / action_failed / verification_failed / stale_observation / rejected_invalid / cancelled / max_steps / model_error` 等，动作失败或步数耗尽不会被记忆误记为“已完成”。
+- **执行前观察复核**：模型规划期间若前台窗口或目标 AX 控件发生变化，旧坐标不会执行，而是重新观察并重规划（连续 3 次界面剧变会暂停自动操作并提示）。应用打开/窗口切换后采用自适应等待（探测目标应用出现/新窗口/超时），并做本地结果验证；目标应用未出现则判定 `verification_failed` 并停止。
 - **模型适配缓存与错误分类**：按 endpoint + 模型缓存已验证的结构化输出参数组合（`json_schema` / `json_object`），兼容端点不会每步重试三次；认证失败、网络超时、坏 JSON、上游 5xx 不再跨参数重复上传截图。
 - **本地遥测**：每步记录截图 / AX / 规划 / 网关返回 / 执行 / 等待耗时、帧大小与结果统计（不记录指令正文、截图或音频），可用 `scripts/metrics_report.py` 汇总 p50/p95。
 - **讲解兜底**：用户要求「讲解/总结/解释/介绍」但模型输出空泛时，自动触发纯视觉补全，保证悬浮卡片输出 60–180 字真实干货。
