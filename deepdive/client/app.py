@@ -145,6 +145,9 @@ def is_memory_show_command(text: str) -> bool:
 SLEEP_COMMANDS = ("休眠", "睡眠", "关闭麦克风", "静音", "暂停聆听")
 WAKE_COMMANDS = ("唤醒", "打开麦克风", "开始聆听", "取消静音", "开始监听")
 DIAGNOSE_COMMANDS = ("诊断", "自检", "系统状态", "健康检查", "状态如何")
+VOICEPRINT_RESET_WORDS = ("重置声纹", "清除声纹", "重新校准声纹", "删除声纹")
+VOICE_REPLY_ON_WORDS = ("开启语音回复", "打开语音回复", "开启朗读", "打开朗读")
+VOICE_REPLY_OFF_WORDS = ("关闭语音回复", "关闭朗读", "停止朗读")
 
 
 def is_sleep_command(text: str) -> bool:
@@ -157,6 +160,19 @@ def is_wake_command(text: str) -> bool:
 
 def is_diagnose_command(text: str) -> bool:
     return _squash(text) in DIAGNOSE_COMMANDS
+
+
+def is_voiceprint_reset_command(text: str) -> bool:
+    return _squash(text) in VOICEPRINT_RESET_WORDS
+
+
+def voice_reply_command(text: str) -> bool | None:
+    s = _squash(text)
+    if s in VOICE_REPLY_ON_WORDS:
+        return True
+    if s in VOICE_REPLY_OFF_WORDS:
+        return False
+    return None
 
 
 def detect_call_app() -> bool:
@@ -424,6 +440,8 @@ class DeepDiveController:
                     self._handle_user_text("查看记忆", None, "text")
                 elif kind == "memory_reset":
                     self._handle_user_text("清除记忆", None, "text")
+                elif kind == "voice_reply":
+                    self._set_voice_reply(bool(payload))
             except Exception:
                 log.exception("event handler error (%s)", kind)
 
@@ -810,6 +828,32 @@ class DeepDiveController:
             return
         if is_diagnose_command(text):
             self._handle_diagnose()
+            return
+        if is_voiceprint_reset_command(text):
+            if self._early_action is not None:
+                early = self._early_action
+                self._early_action = None
+                self._revert_early_action(early, "voiceprint_reset")
+            fn = getattr(self.audio, "clear_owner_profile", None)
+            ok = False
+            if fn is not None:
+                try:
+                    ok = bool(fn())
+                except Exception:
+                    ok = False
+            self.bridge.clear_annotations()
+            msg = "已重置声纹，之后两条真实指令会重新校准" if ok else "声纹重置失败"
+            self.bridge.set_status(msg)
+            show_toast = getattr(self.bridge, "show_toast", None)
+            if show_toast is not None:
+                try:
+                    show_toast(msg, 3000)
+                except Exception:
+                    pass
+            return
+        vr = voice_reply_command(text)
+        if vr is not None:
+            self._set_voice_reply(vr)
             return
         if is_sleep_command(text):
             if self.awake:
@@ -1956,6 +2000,23 @@ class DeepDiveController:
                 except Exception:
                     pass
 
+    def _set_voice_reply(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        try:
+            CONFIG.voice_reply = enabled
+        except Exception:
+            pass
+        if not enabled:
+            self._kill_tts()
+        msg = f"语音朗读回复已{'开启' if enabled else '关闭'}"
+        self.bridge.set_status(msg)
+        show_toast = getattr(self.bridge, "show_toast", None)
+        if show_toast is not None:
+            try:
+                show_toast(msg, 2500)
+            except Exception:
+                pass
+
     def _kill_tts(self) -> None:
         proc = self._tts_proc
         self._tts_proc = None
@@ -2022,6 +2083,9 @@ def main() -> int:
     menu.addSeparator()
     act_mem_show = menu.addAction("查看近期记忆")
     act_mem_reset = menu.addAction("清除记忆与上下文")
+    act_voice = menu.addAction("语音朗读回复")
+    act_voice.setCheckable(True)
+    act_voice.setChecked(bool(CONFIG.voice_reply))
     act_diag = menu.addAction("自检 / 状态")
     menu.addSeparator()
     act_quit = menu.addAction("退出 DeepDive")
@@ -2031,6 +2095,7 @@ def main() -> int:
     act_clear.triggered.connect(lambda: controller.event_q.put(("escape", None)))
     act_mem_show.triggered.connect(lambda: controller.event_q.put(("memory_show", None)))
     act_mem_reset.triggered.connect(lambda: controller.event_q.put(("memory_reset", None)))
+    act_voice.triggered.connect(lambda checked: controller.event_q.put(("voice_reply", bool(checked))))
     act_diag.triggered.connect(lambda: controller.event_q.put(("diagnose", None)))
     act_quit.triggered.connect(app.quit)
     tray.setContextMenu(menu)

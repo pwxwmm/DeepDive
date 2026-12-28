@@ -189,6 +189,19 @@ class AdaptiveVoiceprintLock:
             return None, (time.perf_counter() - t0) * 1000.0
         return emb / norm, (time.perf_counter() - t0) * 1000.0
 
+    def clear_profile(self) -> bool:
+        """Delete the learned owner voiceprint (privacy reset / re-enrollment)."""
+        with self._lock:
+            self._owner_emb = None
+            self._seed_embs.clear()
+            self._samples_seen = 0
+        try:
+            if self.profile_path.exists():
+                self.profile_path.unlink()
+            return True
+        except Exception:
+            return False
+
     def confirm_owner(self, emb: np.ndarray | None) -> bool:
         """Self-calibrate from the first 2 verified commands, then gentle EMA."""
         if not self.enabled or emb is None:
@@ -531,6 +544,12 @@ class AudioEngine:
             self.engine.voiceprint.confirm_owner(emb)
         except Exception:
             pass
+
+    def clear_owner_profile(self) -> bool:
+        try:
+            return bool(self.engine.voiceprint.clear_profile())
+        except Exception:
+            return False
 
     def _emit_state(self, state: str) -> None:
         if state != self._last_state:
