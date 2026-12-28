@@ -9,6 +9,7 @@ No audio ever leaves the machine; only transcript text is sent to the planner.
 """
 from __future__ import annotations
 
+import math
 import queue
 import re
 import threading
@@ -371,6 +372,80 @@ class LocalSileroVAD:
         return bool(self._vad.is_speech_detected())
 
 
+class StreamingResampler:
+    """Phase-preserving streaming linear resampler.
+
+    Keeps fractional phase and a small overlap buffer across chunks so chunk
+    boundaries don't duplicate or drop samples (cumulative error <= 1 sample).
+    """
+
+    def __init__(self, src_rate: int, dst_rate: int = SAMPLE_RATE) -> None:
+        self.src_rate = int(src_rate)
+        self.dst_rate = int(dst_rate)
+        self.step = float(self.src_rate) / float(self.dst_rate)
+        self._passthrough = self.src_rate == self.dst_rate
+        self._buf = np.zeros(0, dtype=np.float32)
+        self._pos = 0.0
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        chunk = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if self._passthrough:
+            return chunk
+        if chunk.size:
+            self._buf = np.concatenate([self._buf, chunk])
+        n = self._buf.size
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        buf = self._buf
+        pos = self._pos
+        step = self.step
+        half = step / 2.0
+        out: list[float] = []
+        if step >= 1.0:
+            # Downsampling: box-average over one output period (anti-alias + impulse preserving).
+            while pos + half <= n - 1:
+                lo = max(0, int(math.ceil(pos - half)))
+                hi = min(n - 1, int(math.floor(pos + half)))
+                if lo <= hi:
+                    out.append(float(buf[lo : hi + 1].mean()))
+                else:
+                    i = min(n - 1, max(0, int(round(pos))))
+                    out.append(float(buf[i]))
+                pos += step
+            drop = int(pos - half) - 1
+        else:
+            # Upsampling: phase-preserving linear interpolation.
+            while pos <= n - 1:
+                i = int(pos)
+                frac = pos - i
+                if frac < 1e-9:
+                    out.append(float(buf[i]))
+                else:
+                    if i + 1 >= n:
+                        break
+                    out.append(float(buf[i] * (1.0 - frac) + buf[i + 1] * frac))
+                pos += step
+            drop = int(pos)
+        if drop > 0:
+            keep_from = min(drop, n)
+            self._buf = buf[keep_from:].copy()
+            pos -= keep_from
+        self._pos = pos
+        return np.asarray(out, dtype=np.float32) if out else np.zeros(0, dtype=np.float32)
+
+    def flush(self) -> np.ndarray:
+        if self._passthrough:
+            return np.zeros(0, dtype=np.float32)
+        # Emit any fractional sample still interpolatable, then reset.
+        if self._buf.size >= 2 and self._pos <= self._buf.size - 1:
+            res = self.process(np.zeros(0, dtype=np.float32))
+        else:
+            res = np.zeros(0, dtype=np.float32)
+        self._buf = np.zeros(0, dtype=np.float32)
+        self._pos = 0.0
+        return res
+
+
 def _resample_linear(audio: np.ndarray, src_rate: int, dst_rate: int = SAMPLE_RATE) -> np.ndarray:
     if src_rate == dst_rate or audio.size == 0:
         return audio.astype(np.float32)
@@ -398,6 +473,7 @@ class AudioEngine:
         if start_awake if start_awake is not None else CONFIG.start_awake:
             self._awake.set()
         self._stop = threading.Event()
+        self._muted = threading.Event()
         self._frame_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=1024)
         self._threads: list[threading.Thread] = []
         self._last_state = ""
@@ -432,6 +508,22 @@ class AudioEngine:
         self.set_awake(not self.awake)
         return self.awake
 
+    def set_muted(self, muted: bool) -> None:
+        """Ignore microphone audio while our own TTS/read-aloud is playing."""
+        if muted:
+            self._muted.set()
+        else:
+            self._muted.clear()
+        try:
+            while True:
+                self._frame_q.get_nowait()
+        except queue.Empty:
+            pass
+
+    @property
+    def muted(self) -> bool:
+        return self._muted.is_set()
+
     def confirm_owner(self, emb: np.ndarray | None) -> None:
         try:
             self.engine.voiceprint.confirm_owner(emb)
@@ -453,7 +545,7 @@ class AudioEngine:
         stream = None
         stream_rate = SAMPLE_RATE
         out_carry = np.zeros(0, dtype=np.float32)
-        resample_carry = np.zeros(0, dtype=np.float32)
+        resampler: StreamingResampler | None = None
 
         def close_stream() -> None:
             nonlocal stream
@@ -469,7 +561,7 @@ class AudioEngine:
             if not self._awake.is_set():
                 close_stream()
                 out_carry = np.zeros(0, dtype=np.float32)
-                resample_carry = np.zeros(0, dtype=np.float32)
+                resampler = None
                 time.sleep(0.05)
                 continue
             if stream is None:
@@ -477,47 +569,44 @@ class AudioEngine:
                     stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=FRAME_SIZE)
                     stream.start()
                     stream_rate = SAMPLE_RATE
+                    resampler = None
                 except Exception:
                     close_stream()
                     try:
                         dev = sd.query_devices(kind="input")
                         stream_rate = int(dev.get("default_samplerate") or 48000)
-                        blocksize = max(256, int(stream_rate * 0.032))
+                        blocksize = max(256, int(round(stream_rate * 0.032)))
                         stream = sd.InputStream(samplerate=stream_rate, channels=1, dtype="float32", blocksize=blocksize)
                         stream.start()
+                        resampler = StreamingResampler(stream_rate, SAMPLE_RATE) if stream_rate != SAMPLE_RATE else None
+                        out_carry = np.zeros(0, dtype=np.float32)
                     except Exception as e:
                         self._emit_state(f"audio-error: {e}")
                         time.sleep(0.5)
                         continue
+            read_size = FRAME_SIZE if stream_rate == SAMPLE_RATE else max(1, int(round(stream_rate * 0.032)))
             try:
-                data, _overflow = stream.read(int(stream_rate * 0.032) if stream_rate != SAMPLE_RATE else FRAME_SIZE)
+                data, _overflow = stream.read(read_size)
             except Exception:
                 close_stream()
                 time.sleep(0.15)
                 continue
             chunk = data.reshape(-1).astype(np.float32)
             if stream_rate == SAMPLE_RATE:
-                if chunk.size == FRAME_SIZE:
-                    self._put_frame(chunk)
-                else:
-                    out_carry = np.concatenate([out_carry, chunk])
-                    while out_carry.size >= FRAME_SIZE:
-                        self._put_frame(out_carry[:FRAME_SIZE].copy())
-                        out_carry = out_carry[FRAME_SIZE:]
+                resampled = chunk
             else:
-                # Fallback resampling at the device's default sample rate.
-                combined = np.concatenate([resample_carry, chunk])
-                resampled = _resample_linear(combined, stream_rate, SAMPLE_RATE)
-                # Keep a small tail for continuity (approximate).
-                keep = int(SAMPLE_RATE * 0.03)
-                resample_carry = combined[-int(stream_rate * 0.03) :] if combined.size > int(stream_rate * 0.03) else combined
+                if resampler is None:
+                    resampler = StreamingResampler(stream_rate, SAMPLE_RATE)
+                resampled = resampler.process(chunk)
+            if resampled.size:
                 out_carry = np.concatenate([out_carry, resampled])
                 while out_carry.size >= FRAME_SIZE:
                     self._put_frame(out_carry[:FRAME_SIZE].copy())
                     out_carry = out_carry[FRAME_SIZE:]
-                _ = keep
 
     def _put_frame(self, frame: np.ndarray) -> None:
+        if self._muted.is_set():
+            return
         try:
             self._frame_q.put_nowait(frame)
         except queue.Full:
@@ -551,6 +640,15 @@ class AudioEngine:
                 pass
 
         while not self._stop.is_set():
+            if self._muted.is_set():
+                # Ignore our own TTS audio: discard input and reset the utterance.
+                if in_speech or speech_buf:
+                    reset_utt()
+                try:
+                    self._frame_q.get(timeout=0.05)
+                except queue.Empty:
+                    pass
+                continue
             if not self._awake.is_set():
                 if in_speech or speech_buf:
                     reset_utt()

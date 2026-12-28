@@ -57,6 +57,8 @@ class OverlayBridge(QObject):
     drawing_requested = Signal(dict)
     toast_requested = Signal(dict)
     clear_annotations_requested = Signal()
+    clear_ink_requested = Signal()
+    clear_confirm_requested = Signal()
     pen_mode_changed = Signal(bool)
     busy_changed = Signal(bool)
     hide_requested = Signal(object)
@@ -111,6 +113,12 @@ class OverlayBridge(QObject):
 
     def clear_annotations(self) -> None:
         self.clear_annotations_requested.emit()
+
+    def clear_ink(self) -> None:
+        self.clear_ink_requested.emit()
+
+    def clear_confirm(self) -> None:
+        self.clear_confirm_requested.emit()
 
     def set_pen_mode(self, enabled: bool) -> None:
         self.pen_mode_changed.emit(bool(enabled))
@@ -176,6 +184,8 @@ class OverlayWindow(QWidget):
         bridge.drawing_requested.connect(self._on_drawing)
         bridge.toast_requested.connect(self._on_toast)
         bridge.clear_annotations_requested.connect(self._on_clear)
+        bridge.clear_ink_requested.connect(self._on_clear_ink)
+        bridge.clear_confirm_requested.connect(self._on_clear_confirm)
         bridge.pen_mode_changed.connect(self._on_pen_mode)
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
@@ -254,6 +264,16 @@ class OverlayWindow(QWidget):
         self._toasts.clear()
         self._current_stroke.clear()
         self.ink_state.clear()
+        self.update()
+
+    def _on_clear_ink(self) -> None:
+        # Clear only this turn's red-pen input; leave results to expire on their own.
+        self._current_stroke.clear()
+        self.ink_state.clear()
+        self.update()
+
+    def _on_clear_confirm(self) -> None:
+        self._callouts = [c for c in self._callouts if c.get("__kind") != "confirm"]
         self.update()
 
     def _on_pen_mode(self, enabled: bool) -> None:

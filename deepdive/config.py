@@ -54,7 +54,9 @@ class Config:
 
     # paths
     root: Path = ROOT
-    data_dir: Path = field(default_factory=lambda: Path.home() / ".deepdive")
+    data_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("DEEPDIVE_DATA_DIR", str(Path.home() / ".deepdive"))).expanduser()
+    )
     models_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("DEEPDIVE_MODELS_DIR", str(ROOT / "models"))).expanduser()
     )

@@ -71,6 +71,21 @@ def is_filler_text(text: str) -> bool:
     return len(s) <= 4 and (s in FILLER_WORDS or len(s) <= 1)
 
 
+CLEAR_WORDS = ("清除", "清空", "清掉", "清屏", "擦掉")
+
+
+def is_clear_command(text: str) -> bool:
+    """Short direct commands to clear on-screen annotations/cards (voice or text)."""
+    s = _squash(text)
+    if not s or len(s) > 8:
+        return False
+    if s in CLEAR_WORDS:
+        return True
+    if any(w in s for w in CLEAR_WORDS) and any(k in s for k in ("卡片", "标注", "屏幕", "红笔", "画", "这些", "全部", "东西")):
+        return True
+    return s in ("清除标注", "清除卡片", "清空标注", "清空卡片", "清除红笔", "关闭卡片", "关掉卡片")
+
+
 def detect_call_app() -> bool:
     """Best-effort: is the user likely in a meeting / call app right now?"""
     try:
@@ -381,6 +396,12 @@ class DeepDiveController:
                 fn(False)
             except Exception:
                 pass
+        clear_confirm = getattr(self.bridge, "clear_confirm", None)
+        if clear_confirm is not None:
+            try:
+                clear_confirm()
+            except Exception:
+                pass
         if invalidate:
             self._plan_token += 1
             self._task_gen += 1
@@ -396,7 +417,9 @@ class DeepDiveController:
         if not self._has_pending_confirm():
             return
         self._clear_pending_confirm(invalidate=True)
-        self.bridge.clear_annotations()
+        clear_confirm = getattr(self.bridge, "clear_confirm", None)
+        if clear_confirm is None:
+            self.bridge.clear_annotations()
         self.bridge.set_status(status)
 
     def _handle_final(self, tr: Transcript) -> None:
@@ -418,6 +441,13 @@ class DeepDiveController:
             if self.busy or self._has_pending_confirm():
                 self._request_stop("语音停止" if zone != "text" else "文字停止")
             return
+        if is_clear_command(text):
+            if self._has_pending_confirm():
+                self._reject_pending_confirm("已清除")
+                return
+            self.bridge.clear_annotations()
+            self.bridge.set_status("已清除标注")
+            return
         # While awaiting authorization the ordinary queue is frozen.
         if self._has_pending_confirm():
             if is_reject_text(text):
@@ -430,6 +460,10 @@ class DeepDiveController:
             self.bridge.set_status("等待确认：请点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
             return
         meta = self._build_addressee_meta(text, zone)
+        # Voiceprint self-calibration is deferred until the planner verifies this
+        # utterance was actually addressed to us (never learn from overheard talk).
+        if emb is not None:
+            meta["_emb"] = emb
         if self.busy:
             if is_steer_text(text):
                 with self._steering_lock:
@@ -438,22 +472,16 @@ class DeepDiveController:
                     self._plan_token += 1
                 self.executor.abort_event.set()
                 self.bridge.set_status(f"收到纠偏：{text[:16]}")
-                if emb is not None:
-                    self.audio.confirm_owner(emb)
                 return
             # queue the next task while the current one finishes (full-duplex)
             self.task_q.put(("task", text, emb, meta))
             self.bridge.set_status(f"已排队：{text[:18]}")
-            if emb is not None:
-                self.audio.confirm_owner(emb)
             return
         # idle: L2 fast filter for short conversational filler outside the 15s window
         if zone != "text" and is_filler_text(text) and not meta.get("recent_turn"):
             self.bridge.set_status("忽略闲聊")
             return
         self.task_q.put(("task", text, emb, meta))
-        if emb is not None:
-            self.audio.confirm_owner(emb)
         self.bridge.set_status(f"收到：{text[:20]}")
 
     def _handle_mouse_move(self, pos: Any) -> None:
@@ -609,8 +637,16 @@ class DeepDiveController:
             self._steering.clear()
         awaiting_confirm = self._has_pending_confirm()
         if not awaiting_confirm:
-            self.bridge.clear_annotations()
-            self.ink_state.clear()
+            # Feedback lifecycle: clear only the red-pen input. Callouts, drawings,
+            # toasts and error cards stay visible until their own expiry (Esc clears all).
+            clear_ink = getattr(self.bridge, "clear_ink", None)
+            if clear_ink is not None:
+                try:
+                    clear_ink()
+                except Exception:
+                    self.ink_state.clear()
+            else:
+                self.ink_state.clear()
         if not self._worker_stop.is_set():
             if awaiting_confirm:
                 self.bridge.set_status("等待确认：点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
@@ -672,6 +708,25 @@ class DeepDiveController:
             finally:
                 self._finish_busy()
 
+    def _maybe_learn_voiceprint(self, state: dict[str, Any]) -> None:
+        """Update owner voiceprint only after a verified, addressed interaction."""
+        emb = state.get("voice_emb")
+        if emb is None:
+            return
+        zone = str(state.get("voiceprint_zone") or "")
+        if zone not in ("owner", "learning"):
+            return
+        if state.get("in_call_app"):
+            return
+        proc = self._tts_proc
+        if proc is not None and proc.poll() is None:
+            return  # never learn from our own read-aloud
+        try:
+            self.audio.confirm_owner(emb)
+        except Exception:
+            pass
+        state["voice_emb"] = None
+
     def _record_memory(self, state: dict[str, Any], gen: int | None = None, token: int | None = None) -> None:
         if not state.get("addressed_once") or self.memory is None:
             return
@@ -730,6 +785,12 @@ class DeepDiveController:
         self._pending_auth = None
         self._pending_confirm_state = None
         self._confirm_flag.clear()
+        clear_confirm = getattr(self.bridge, "clear_confirm", None)
+        if clear_confirm is not None:
+            try:
+                clear_confirm()
+            except Exception:
+                pass
         set_pending = getattr(self.bridge, "set_confirm_pending", None)
         if set_pending is not None:
             try:
@@ -759,6 +820,7 @@ class DeepDiveController:
 
     def _run_task(self, text: str, meta: dict[str, Any] | None = None) -> None:
         meta = dict(meta or {})
+        voice_emb = meta.pop("_emb", None)
         self.pending_sensitive = None
         self._pending_confirm_state = None
         self._pending_auth = None
@@ -782,6 +844,9 @@ class DeepDiveController:
             "last_app": "",
             "last_title": "",
             "last_summary": "",
+            "voice_emb": voice_emb,
+            "voiceprint_zone": str(meta.get("voiceprint_zone") or ""),
+            "in_call_app": bool(meta.get("in_call_app")),
         }
         self._plan_loop(state, start_step=1)
         self.history = state["hist"][-8:]
@@ -922,6 +987,7 @@ class DeepDiveController:
                 hist.append(f"用户: {text} -> 未对你说话({str(resp.get('reason', ''))[:24]})")
                 break
             state["addressed_once"] = True
+            self._maybe_learn_voiceprint(state)
             self._last_ai_ts = time.monotonic()
             self._last_ai_said = (str(resp.get("explanation") or "") or str(resp.get("speak") or "") or text)[:80]
             state["last_app"] = str(ctx.get("foreground_app") or "")
@@ -1001,6 +1067,7 @@ class DeepDiveController:
                         "text": summary,
                         "circle": False,
                         "duration_ms": int(max(1.0, self.confirm_ttl) * 1000),
+                        "__kind": "confirm",
                     }
                 )
                 set_pending = getattr(self.bridge, "set_confirm_pending", None)
@@ -1067,15 +1134,40 @@ class DeepDiveController:
         if not text:
             return
         self._kill_tts()
+        set_muted = getattr(self.audio, "set_muted", None)
         try:
             cmd = ["/usr/bin/say"]
             voice = CONFIG.tts_voice if hasattr(CONFIG, "tts_voice") else ""
             if voice:
                 cmd += ["-v", voice]
             cmd.append(text)
-            self._tts_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if set_muted is not None:
+                set_muted(True)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._tts_proc = proc
+
+            def _watch() -> None:
+                try:
+                    proc.wait()
+                except Exception:
+                    pass
+                finally:
+                    if self._tts_proc is proc:
+                        self._tts_proc = None
+                        if set_muted is not None:
+                            try:
+                                set_muted(False)
+                            except Exception:
+                                pass
+
+            threading.Thread(target=_watch, name="dd-tts", daemon=True).start()
         except Exception:
             self._tts_proc = None
+            if set_muted is not None:
+                try:
+                    set_muted(False)
+                except Exception:
+                    pass
 
     def _kill_tts(self) -> None:
         proc = self._tts_proc
@@ -1083,6 +1175,12 @@ class DeepDiveController:
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
+            except Exception:
+                pass
+        set_muted = getattr(self.audio, "set_muted", None)
+        if set_muted is not None:
+            try:
+                set_muted(False)
             except Exception:
                 pass
 
