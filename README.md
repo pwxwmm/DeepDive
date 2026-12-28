@@ -53,7 +53,7 @@
 - **多步状态账本与任务终态**：`plan / completed / next_step / progress / done`，最多 10 步闭环；重复动作卡死检测 `STUCK_WARNING`；动作后自动等待界面稳定。任务终态区分 `completed / action_failed / verification_failed / stale_observation / rejected_invalid / cancelled / max_steps / model_error` 等，动作失败或步数耗尽不会被记忆误记为“已完成”。
 - **执行前观察复核**：模型规划期间若前台窗口或目标 AX 控件发生变化，旧坐标不会执行，而是重新观察并重规划（连续 3 次界面剧变会暂停自动操作并提示）。应用打开/窗口切换后采用自适应等待（探测目标应用出现/新窗口/超时），并做本地结果验证；目标应用未出现则判定 `verification_failed` 并停止。
 - **模型适配缓存与错误分类**：按 endpoint + 模型缓存已验证的结构化输出参数组合（`json_schema` / `json_object`），兼容端点不会每步重试三次；认证失败、网络超时、坏 JSON、上游 5xx 不再跨参数重复上传截图。
-- **本地遥测**：每步记录截图 / AX / 规划 / 网关返回 / 执行 / 等待耗时、帧大小与结果统计（不记录指令正文、截图或音频），可用 `scripts/metrics_report.py` 汇总 p50/p95。
+- **本地遥测**：每步记录截图 / AX / 规划 / 网关返回 / 执行 / 等待耗时、帧大小与结果统计（不记录指令正文、截图或音频），任务级汇总请求数与上传字节，可用 `scripts/metrics_report.py` 汇总 p50/p95 与每任务请求/流量。
 - **讲解兜底**：用户要求「讲解/总结/解释/介绍」但模型输出空泛时，自动触发纯视觉补全，保证悬浮卡片输出 60–180 字真实干货。
 
 ### 3. 屏幕协作层（Overlay）
@@ -187,7 +187,9 @@ cp .env.example .env
 | `DEEPDIVE_VOICEPRINT` | `1` | 声纹锁开关；首次 2 条真实指令自动校准 |
 | `DEEPDIVE_JPEG_QUALITY` | `72` | 截图 JPEG 质量 |
 | `DEEPDIVE_SHOW_STATUS` | `1` | 是否显示右下角状态胶囊 |
-| `DEEPDIVE_CURSOR_SPEED` | `1.0` | 鼠标手势速度倍率（0.25–4.0；0.5 慢动作跟踪，2.0 加速） |
+| `DEEPDIVE_CURSOR_SPEED` | `1.0` | 鼠标移动/手势速度倍率（0.25–4.0；影响点击滑行、拖拽与相对移动） |
+| `DEEPDIVE_CLICK_ANIMATE` | `1` | 1 = 点击前光标短距离滑行到目标；0 = 直接跳转 |
+| `DEEPDIVE_CLICK_HOVER_MS` | `20` | 光标到达点击目标后的悬停稳定时间（ms） |
 | `DEEPDIVE_MAX_STEPS` | `10` | 单任务最大规划步数 |
 | `DEEPDIVE_CONFIRM_TTL` | `30` | 敏感操作确认有效期（秒），超时自动作废 |
 | `DEEPDIVE_METRICS` | `1` | 本地遥测开关（仅耗时/大小/结果，无正文）；文件 `~/.deepdive/metrics.jsonl` |

@@ -1,6 +1,7 @@
 """Native macOS action executor for DeepDive (Quartz CGEvent + AppKit)."""
 from __future__ import annotations
 
+import math
 import subprocess
 import threading
 import time
@@ -245,20 +246,75 @@ class MacExecutor:
         self._key_event(keycode, False, flags)
 
     # -- mouse actions -----------------------------------------------------
+    def glide_to(self, x: int, y: int) -> None:
+        """Move cursor to target respecting DEEPDIVE_CURSOR_SPEED (short visible glide)."""
+        if not _QUARTZ_OK or self.abort_event.is_set():
+            return
+        try:
+            from ..config import CONFIG
+
+            animate = bool(getattr(CONFIG, "click_animate", True))
+            speed = max(0.25, min(4.0, float(getattr(CONFIG, "cursor_speed", 1.0))))
+            hover_ms = max(0, min(500, int(getattr(CONFIG, "click_hover_ms", 20))))
+        except Exception:
+            animate, speed, hover_ms = True, 1.0, 20
+        if not animate:
+            try:
+                CGWarpMouseCursorPosition((x, y))
+            except Exception:
+                pass
+            self._mark_synthetic_mouse(x, y)
+            if hover_ms > 0:
+                self._sleep(hover_ms / 1000.0)
+            return
+        try:
+            loc = CGEventGetLocation(CGEventCreate(None))
+            sx, sy = float(loc.x), float(loc.y)
+        except Exception:
+            sx, sy = float(x), float(y)
+        dist = math.hypot(x - sx, y - sy)
+        if dist < 3.0:
+            try:
+                CGWarpMouseCursorPosition((x, y))
+            except Exception:
+                pass
+            self._mark_synthetic_mouse(x, y)
+            return
+        base_ms = max(40.0, min(160.0, dist / max(1, self.screen_w) * 180.0))
+        duration_ms = max(20.0, base_ms / speed)
+        steps = max(3, min(24, int(round(duration_ms / 14.0))))
+        for i in range(1, steps + 1):
+            if self.abort_event.is_set():
+                return
+            t = i / steps
+            px = int(round(sx + (x - sx) * t))
+            py = int(round(sy + (y - sy) * t))
+            ev = CGEventCreateMouseEvent(self._src, kCGEventMouseMoved, (px, py), kCGMouseButtonLeft)
+            self._mark_synthetic_mouse(px, py)
+            self._post(ev)
+            time.sleep(max(0.004, duration_ms / 1000.0 / steps))
+        if self.abort_event.is_set():
+            return
+        try:
+            CGWarpMouseCursorPosition((x, y))
+        except Exception:
+            pass
+        self._mark_synthetic_mouse(x, y)
+        if hover_ms > 0:
+            self._sleep(hover_ms / 1000.0)
+
     def click(self, x: int, y: int, button: str = "left", count: int = 1) -> None:
         if not _QUARTZ_OK or self.abort_event.is_set():
             return
         b = kCGMouseButtonRight if button == "right" else kCGMouseButtonLeft
         down_t = kCGEventRightMouseDown if button == "right" else kCGEventLeftMouseDown
         up_t = kCGEventRightMouseUp if button == "right" else kCGEventLeftMouseUp
-        self._mark_synthetic_mouse(x, y)
-        try:
-            CGWarpMouseCursorPosition((x, y))
-        except Exception:
-            pass
+        self.glide_to(x, y)
         if self.abort_event.is_set():
             return
-        time.sleep(0.02)
+        if count == 1:
+            self._mark_synthetic_mouse(x, y)
+            # glide_to already handled hover time
         for i in range(1, max(1, count) + 1):
             if self.abort_event.is_set():
                 break

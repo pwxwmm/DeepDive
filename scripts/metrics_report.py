@@ -44,6 +44,8 @@ def main() -> int:
     confirms = [e for e in events if e.get("event") == "confirm"]
     early = [e for e in events if e.get("event") == "early_action"]
     early_accepted = [float(e.get("lead_ms") or 0) for e in early if e.get("outcome") == "accepted"]
+    task_req = [float(e["requests"]) for e in tasks if e.get("requests") is not None]
+    task_up = [float(e["upload_bytes"]) for e in tasks if e.get("upload_bytes") is not None]
 
     stages = {
         "capture_ms": [float(e.get("capture_ms") or 0) for e in steps],
@@ -77,6 +79,13 @@ def main() -> int:
             "p95": pct([float(e.get("frame_bytes") or 0) * 1.34 for e in steps], 0.95),
         },
         "stages_ms": {name: {"p50": pct(vals, 0.50), "p95": pct(vals, 0.95), "n": len(vals)} for name, vals in stages.items()},
+        "per_task": {
+            "requests_p50": pct(task_req, 0.50),
+            "requests_p95": pct(task_req, 0.95),
+            "upload_bytes_p50": pct(task_up, 0.50),
+            "upload_bytes_p95": pct(task_up, 0.95),
+            "n": len(task_req),
+        },
     }
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -86,6 +95,7 @@ def main() -> int:
         print("Task outcomes :", summary["task_outcomes"])
         print("Confirm       :", summary["confirm_outcomes"])
         print("Early actions :", summary["early_actions"])
+        print("Per task      :", summary["per_task"])
         print("Stage latency (ms)        p50      p95      n")
         for name, stat in summary["stages_ms"].items():
             p50 = "-" if stat["p50"] is None else f"{stat['p50']:.1f}"

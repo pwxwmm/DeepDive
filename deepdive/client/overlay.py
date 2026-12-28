@@ -70,6 +70,7 @@ class OverlayBridge(QObject):
     text_submitted = Signal(str)
     text_input_requested = Signal()
     text_input_visibility = Signal(bool)
+    voice_reply_changed = Signal(bool)
     toggle_awake_requested = Signal()
     toggle_pen_requested = Signal()
     clear_requested = Signal()
@@ -110,6 +111,9 @@ class OverlayBridge(QObject):
 
     def request_text_input(self) -> None:
         self.text_input_requested.emit()
+
+    def notify_voice_reply(self, enabled: bool) -> None:
+        self.voice_reply_changed.emit(bool(enabled))
 
     def clear_annotations(self) -> None:
         self.clear_annotations_requested.emit()

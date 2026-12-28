@@ -1216,6 +1216,8 @@ class DeepDiveController:
                 "outcome": str(state.get("outcome") or "unknown"),
                 "steps_executed": int(state.get("steps_executed", 0)),
                 "max_steps": CONFIG.max_steps,
+                "requests": int(state.get("requests_count", 0)),
+                "upload_bytes": int(state.get("upload_bytes", 0)),
                 "error": str(state.get("last_error") or "")[:80],
             }
         )
@@ -1376,6 +1378,8 @@ class DeepDiveController:
             "steps_executed": 0,
             "last_error": "",
             "stale_replans": 0,
+            "requests_count": 0,
+            "upload_bytes": 0,
         }
         self._plan_loop(state, start_step=1)
         self.history = state["hist"][-8:]
@@ -1442,6 +1446,7 @@ class DeepDiveController:
                 "verified": False,
                 "action_count": 0,
                 "actions": [],
+                "upload_bytes": 0,
                 "outcome": "running",
             }
 
@@ -1565,6 +1570,10 @@ class DeepDiveController:
             if token != self._plan_token:
                 emit_step("superseded")
                 continue
+            upload_est = len(frame_b64)
+            step_metrics["upload_bytes"] = upload_est
+            state["requests_count"] = int(state.get("requests_count", 0)) + 1
+            state["upload_bytes"] = int(state.get("upload_bytes", 0)) + upload_est
             t_plan = time.monotonic()
             try:
                 resp = self._request_plan_cancellable(payload, token, gen, timeout=80.0)
@@ -2010,6 +2019,12 @@ class DeepDiveController:
             self._kill_tts()
         msg = f"语音朗读回复已{'开启' if enabled else '关闭'}"
         self.bridge.set_status(msg)
+        notify = getattr(self.bridge, "notify_voice_reply", None)
+        if notify is not None:
+            try:
+                notify(enabled)
+            except Exception:
+                pass
         show_toast = getattr(self.bridge, "show_toast", None)
         if show_toast is not None:
             try:
@@ -2096,6 +2111,8 @@ def main() -> int:
     act_mem_show.triggered.connect(lambda: controller.event_q.put(("memory_show", None)))
     act_mem_reset.triggered.connect(lambda: controller.event_q.put(("memory_reset", None)))
     act_voice.triggered.connect(lambda checked: controller.event_q.put(("voice_reply", bool(checked))))
+    if hasattr(bridge, "voice_reply_changed"):
+        bridge.voice_reply_changed.connect(act_voice.setChecked)
     act_diag.triggered.connect(lambda: controller.event_q.put(("diagnose", None)))
     act_quit.triggered.connect(app.quit)
     tray.setContextMenu(menu)

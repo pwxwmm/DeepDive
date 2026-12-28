@@ -74,6 +74,8 @@ class Config:
     max_steps: int = field(default_factory=lambda: int(os.environ.get("DEEPDIVE_MAX_STEPS", "10")))
     tts_voice: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_TTS_VOICE", ""))
     cursor_speed: float = field(default_factory=lambda: max(0.25, min(4.0, float(os.environ.get("DEEPDIVE_CURSOR_SPEED", "1.0")))))
+    click_animate: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_CLICK_ANIMATE", True))
+    click_hover_ms: int = field(default_factory=lambda: max(0, min(500, int(os.environ.get("DEEPDIVE_CLICK_HOVER_MS", "20")))))
     metrics_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_METRICS", True))
     memory_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_MEMORY_ENABLED", True))
     memory_days: float = field(default_factory=lambda: max(0.1, float(os.environ.get("DEEPDIVE_MEMORY_DAYS", "7"))))
