@@ -2446,6 +2446,19 @@ class DeepDiveController:
                     )
                     emit_step("no_actions")
                 break
+            if not actions and done_flag and speak:
+                # Pure conversational reply (e.g. voice Q&A "你是谁"): besides the
+                # short toast, keep a readable reply card on screen for a while.
+                self.bridge.show_callout(
+                    {
+                        "x": 500,
+                        "y": 360,
+                        "title": "DeepDive 回复",
+                        "text": speak[:240],
+                        "circle": False,
+                        "duration_ms": 9000,
+                    }
+                )
             verify_targets = target_apps_from_actions(actions) if actions else []
             need_settle = bool(actions) and (not done_flag or bool(verify_targets))
             if need_settle:
