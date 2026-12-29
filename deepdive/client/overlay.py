@@ -142,10 +142,6 @@ class OverlayBridge(QObject):
         # a lightweight timer drains the queue on the main thread.
         self._main_thread = threading.current_thread()
         self._pending: queue.SimpleQueue[tuple[str, tuple[Any, ...]]] = queue.SimpleQueue()
-        self._flush_timer = QTimer(self)
-        self._flush_timer.setInterval(50)
-        self._flush_timer.timeout.connect(self._flush_pending)
-        self._flush_timer.start()
 
     def _emit(self, name: str, *args: Any) -> None:
         if threading.current_thread() is self._main_thread:
@@ -429,16 +425,24 @@ class OverlayWindow(QWidget):
         except Exception:
             pass
 
+    @staticmethod
+    def _wake_later(evt: threading.Event, delay_s: float) -> None:
+        # Plain Python timer: avoid ephemeral PySide QTimer.singleShot callbacks
+        # (a temporary bound method can be GC'd on another thread -> PySide crash).
+        t = threading.Timer(delay_s, evt.set)
+        t.daemon = True
+        t.start()
+
     def _on_hide(self, evt: threading.Event) -> None:
         self.hide()
         QApplication.processEvents()
         # Small delay lets sibling windows (stop button) hide before the capture.
-        QTimer.singleShot(20, evt.set)
+        self._wake_later(evt, 0.02)
 
     def _on_show(self, evt: threading.Event) -> None:
         self.show()
         QApplication.processEvents()
-        QTimer.singleShot(15, evt.set)
+        self._wake_later(evt, 0.015)
 
     def _prune(self) -> None:
         now = time.monotonic()
