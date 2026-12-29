@@ -251,8 +251,8 @@ class GatewayClient:
         r.raise_for_status()
         return r.json()
 
-    def plan(self, payload: dict[str, Any], timeout: float = 75.0) -> dict[str, Any]:
-        r = self._client.post(f"{self.base_url}/api/plan", json=payload, headers=self._headers(), timeout=timeout)
+    @staticmethod
+    def _parse_plan_response(r: httpx.Response) -> dict[str, Any]:
         if r.status_code != 200:
             detail = ""
             try:
@@ -261,6 +261,42 @@ class GatewayClient:
                 detail = r.text[:200]
             raise RuntimeError(f"gateway HTTP {r.status_code}: {detail[:300]}")
         return r.json()
+
+    def plan(
+        self,
+        payload: dict[str, Any],
+        timeout: float = 75.0,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}/api/plan"
+        headers = self._headers()
+        if cancel_event is None:
+            r = self._client.post(url, json=payload, headers=headers, timeout=timeout)
+            return self._parse_plan_response(r)
+        # Cancellable path: asyncio task cancellation actually aborts the in-flight HTTP read.
+        import asyncio
+
+        async def _run() -> dict[str, Any]:
+            async with httpx.AsyncClient() as client:
+                task = asyncio.create_task(
+                    client.post(url, json=payload, headers=headers, timeout=timeout)
+                )
+                try:
+                    while not task.done():
+                        if cancel_event.is_set():
+                            task.cancel()
+                            try:
+                                await task
+                            except BaseException:
+                                pass
+                            raise RuntimeError("request cancelled")
+                        await asyncio.sleep(0.05)
+                    r = await task
+                    return self._parse_plan_response(r)
+                except asyncio.CancelledError as e:
+                    raise RuntimeError("request cancelled") from e
+
+        return asyncio.run(_run())
 
     def close(self) -> None:
         try:
@@ -309,6 +345,7 @@ class DeepDiveController:
         self.stream = ScreenStream(
             lambda: capture_jpeg(strokes=self.ink_state.snapshot()),
             interval_s=CONFIG.stream_interval_ms / 1000.0,
+            allow_fn=self._stream_allowed,
         )
         self.history: list[str] = []
         self._tts_proc: subprocess.Popen | None = None
@@ -463,6 +500,17 @@ class DeepDiveController:
             self.telemetry.record(event)
         except Exception:
             pass
+
+    def _stream_allowed(self) -> bool:
+        """Continuous stream must also skip private/password windows."""
+        try:
+            info = frontmost_app()
+            app = str(info.get("app") or "")
+            pid = int(info.get("pid", 0)) if info.get("pid") else 0
+            title = frontmost_title(pid if pid > 0 else None) if app else ""
+            return not is_private_window(app, title)
+        except Exception:
+            return False
 
     # -- event loop (audio / hotkey events) --------------------------------
     def _event_loop(self) -> None:
@@ -1594,10 +1642,16 @@ class DeepDiveController:
         """Run the blocking HTTP plan in a helper thread; abandon it immediately on stop/steering."""
         result: dict[str, Any] = {}
         done = threading.Event()
+        cancel_event = threading.Event()
 
         def _call() -> None:
             try:
-                result["resp"] = self.client.plan(payload, timeout=timeout)
+                if isinstance(self.client, GatewayClient):
+                    result["resp"] = self.client.plan(
+                        payload, timeout=timeout, cancel_event=cancel_event
+                    )
+                else:
+                    result["resp"] = self.client.plan(payload, timeout=timeout)
             except Exception as e:
                 result["err"] = e
             finally:
@@ -1606,6 +1660,7 @@ class DeepDiveController:
         threading.Thread(target=_call, name="dd-plan", daemon=True).start()
         while not done.wait(0.02):
             if self._stop_requested.is_set() or gen != self._task_gen or token != self._plan_token:
+                cancel_event.set()
                 return None
         if "err" in result:
             raise result["err"]
@@ -1619,11 +1674,6 @@ class DeepDiveController:
         gen = self._task_gen
         token = self._plan_token
         state["outcome"] = "running"
-        if bool(getattr(CONFIG, "screen_stream_enabled", False)):
-            try:
-                self.stream.start()
-            except Exception:
-                pass
 
         for step in range(max(1, int(start_step)), max(1, CONFIG.max_steps) + 1):
             if self._stop_requested.is_set() or gen != self._task_gen:
@@ -1699,6 +1749,12 @@ class DeepDiveController:
                 self.bridge.set_status("隐私窗口：未截屏")
                 emit_step("private_window_blocked")
                 break
+
+            if bool(getattr(CONFIG, "screen_stream_enabled", False)):
+                try:
+                    self.stream.start()
+                except Exception:
+                    pass
 
             # Ink may be added mid-task; always reflect the latest strokes.
             # Prefer a very fresh frame from the bounded continuous stream; when

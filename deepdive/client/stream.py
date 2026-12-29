@@ -41,9 +41,12 @@ class ScreenStream:
         *,
         interval_s: float = 0.55,
         max_changed: int = 4,
+        allow_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._capture_fn = capture_fn
+        self._allow_fn = allow_fn
         self._interval = max(0.1, float(interval_s))
+        self._skipped = 0
         self._lock = threading.Lock()
         self._latest: dict[str, Any] | None = None
         self._changes: deque[dict[str, Any]] = deque(maxlen=max(1, int(max_changed)))
@@ -81,6 +84,7 @@ class ScreenStream:
             self._frames = 0
             self._changed_frames = 0
             self._errors = 0
+            self._skipped = 0
 
     # -- queries -----------------------------------------------------------
     def latest(self, max_age_s: float | None = None) -> dict[str, Any] | None:
@@ -98,12 +102,28 @@ class ScreenStream:
 
     def stats(self) -> dict[str, int]:
         with self._lock:
-            return {"frames": self._frames, "changed": self._changed_frames, "errors": self._errors}
+            return {
+                "frames": self._frames,
+                "changed": self._changed_frames,
+                "errors": self._errors,
+                "skipped": self._skipped,
+            }
 
     # -- background loop ---------------------------------------------------
     def _loop(self) -> None:
         while not self._stop.is_set():
             t0 = time.monotonic()
+            if self._allow_fn is not None:
+                try:
+                    allowed = bool(self._allow_fn())
+                except Exception:
+                    allowed = False
+                if not allowed:
+                    with self._lock:
+                        self._skipped += 1
+                        self._latest = None  # never reuse/capture private windows
+                    self._stop.wait(self._interval)
+                    continue
             try:
                 b64, sw, sh, data = self._capture_fn()
                 now = time.monotonic()
