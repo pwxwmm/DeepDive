@@ -17,9 +17,20 @@ from PySide6.QtGui import (
     QPen,
     QPolygonF,
 )
-from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
 
-from ..config import CONFIG
+from ..config import CONFIG, save_prefs
 
 
 def _target_screen_geometry() -> Any:
@@ -92,6 +103,8 @@ class OverlayBridge(QObject):
     toggle_awake_requested = Signal()
     toggle_pen_requested = Signal()
     clear_requested = Signal()
+    settings_requested = Signal()
+    settings_changed = Signal(dict)
     quit_requested = Signal()
 
     def set_status(self, text: str) -> None:
@@ -135,6 +148,12 @@ class OverlayBridge(QObject):
 
     def request_text_input(self) -> None:
         self.text_input_requested.emit()
+
+    def request_settings(self) -> None:
+        self.settings_requested.emit()
+
+    def notify_settings_changed(self, changes: dict[str, Any]) -> None:
+        self.settings_changed.emit(dict(changes))
 
     def notify_voice_reply(self, enabled: bool) -> None:
         self.voice_reply_changed.emit(bool(enabled))
@@ -1005,6 +1024,171 @@ class ControlBarWindow(QWidget):
                 painter.drawText(cell, Qt.AlignCenter, label)
         finally:
             painter.end()
+
+
+class SettingsWindow(QWidget):
+    """Graphical runtime settings panel (tray -> 设置…). Applies live + persists."""
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._loading = False
+        self.setWindowTitle("DeepDive 设置")
+        self.setWindowFlags(
+            Qt.Dialog | Qt.WindowStaysOnTopHint | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
+        )
+        self.setMinimumWidth(440)
+        self.setStyleSheet(
+            "QWidget { background: #171922; color: #eef0f6; font-size: 13px; }"
+            "QLabel#title { font-size: 17px; font-weight: 600; }"
+            "QLabel#hint { color: #9aa0b4; font-size: 11px; }"
+            "QCheckBox { spacing: 8px; }"
+            "QSpinBox, QDoubleSpinBox { background: #232634; color: #ffffff; "
+            "border: 1px solid #3a3f52; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
+            "QPushButton { background: #3a7cff; color: #ffffff; border: none; "
+            "border-radius: 8px; padding: 6px 18px; }"
+            "QPushButton:hover { background: #4d8bff; }"
+        )
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 14)
+        outer.setSpacing(10)
+        title = QLabel("DeepDive 设置")
+        title.setObjectName("title")
+        outer.addWidget(title)
+        form = QFormLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+
+        self.voice = QCheckBox("语音朗读回复（say）")
+        self.cursor_speed = QDoubleSpinBox()
+        self.cursor_speed.setRange(0.25, 4.0)
+        self.cursor_speed.setSingleStep(0.25)
+        self.cursor_speed.setDecimals(2)
+        self.cursor_speed.setSuffix(" ×")
+        self.click_animate = QCheckBox("点击前光标滑行")
+        self.click_hover = QSpinBox()
+        self.click_hover.setRange(0, 500)
+        self.click_hover.setSingleStep(5)
+        self.click_hover.setSuffix(" ms")
+        self.stream_enabled = QCheckBox("任务期间连续屏幕流缓存")
+        self.stream_interval = QSpinBox()
+        self.stream_interval.setRange(200, 5000)
+        self.stream_interval.setSingleStep(50)
+        self.stream_interval.setSuffix(" ms")
+        self.image_width = QSpinBox()
+        self.image_width.setRange(800, 2560)
+        self.image_width.setSingleStep(80)
+        self.image_width.setSuffix(" px")
+        self.jpeg_quality = QSpinBox()
+        self.jpeg_quality.setRange(20, 95)
+        self.memory = QCheckBox("启用情景记忆（SQLite）")
+
+        form.addRow("语音回复", self.voice)
+        form.addRow("鼠标速度", self.cursor_speed)
+        form.addRow("点击动画", self.click_animate)
+        form.addRow("点击悬停", self.click_hover)
+        form.addRow("连续屏幕流", self.stream_enabled)
+        form.addRow("屏幕流间隔", self.stream_interval)
+        form.addRow("截图最大宽度", self.image_width)
+        form.addRow("JPEG 质量", self.jpeg_quality)
+        form.addRow("情景记忆", self.memory)
+        outer.addLayout(form)
+
+        hint = QLabel("修改立即生效并保存到 ~/.deepdive/prefs.json（进程环境变量优先于面板，面板优先于 .env）。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        outer.addWidget(hint)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.hide)
+        outer.addWidget(close_btn, 0, Qt.AlignRight)
+
+        self._load_values()
+        self.voice.toggled.connect(self._on_change)
+        self.cursor_speed.valueChanged.connect(self._on_change)
+        self.click_animate.toggled.connect(self._on_change)
+        self.click_hover.valueChanged.connect(self._on_change)
+        self.stream_enabled.toggled.connect(self._on_change)
+        self.stream_interval.valueChanged.connect(self._on_change)
+        self.image_width.valueChanged.connect(self._on_change)
+        self.jpeg_quality.valueChanged.connect(self._on_change)
+        self.memory.toggled.connect(self._on_change)
+        bridge.settings_requested.connect(self.show_settings)
+        bridge.voice_reply_changed.connect(self._sync_voice_reply)
+        self.hide()
+
+    def _load_values(self) -> None:
+        self._loading = True
+        try:
+            self.voice.setChecked(bool(CONFIG.voice_reply))
+            self.cursor_speed.setValue(float(CONFIG.cursor_speed))
+            self.click_animate.setChecked(bool(CONFIG.click_animate))
+            self.click_hover.setValue(int(CONFIG.click_hover_ms))
+            self.stream_enabled.setChecked(bool(CONFIG.screen_stream_enabled))
+            self.stream_interval.setValue(int(CONFIG.stream_interval_ms))
+            self.image_width.setValue(int(CONFIG.image_max_width))
+            self.jpeg_quality.setValue(int(CONFIG.jpeg_quality))
+            self.memory.setChecked(bool(CONFIG.memory_enabled))
+        finally:
+            self._loading = False
+
+    def _collect(self) -> dict[str, Any]:
+        return {
+            "voice_reply": bool(self.voice.isChecked()),
+            "cursor_speed": float(self.cursor_speed.value()),
+            "click_animate": bool(self.click_animate.isChecked()),
+            "click_hover_ms": int(self.click_hover.value()),
+            "screen_stream_enabled": bool(self.stream_enabled.isChecked()),
+            "stream_interval_ms": int(self.stream_interval.value()),
+            "image_max_width": int(self.image_width.value()),
+            "jpeg_quality": int(self.jpeg_quality.value()),
+            "memory_enabled": bool(self.memory.isChecked()),
+        }
+
+    def _on_change(self, *_args: Any) -> None:
+        if self._loading:
+            return
+        changes = self._collect()
+        for key, value in changes.items():
+            try:
+                setattr(CONFIG, key, value)
+            except Exception:
+                pass
+        try:
+            save_prefs(changes, CONFIG.data_dir / "prefs.json")
+        except Exception:
+            pass
+        try:
+            self.bridge.notify_settings_changed(changes)
+        except Exception:
+            pass
+
+    def _sync_voice_reply(self, enabled: bool) -> None:
+        self._loading = True
+        try:
+            self.voice.setChecked(bool(enabled))
+        finally:
+            self._loading = False
+
+    def show_settings(self) -> None:
+        self._load_values()
+        geo = _target_screen_geometry()
+        if geo is not None:
+            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 100)
+        self.show()
+        self.raise_()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+        self.activateWindow()
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
 
 
 class TextInputWindow(QWidget):

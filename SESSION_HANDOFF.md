@@ -2,7 +2,7 @@
 
 > 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
 > 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
-> 当前 HEAD：见 `git log -1` · 自动化测试：**142 passed, 1 warning**
+> 当前 HEAD：见 `git log -1` · 自动化测试：**145 passed, 1 warning**
 
 ---
 
@@ -30,7 +30,7 @@
 # 1) 基准测试（离线、屏蔽真实 API）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
-# 期望：142 passed, 1 warning (StarletteDeprecationWarning)
+# 期望：145 passed, 1 warning (StarletteDeprecationWarning)
 
 # 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
 ./scripts/start.sh
@@ -136,7 +136,8 @@ deepdive/
 - 悬浮层：红笔、draw（arrow/line/circle/rect/text/highlight）、Callout（颜色可定制）、标注、Toast、状态胶囊
 - 可移动控制条 `ControlBarWindow`：听/休、文字、暂停/继续（状态同步）、停止、结束
 - 停止按钮（执行中顶部）、确认栏（确认执行/取消）、文字输入条；全部 `NSWindowSharingNone`，实测不出现在截图中
-- 托盘菜单：唤醒/休眠、圈选、文字、清除/停止、查看/恢复记忆、语音朗读开关、自检、帮助、退出
+- 托盘菜单：唤醒/休眠、圈选、文字、清除/停止、查看/恢复记忆、语音朗读开关、设置…、自检、帮助、退出
+- 图形化设置面板 `SettingsWindow`（PySide6，托盘 → 设置…）：语音回复、鼠标速度、点击动画/悬停、连续屏幕流开关与间隔、截图最大宽度、JPEG 质量、情景记忆开关；即时写 `CONFIG` + `prefs.json` 并 emit `settings_changed`，控制器 `_apply_runtime_settings` 同步语音状态与屏幕流间隔/停止；`voice_reply_changed` 反向同步勾选
 - 反馈生命周期：任务结束不清空卡片，按自身时限过期；清除命令清空；确认取消只移除确认卡
 - 记忆/诊断/帮助/清除/声纹/朗读命令；自检卡片含版本、网关、权限、端侧语音、声纹、会话/确认、遥测规划 p50
 - `.app` 打包脚本 `scripts/build_app.sh`（bundle id `com.deepdive.client`、LSUIElement、权限描述）
@@ -159,11 +160,11 @@ deepdive/
 其它：`DEEPDIVE_CLIENT_ONLY=1`（start.sh 在客户端进程设置，客户端不拿 API key）；`DEEPDIVE_HF_MIRROR=https://hf-mirror.com`
 
 运行期数据（默认 `~/.deepdive/`，可用 `DEEPDIVE_DATA_DIR` 覆盖）：
-`owner_voiceprint.npy`（声纹）、`memory.db`（情景记忆）、`metrics.jsonl(.1)`（遥测）、`planner_caps.json`（模型能力缓存）、`client.lock`（单实例锁）、`.onboarded`（首次欢迎卡标记）
+`owner_voiceprint.npy`（声纹）、`memory.db`（情景记忆）、`metrics.jsonl(.1)`（遥测）、`planner_caps.json`（模型能力缓存）、`client.lock`（单实例锁）、`.onboarded`（首次欢迎卡标记）、`prefs.json`（设置面板偏好）
 
 ---
 
-## 5. 测试体系（142 项）
+## 5. 测试体系（145 项）
 
 - `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
 - `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
@@ -192,6 +193,7 @@ deepdive/
 - `tests/test_p23.py`：情景记忆按关键词/时间段深度回溯（`查找记忆` 命令、LIKE 转义、保留期、禁用、不调用模型）
 - `tests/test_p24.py`：首次权限分步引导、一次性欢迎卡片（`.onboarded` 标记）
 - `tests/test_p25.py`：今日用量卡片（`用量` 命令、遥测汇总与估算回退）
+- `tests/test_p26.py`：预持久化 prefs（校验/夹紧/优先级）+ 图形化设置面板（即时生效/持久化/托盘/外部同步）+ 控制器运行期应用设置
 
 测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
 
@@ -204,9 +206,9 @@ deepdive/
 3. **Windows**：`windows_backend.py` 只是实验性（PIL ImageGrab、ctypes 键鼠/剪贴板/窗口、无 UIA 控件树，未在真实 Windows 跑过）；`requirements` 针对 macOS。
 4. **`.app`**：`build_app.sh` 生成的是包装本地 checkout + `.venv` 的 launcher bundle（固定 bundle id），移动仓库需重建；独立分发级冻结打包（PyInstaller/py2app）未做。
 5. **未与 ChatGPT Skydive 同机定量对比**；模型实际表现依赖 DeepSeek-V4.1-Flash 的视觉定位能力和提示词。
-6. **无图形化设置面板/主题切换**：配置仍走 `.env` + 命令 + 托盘菜单；无独立会话历史 UI。
-7. **未做**：记忆截图缩略图、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
-8. **已于本轮补齐**：连续流隐私门控在 `latest()/changed_frames()` 读取时立即生效（修掉时序 flake）；情景记忆 `查找记忆 <关键词/昨天/最近3天/本周>`（SQLite 关键词+时间窗搜索、LIKE 转义、受 `memory_days` 约束、不调用模型）；`用量` 今日遥测汇卡片；启动权限分步引导 + 一次性欢迎卡片。
+6. **无主题切换**：已有图形化设置面板（托盘 → 设置…，`SettingsWindow`），但仍是固定深色主题；无独立会话历史 UI。
+7. **未做**：主题切换、记忆截图缩略图、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
+8. **近期补齐（两轮）**：① 连续流隐私门控读取时立即生效（修时序 flake）；② `查找记忆 <关键词/昨天/最近3天/本周>` 深度回溯；③ `用量` 今日遥测卡片；④ 启动权限分步引导 + 一次性欢迎卡片；⑤ 图形化设置面板（语音回复/鼠标速度/点击动画/悬停/连续流开关与间隔/截图宽度/JPEG/记忆开关；即时生效并持久化 `prefs.json`；菜单项“设置…”）；⑥ prefs 优先级 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`_DOTENV_KEYS` 跟踪 .env 来源，面板改动不会被 .env 默认值压掉）。
 
 ---
 

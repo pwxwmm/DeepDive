@@ -1,6 +1,7 @@
 """Central configuration loaded from environment / .env (no external deps)."""
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,9 +9,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_dotenv(path: Path) -> None:
+def _load_dotenv(path: Path) -> set[str]:
+    """Load .env into os.environ; return keys that came only from .env."""
+    loaded: set[str] = set()
     if not path.is_file():
-        return
+        return loaded
     try:
         for raw in path.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
@@ -23,11 +26,13 @@ def _load_dotenv(path: Path) -> None:
                 val = val[1:-1]
             if key and key not in os.environ:
                 os.environ[key] = val
+                loaded.add(key)
     except Exception:
         pass
+    return loaded
 
 
-_load_dotenv(ROOT / ".env")
+_DOTENV_KEYS: set[str] = _load_dotenv(ROOT / ".env")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -131,4 +136,121 @@ class Config:
         return self.models_dir / "3dspeaker_campplus.onnx"
 
 
+# Runtime-editable preferences persisted by the settings panel. Each entry maps
+# a Config field to (env var, type, min, max). Precedence at startup:
+# process env > ~/.deepdive/prefs.json > .env value > built-in default.
+PREF_SPECS: dict[str, tuple[str, str, float | None, float | None]] = {
+    "voice_reply": ("DEEPDIVE_VOICE_REPLY", "bool", None, None),
+    "cursor_speed": ("DEEPDIVE_CURSOR_SPEED", "float", 0.25, 4.0),
+    "click_animate": ("DEEPDIVE_CLICK_ANIMATE", "bool", None, None),
+    "click_hover_ms": ("DEEPDIVE_CLICK_HOVER_MS", "int", 0, 500),
+    "screen_stream_enabled": ("DEEPDIVE_STREAM_ENABLED", "bool", None, None),
+    "stream_interval_ms": ("DEEPDIVE_STREAM_INTERVAL_MS", "int", 200, 5000),
+    "image_max_width": ("DEEPDIVE_IMAGE_MAX_WIDTH", "int", 800, 2560),
+    "jpeg_quality": ("DEEPDIVE_JPEG_QUALITY", "int", 20, 95),
+    "memory_enabled": ("DEEPDIVE_MEMORY_ENABLED", "bool", None, None),
+}
+
+
+def _parse_bool(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _coerce_pref(key: str, value: object) -> object | None:
+    spec = PREF_SPECS.get(key)
+    if spec is None:
+        return None
+    _env_name, kind, lo, hi = spec
+    if kind == "bool":
+        return _parse_bool(value)
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except Exception:
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    if lo is not None:
+        num = max(float(lo), num)
+    if hi is not None:
+        num = min(float(hi), num)
+    return int(round(num)) if kind == "int" else float(num)
+
+
+def load_prefs(path: Path | None = None) -> dict[str, object]:
+    p = Path(path) if path is not None else (CONFIG.data_dir / "prefs.json")
+    try:
+        if not p.is_file():
+            return {}
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_prefs(updates: dict[str, object], path: Path | None = None) -> dict[str, object]:
+    """Merge validated updates into prefs.json (atomic replace). Returns merged dict."""
+    p = Path(path) if path is not None else (CONFIG.data_dir / "prefs.json")
+    merged = load_prefs(p)
+    for key, value in (updates or {}).items():
+        coerced = _coerce_pref(str(key), value)
+        if coerced is not None:
+            merged[str(key)] = coerced
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+    return merged
+
+
+def apply_prefs(
+    prefs: dict[str, object],
+    cfg: Config | None = None,
+    env: dict[str, str] | None = None,
+    dotenv_keys: set[str] | None = None,
+) -> list[str]:
+    """Apply saved prefs to cfg.
+
+    Precedence: process env > saved prefs > .env values > built-in defaults.
+    A key is skipped only when it is set in the process environment (not merely
+    loaded from .env), so settings-panel changes survive restarts even if
+    .env spells out the default value.
+    """
+    target = cfg if cfg is not None else CONFIG
+    if env is None:
+        environ = os.environ
+        dotenv = _DOTENV_KEYS
+    else:
+        environ = env
+        dotenv = set() if dotenv_keys is None else set(dotenv_keys)
+    applied: list[str] = []
+    if not isinstance(prefs, dict):
+        return applied
+    for key, (env_name, _kind, _lo, _hi) in PREF_SPECS.items():
+        if key not in prefs:
+            continue
+        if environ.get(env_name) not in (None, "") and env_name not in dotenv:
+            continue
+        coerced = _coerce_pref(key, prefs[key])
+        if coerced is None:
+            continue
+        try:
+            setattr(target, key, coerced)
+            applied.append(key)
+        except Exception:
+            continue
+    return applied
+
+
 CONFIG = Config()
+apply_prefs(load_prefs())

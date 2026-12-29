@@ -76,6 +76,13 @@ class ScreenStream:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def set_interval(self, seconds: float) -> None:
+        """Update sampling interval live (clamped like the constructor)."""
+        try:
+            self._interval = max(0.1, float(seconds))
+        except Exception:
+            pass
+
     def reset(self) -> None:
         with self._lock:
             self._latest = None

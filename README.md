@@ -96,7 +96,9 @@
 
 快捷键可通过 `.env` 自定义：`DEEPDIVE_HOTKEY_PEN` / `DEEPDIVE_HOTKEY_SLEEP` / `DEEPDIVE_HOTKEY_TEXT`（如 `ctrl+shift+p`、`alt+f6`、`cmd+alt+t`；配置无效会提示并回退默认值）。执行多步任务时状态胶囊会显示模型返回的进度（如 `执行中… 1/3`）。
 
-托盘（菜单栏）图标：左键切换唤醒/休眠；右键菜单包含圈选模式、文字指令、清除/停止、查看近期记忆、清除记忆与上下文、语音朗读回复开关、自检/状态、使用帮助、退出。
+托盘（菜单栏）图标：左键切换唤醒/休眠；右键菜单包含圈选模式、文字指令、清除/停止、查看近期记忆、清除记忆与上下文、语音朗读回复开关、**设置…**、自检/状态、使用帮助、退出。
+
+**图形化设置面板**（托盘 → 设置…）：可调整语音朗读回复、鼠标速度、点击滑行动画与悬停时间、连续屏幕流开关与采样间隔、截图最大宽度、JPEG 质量、情景记忆开关。修改立即生效并持久化到 `~/.deepdive/prefs.json`；启动时优先级为 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`.env` 里写着默认值也不会挡住面板设置，删除 `prefs.json` 可回到 `.env`/默认值）。
 
 ### 语音 / 文字快捷命令
 
@@ -219,7 +221,7 @@ cp .env.example .env
 | `DEEPDIVE_MODELS_DIR` | `./models` | 端侧 ONNX 模型目录 |
 | `DEEPDIVE_HF_MIRROR` | `https://hf-mirror.com` | 模型下载镜像 |
 
-声纹档案保存在 `~/.deepdive/owner_voiceprint.npy`；删除该文件即可重新校准。
+声纹档案保存在 `~/.deepdive/owner_voiceprint.npy`；删除该文件即可重新校准。设置面板偏好保存在 `~/.deepdive/prefs.json`（仅上述可调项；不含密钥）。
 
 ## 目录结构
 
@@ -236,7 +238,7 @@ deepdive/
 │       ├── capture.py     # screencapture + 红笔合成 + JPEG
 │       ├── ax.py          # macOS Accessibility 控件树 + 窗口上下文
 │       ├── executor.py    # Quartz CGEvent / AppKit 动作执行 + 合成事件标记
-│       ├── overlay.py     # 悬浮层：红笔 / draw / Callout / 状态 / 停止按钮 / 文字输入条
+│       ├── overlay.py     # 悬浮层：红笔 / draw / Callout / 状态 / 停止按钮 / 文字输入条 / 控制条 / 设置面板
 │       ├── hotkeys.py     # 全局快捷键 + 鼠标接管监听 (pynput)
 │       ├── memory.py      # SQLite 情景记忆（最近任务回溯）
 │       └── app.py         # 全双工调度 + 托盘 + 主入口

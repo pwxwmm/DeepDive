@@ -60,6 +60,7 @@ from .overlay import (
     InkState,
     OverlayBridge,
     OverlayWindow,
+    SettingsWindow,
     StopButtonWindow,
     TextInputWindow,
 )
@@ -548,6 +549,8 @@ class DeepDiveController:
             self.bridge.pause_toggle_requested.connect(lambda: self.event_q.put(("pause_toggle", None)))
         if hasattr(self.bridge, "end_session_requested"):
             self.bridge.end_session_requested.connect(lambda: self.event_q.put(("end_session", None)))
+        if hasattr(self.bridge, "settings_changed"):
+            self.bridge.settings_changed.connect(lambda d: self.event_q.put(("settings", dict(d))))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
 
     def stop(self) -> None:
@@ -727,6 +730,8 @@ class DeepDiveController:
                     self._handle_user_text("清除记忆", None, "text")
                 elif kind == "voice_reply":
                     self._set_voice_reply(bool(payload))
+                elif kind == "settings":
+                    self._apply_runtime_settings(payload if isinstance(payload, dict) else {})
             except Exception:
                 log.exception("event handler error (%s)", kind)
 
@@ -2558,6 +2563,32 @@ class DeepDiveController:
                 except Exception:
                     pass
 
+    def _apply_runtime_settings(self, changes: dict[str, Any]) -> None:
+        """Apply settings-panel changes that need controller-side live updates."""
+        if "voice_reply" in changes:
+            self._set_voice_reply(bool(changes.get("voice_reply")))
+        if "stream_interval_ms" in changes:
+            try:
+                ms = float(changes.get("stream_interval_ms"))
+            except Exception:
+                ms = float(CONFIG.stream_interval_ms)
+            setter = getattr(self.stream, "set_interval", None)
+            if setter is not None:
+                try:
+                    setter(ms / 1000.0)
+                except Exception:
+                    pass
+            else:
+                try:
+                    self.stream._interval = max(0.1, ms / 1000.0)
+                except Exception:
+                    pass
+        if "screen_stream_enabled" in changes and not bool(changes.get("screen_stream_enabled")):
+            try:
+                self.stream.stop()
+            except Exception:
+                pass
+
     def _set_voice_reply(self, enabled: bool) -> None:
         enabled = bool(enabled)
         try:
@@ -2682,6 +2713,7 @@ def main() -> int:
     stop_button = StopButtonWindow(bridge)
     confirm_bar = ConfirmBarWindow(bridge)
     text_input = TextInputWindow(bridge)
+    settings_window = SettingsWindow(bridge)
     control_bar = ControlBarWindow(bridge) if CONFIG.show_control_bar else None
     overlay.show()
     if control_bar is not None:
@@ -2703,6 +2735,7 @@ def main() -> int:
     act_voice = menu.addAction("语音朗读回复")
     act_voice.setCheckable(True)
     act_voice.setChecked(bool(CONFIG.voice_reply))
+    act_settings = menu.addAction("设置…")
     act_diag = menu.addAction("自检 / 状态")
     act_help = menu.addAction("使用帮助")
     menu.addSeparator()
@@ -2716,6 +2749,7 @@ def main() -> int:
     act_voice.triggered.connect(lambda checked: controller.event_q.put(("voice_reply", bool(checked))))
     if hasattr(bridge, "voice_reply_changed"):
         bridge.voice_reply_changed.connect(act_voice.setChecked)
+    act_settings.triggered.connect(lambda *_a: bridge.request_settings())
     act_diag.triggered.connect(lambda: controller.event_q.put(("diagnose", None)))
     act_help.triggered.connect(lambda: controller.event_q.put(("help", None)))
     act_quit.triggered.connect(app.quit)
