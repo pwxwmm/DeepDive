@@ -84,11 +84,13 @@
 
 | 快捷键 | 作用 |
 |---|---|
-| `⌥D` (Option+D) | 切换红笔圈选模式（同时唤醒麦克风） |
+| `⌥D` (Option+D) | 切换红笔圈选模式（**不会自动开麦**；休眠时圈选后可用文字指令或先唤醒再语音提问） |
 | `⌥T` (Option+T) | 打开文字指令输入条（Enter 发送 · Esc 取消） |
 | `⌥S` (Option+S) | 切换唤醒 / 休眠（休眠时不打开麦克风） |
 | `Esc` | 清除标注与卡片、停止当前任务、交还控制权 |
 | `Esc` × 2（0.6 秒内） | 退出会话（进入休眠） |
+
+快捷键可通过 `.env` 自定义：`DEEPDIVE_HOTKEY_PEN` / `DEEPDIVE_HOTKEY_SLEEP` / `DEEPDIVE_HOTKEY_TEXT`（如 `ctrl+shift+p`、`alt+f6`、`cmd+alt+t`；配置无效会提示并回退默认值）。执行多步任务时状态胶囊会显示模型返回的进度（如 `执行中… 1/3`）。
 
 托盘（菜单栏）图标：左键切换唤醒/休眠；右键菜单包含圈选模式、文字指令、清除/停止、查看近期记忆、清除记忆与上下文、语音朗读回复开关、自检/状态、退出。
 
@@ -196,6 +198,9 @@ cp .env.example .env
 | `DEEPDIVE_MEMORY_ENABLED` | `1` | 情景记忆开关 |
 | `DEEPDIVE_MEMORY_DAYS` | `7` | 情景记忆保留天数（写入时自动清理过期记录） |
 | `DEEPDIVE_PRIVATE_APPS` | 空 | 额外隐私应用名（逗号分隔），命中时不截屏/不读 AX |
+| `DEEPDIVE_HOTKEY_PEN` | `alt+d` | 圈选模式快捷键（如 `ctrl+shift+p`） |
+| `DEEPDIVE_HOTKEY_SLEEP` | `alt+s` | 唤醒/休眠快捷键 |
+| `DEEPDIVE_HOTKEY_TEXT` | `alt+t` | 文字输入条快捷键 |
 | `DEEPDIVE_DATA_DIR` | `~/.deepdive` | 记忆数据库、声纹档案、遥测与模型能力缓存目录 |
 | `DEEPDIVE_MODELS_DIR` | `./models` | 端侧 ONNX 模型目录 |
 | `DEEPDIVE_HF_MIRROR` | `https://hf-mirror.com` | 模型下载镜像 |

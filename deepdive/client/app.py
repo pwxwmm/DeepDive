@@ -297,6 +297,9 @@ class DeepDiveController:
             on_awake=lambda: self.event_q.put(("awake", None)),
             on_text=lambda: self.event_q.put(("text_input", None)),
             on_error=lambda e: self.event_q.put(("notice", f"热键监听异常：{e}")),
+            pen_spec=CONFIG.hotkey_pen,
+            sleep_spec=CONFIG.hotkey_sleep,
+            text_spec=CONFIG.hotkey_text,
         )
         self.mouse_monitor = MouseTakeoverMonitor(
             on_move=lambda x, y: self.event_q.put(("mouse_move", (x, y))),
@@ -988,13 +991,18 @@ class DeepDiveController:
             self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
 
     def _handle_pen(self) -> None:
+        # Pen mode must NOT open the microphone by itself (text input still works while asleep).
         self.pen_mode = not self.pen_mode
-        if self.pen_mode and not self.audio.awake:
-            self.audio.set_awake(True)
-            self.awake = True
         self.bridge.set_pen_mode(self.pen_mode)
-        if not self.pen_mode and not self.busy:
-            self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)")
+        if self.pen_mode:
+            if not self.awake:
+                self.bridge.set_status("圈选模式（麦克风仍休眠；按唤醒键后可用语音提问）")
+            else:
+                self.bridge.set_status("圈选模式：按住拖动画红圈 · 说完问题或按文字输入键")
+        elif not self.busy:
+            self.bridge.set_status(
+                "DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)" if self.awake else "DeepDive 已休眠 (⌥S 唤醒)"
+            )
 
     def _handle_escape(self) -> None:
         now = time.monotonic()
@@ -1407,6 +1415,7 @@ class DeepDiveController:
             "voiceprint_zone": str(meta.get("voiceprint_zone") or ""),
             "in_call_app": bool(meta.get("in_call_app")),
             "early_opened": list(meta.get("early_opened") or []),
+            "progress": "",
             "outcome": "pending",
             "steps_executed": 0,
             "last_error": "",
@@ -1480,6 +1489,7 @@ class DeepDiveController:
                 "action_count": 0,
                 "actions": [],
                 "upload_bytes": 0,
+                "progress": "",
                 "outcome": "running",
             }
 
@@ -1670,6 +1680,9 @@ class DeepDiveController:
             )[:160]
             state["plan"] = [str(x) for x in (resp.get("plan") or state["plan"])][:6]
             state["completed"] = [str(x) for x in (resp.get("completed") or state["completed"])][:6]
+            progress = str(resp.get("progress") or "").strip()[:16]
+            state["progress"] = progress
+            step_metrics["progress"] = progress
             speak = str(resp.get("speak") or "").strip()
             if speak:
                 self.bridge.set_status(speak[:28])
@@ -1833,7 +1846,8 @@ class DeepDiveController:
                 if token != self._plan_token:
                     emit_step("superseded")
                     continue
-                self.bridge.set_status("DeepDive 执行中…")
+                prog = str(state.get("progress") or "").strip()
+                self.bridge.set_status(f"DeepDive 执行中… {prog}".strip())
                 sig = json.dumps(actions, sort_keys=True, ensure_ascii=False)
                 if sig == state.get("last_sig"):
                     state["repeat_count"] = int(state.get("repeat_count", 0)) + 1
