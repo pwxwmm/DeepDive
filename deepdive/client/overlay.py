@@ -7,7 +7,20 @@ import threading
 import time
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -23,6 +36,10 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QGridLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -31,6 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..config import CONFIG, save_prefs
 from . import autostart
 
@@ -57,7 +75,7 @@ def _border(alpha: int = 46) -> QColor:
 
 
 def _target_screen_geometry() -> Any:
-    """Qt geometry of the configured display (multi-monitor aware, clamped)."""
+    """Qt full geometry of the configured display (multi-monitor aware, clamped)."""
     screens = QApplication.screens()
     if not screens:
         return None
@@ -67,6 +85,42 @@ def _target_screen_geometry() -> Any:
         idx = 0
     idx = max(0, min(idx, len(screens) - 1))
     return screens[idx].geometry()
+
+
+def _target_screen_available_geometry() -> Any:
+    """Visible area of the configured display (excludes menu bar + Dock)."""
+    screens = QApplication.screens()
+    if not screens:
+        return None
+    try:
+        idx = int(getattr(CONFIG, "display_index", 0) or 0)
+    except Exception:
+        idx = 0
+    idx = max(0, min(idx, len(screens) - 1))
+    try:
+        return screens[idx].availableGeometry()
+    except Exception:
+        return screens[idx].geometry()
+
+
+def _screen_insets() -> tuple[float, float, float, float]:
+    """(left, top, right, bottom) insets of available area vs full screen."""
+    try:
+        screens = QApplication.screens()
+        if not screens:
+            return (0.0, 0.0, 0.0, 0.0)
+        idx = int(getattr(CONFIG, "display_index", 0) or 0)
+        idx = max(0, min(idx, len(screens) - 1))
+        full = screens[idx].geometry()
+        avail = screens[idx].availableGeometry()
+        return (
+            float(avail.left() - full.left()),
+            float(avail.top() - full.top()),
+            float(full.right() - avail.right()),
+            float(full.bottom() - avail.bottom()),
+        )
+    except Exception:
+        return (0.0, 0.0, 0.0, 0.0)
 
 
 class InkState:
@@ -132,6 +186,7 @@ class OverlayBridge(QObject):
     show_status_changed = Signal(bool)
     show_control_bar_changed = Signal(bool)
     theme_changed = Signal(bool)
+    hub_action = Signal(str)
     quit_requested = Signal()
 
     def __init__(self) -> None:
@@ -230,6 +285,9 @@ class OverlayBridge(QObject):
 
     def notify_paused(self, paused: bool) -> None:
         self._emit("paused_changed", bool(paused))
+
+    def send_hub_action(self, action: str) -> None:
+        self._emit("hub_action", str(action))
 
     def clear_annotations(self) -> None:
         self._emit("clear_annotations_requested")
@@ -742,8 +800,9 @@ class OverlayWindow(QWidget):
         tw = max_w if long_text else min(max_w, max(150.0, float(fm.horizontalAdvance(text)) + 40.0))
         bounds = fm.boundingRect(QRect(0, 0, int(tw - 36), 300), int(Qt.TextWordWrap), text)
         th = max(36.0, float(bounds.height()) + 20.0)
+        _left, _top, _right, bottom_inset = _screen_insets()
         x = (w - tw) / 2.0
-        y = h - th - 64.0
+        y = h - th - 64.0 - bottom_inset
         rect = QRectF(x, y, tw, th)
         painter.setPen(QPen(_border(46), 1.0))
         painter.setBrush(QBrush(_surface(232)))
@@ -775,7 +834,8 @@ class OverlayWindow(QWidget):
         fm = QFontMetrics(font)
         tw = fm.horizontalAdvance(text) + 36
         th = 28.0
-        rect = QRectF(w - tw - 16.0, h - th - 16.0, tw, th)
+        _left, _top, right_inset, bottom_inset = _screen_insets()
+        rect = QRectF(w - tw - 16.0 - right_inset, h - th - 16.0 - bottom_inset, tw, th)
         painter.setPen(QPen(_border(36), 1.0))
         painter.setBrush(QBrush(_surface(190)))
         painter.drawRoundedRect(rect, 14.0, 14.0)
@@ -1015,9 +1075,10 @@ class ControlBarWindow(QWidget):
             self.hide()
 
     def _place(self) -> None:
-        geo = _target_screen_geometry()
+        geo = _target_screen_available_geometry()
         if geo is not None:
-            self.move(geo.x() + 18, geo.y() + geo.height() - self.height() - 46)
+            # Bottom-left inside the visible area (above the macOS Dock).
+            self.move(geo.x() + 18, geo.y() + geo.height() - self.height() - 12)
 
     def _button_hit(self, x: float, y: float) -> str:
         if not (0 <= y <= self.height()):
@@ -1381,6 +1442,521 @@ class SettingsWindow(QWidget):
     def keyPressEvent(self, event: Any) -> None:
         if event.key() == Qt.Key_Escape:
             self.hide()
+            return
+        super().keyPressEvent(event)
+
+
+class DeepDiveHub(QWidget):
+    """Refined frameless menu-bar hub panel (left/right click the tray icon)."""
+
+    WIDTH = 372
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._busy = False
+        self._paused = False
+        self._pen = False
+        self._awake = bool(getattr(CONFIG, "start_awake", True))
+        self._status_text = "DeepDive 聆听中"
+        self._anim_in: list[Any] = []
+        self._anim_out: Any = None
+        self._last_hidden_at = 0.0
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("DeepDive Hub")
+        self.setFixedWidth(self.WIDTH)
+        self._build_ui()
+        self._bind_bridge()
+        self._apply_theme()
+        self._refresh_state()
+        self.hide()
+
+    # -- UI construction ---------------------------------------------------
+    def _tile(self, text: str, *, checkable: bool = False) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName("tile")
+        btn.setMinimumHeight(62)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setCheckable(checkable)
+        return btn
+
+    @staticmethod
+    def _section(text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setObjectName("section")
+        return lab
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        card = QFrame(self)
+        card.setObjectName("card")
+        try:
+            shadow = QGraphicsDropShadowEffect(card)
+            shadow.setBlurRadius(36)
+            shadow.setOffset(0, 10)
+            shadow.setColor(QColor(0, 0, 0, 120))
+            card.setGraphicsEffect(shadow)
+        except Exception:
+            pass
+        root.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 16, 16, 14)
+        lay.setSpacing(11)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        logo = QLabel("D")
+        logo.setObjectName("logo")
+        logo.setFixedSize(38, 38)
+        logo.setAlignment(Qt.AlignCenter)
+        head.addWidget(logo)
+        tv = QVBoxLayout()
+        tv.setSpacing(1)
+        title = QLabel("DeepDive Hub")
+        title.setObjectName("title")
+        subtitle = QLabel(f"桌面副驾驶 · v{__version__}")
+        subtitle.setObjectName("subtitle")
+        tv.addWidget(title)
+        tv.addWidget(subtitle)
+        head.addLayout(tv)
+        head.addStretch(1)
+        self.status_label = QLabel("● 聆听中")
+        self.status_label.setObjectName("status")
+        self.status_label.setTextFormat(Qt.RichText)
+        head.addWidget(self.status_label, 0, Qt.AlignVCenter)
+        lay.addLayout(head)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(8)
+        self.btn_awake = self._tile("聆听中\n⌥S")
+        self.btn_pen = self._tile("圈选讲解\n⌥D", checkable=True)
+        self.btn_text = self._tile("文字指令\n⌥T")
+        for b in (self.btn_awake, self.btn_pen, self.btn_text):
+            quick.addWidget(b, 1)
+        lay.addLayout(quick)
+
+        toggles = QHBoxLayout()
+        toggles.setSpacing(8)
+        self.btn_voice = QPushButton("语音朗读 · 关")
+        self.btn_voice.setObjectName("toggle")
+        self.btn_voice.setCheckable(True)
+        self.btn_voice.setFixedHeight(34)
+        self.btn_voice.setCursor(Qt.PointingHandCursor)
+        self.btn_voice.setFocusPolicy(Qt.NoFocus)
+        self.btn_theme = QPushButton("浅色外观 · 关")
+        self.btn_theme.setObjectName("toggle")
+        self.btn_theme.setCheckable(True)
+        self.btn_theme.setFixedHeight(34)
+        self.btn_theme.setCursor(Qt.PointingHandCursor)
+        self.btn_theme.setFocusPolicy(Qt.NoFocus)
+        toggles.addWidget(self.btn_voice, 1)
+        toggles.addWidget(self.btn_theme, 1)
+        lay.addLayout(toggles)
+
+        lay.addWidget(self._section("会话控制"))
+        group = QFrame()
+        group.setObjectName("group")
+        gl = QHBoxLayout(group)
+        gl.setContentsMargins(6, 4, 6, 4)
+        gl.setSpacing(4)
+        self.btn_pause = QPushButton("暂停")
+        self.btn_stop = QPushButton("停止")
+        self.btn_end = QPushButton("结束会话")
+        for b in (self.btn_pause, self.btn_stop, self.btn_end):
+            b.setObjectName("groupbtn")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setFixedHeight(34)
+            gl.addWidget(b, 1)
+        lay.addWidget(group)
+
+        lay.addWidget(self._section("记忆与工具"))
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+        self.btn_mem_show = QPushButton("查看记忆")
+        self.btn_mem_search = QPushButton("查找记忆…")
+        self.btn_mem_clear = QPushButton("清除记忆")
+        self.btn_settings = QPushButton("设置…")
+        self.btn_diag = QPushButton("自检 / 状态")
+        self.btn_help = QPushButton("使用帮助")
+        self.btn_clear = QPushButton("清除 / 停止")
+        self.btn_quit = QPushButton("退出 DeepDive")
+        buttons = (
+            self.btn_mem_show,
+            self.btn_mem_search,
+            self.btn_mem_clear,
+            self.btn_settings,
+            self.btn_diag,
+            self.btn_help,
+            self.btn_clear,
+            self.btn_quit,
+        )
+        for i, b in enumerate(buttons):
+            b.setObjectName("row")
+            b.setFixedHeight(34)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            grid.addWidget(b, i // 2, i % 2)
+        self.btn_quit.setObjectName("rowQuit")
+        lay.addLayout(grid)
+
+        hint = QLabel("⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除\n敏感操作会先确认 · 移动鼠标可随时接管")
+        hint.setObjectName("hint")
+        hint.setAlignment(Qt.AlignCenter)
+        lay.addWidget(hint)
+
+    def _bind_bridge(self) -> None:
+        b = self.bridge
+        b.status_changed.connect(self._on_status)
+        b.busy_changed.connect(self._on_busy)
+        b.paused_changed.connect(self._on_paused)
+        b.pen_mode_changed.connect(self._on_pen)
+        b.voice_reply_changed.connect(self._on_voice)
+        b.theme_changed.connect(self._on_theme)
+        self.btn_awake.clicked.connect(self._act_awake)
+        self.btn_pen.clicked.connect(self._act_pen)
+        self.btn_text.clicked.connect(self._act_text)
+        self.btn_voice.clicked.connect(self._act_voice)
+        self.btn_theme.clicked.connect(self._act_theme)
+        self.btn_pause.clicked.connect(self._act_pause)
+        self.btn_stop.clicked.connect(self._act_stop)
+        self.btn_end.clicked.connect(self._act_end)
+        self.btn_mem_show.clicked.connect(lambda: self._send_and_hide("memory_show"))
+        self.btn_mem_search.clicked.connect(lambda: self._send_and_hide("memory_search"))
+        self.btn_mem_clear.clicked.connect(lambda: self._send_and_hide("memory_reset"))
+        self.btn_settings.clicked.connect(self._act_settings)
+        self.btn_diag.clicked.connect(lambda: self._send_and_hide("diagnose"))
+        self.btn_help.clicked.connect(lambda: self._send_and_hide("help"))
+        self.btn_clear.clicked.connect(lambda: self._send_and_hide("escape"))
+        self.btn_quit.clicked.connect(self._act_quit)
+
+    # -- actions -----------------------------------------------------------
+    def _act_awake(self) -> None:
+        self.bridge.send_hub_action("awake")
+
+    def _act_pen(self) -> None:
+        self._hide_now()
+        self.bridge.send_hub_action("pen")
+
+    def _act_text(self) -> None:
+        self._hide_now()
+        self.bridge.send_hub_action("text_input")
+
+    def _act_voice(self) -> None:
+        self.bridge.send_hub_action("voice_reply_toggle")
+
+    def _act_theme(self) -> None:
+        new = not bool(getattr(CONFIG, "light_theme", False))
+        try:
+            CONFIG.light_theme = new
+        except Exception:
+            pass
+        try:
+            save_prefs({"light_theme": new}, CONFIG.data_dir / "prefs.json")
+        except Exception:
+            pass
+        try:
+            self.bridge.theme_changed.emit(new)
+        except Exception:
+            pass
+        self._apply_theme()
+        self._refresh_toggles()
+
+    def _act_pause(self) -> None:
+        self.bridge.send_hub_action("pause_toggle")
+
+    def _act_stop(self) -> None:
+        self._hide_now()
+        self.bridge.send_hub_action("escape")
+
+    def _act_end(self) -> None:
+        self._hide_now()
+        self.bridge.send_hub_action("end_session")
+
+    def _act_settings(self) -> None:
+        self._hide_now()
+        self.bridge.request_settings()
+
+    def _act_quit(self) -> None:
+        self._hide_now()
+        try:
+            self.bridge.quit_requested.emit()
+        except Exception:
+            pass
+
+    def _send_and_hide(self, action: str) -> None:
+        self._hide_now()
+        self.bridge.send_hub_action(action)
+
+    # -- state sync --------------------------------------------------------
+    @staticmethod
+    def _status_key(text: str) -> str:
+        low = text.lower()
+        if "休眠" in text or "sleep" in low:
+            return "sleeping"
+        if "待确认" in text or "确认" in text:
+            return "speech"
+        if "暂停" in text:
+            return "steering"
+        if "错误" in text or "失败" in text or "异常" in text:
+            return "error"
+        if "思考" in text or "规划" in text:
+            return "thinking"
+        if "执行" in text or "execut" in low:
+            return "executing"
+        if "听" in text or "listen" in low:
+            return "listening"
+        return "listening"
+
+    def _on_status(self, text: str) -> None:
+        self._status_text = text or "DeepDive"
+        self._awake = not ("休眠" in text or "sleep" in text.lower())
+        self._paint_status()
+
+    def _paint_status(self) -> None:
+        key = self._status_key(self._status_text)
+        col = STATUS_COLORS.get(key, STATUS_COLORS["listening"]).name()
+        short = self._status_text.strip()
+        for prefix in ("DeepDive ", "DeepDive"):
+            if short.startswith(prefix):
+                short = short[len(prefix):].strip()
+                break
+        short = short.replace("聆听中", "聆听").replace("DeepDive 聆听中", "聆听")[:14] or "就绪"
+        self.status_label.setText(f'<span style="color:{col}">●</span> {short}')
+        self._refresh_awake()
+
+    def _on_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._refresh_state()
+
+    def _on_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        self._refresh_state()
+
+    def _on_pen(self, enabled: bool) -> None:
+        self._pen = bool(enabled)
+        self._refresh_state()
+
+    def _on_voice(self, enabled: bool) -> None:
+        self._refresh_toggles()
+
+    def _on_theme(self, *_args: Any) -> None:
+        self._apply_theme()
+        self._refresh_toggles()
+
+    def _refresh_awake(self) -> None:
+        self.btn_awake.setText(("聆听中\n⌥S" if self._awake else "已休眠\n⌥S"))
+
+    def _refresh_toggles(self) -> None:
+        voice = bool(getattr(CONFIG, "voice_reply", False))
+        light = bool(getattr(CONFIG, "light_theme", False))
+        self.btn_voice.setChecked(voice)
+        self.btn_voice.setText(f"语音朗读 · {'开' if voice else '关'}")
+        self.btn_theme.setChecked(light)
+        self.btn_theme.setText(f"浅色外观 · {'开' if light else '关'}")
+
+    def _refresh_state(self) -> None:
+        self._refresh_awake()
+        self._refresh_toggles()
+        self.btn_pause.setText("继续" if self._paused else "暂停")
+        self.btn_pause.setEnabled(self._busy)
+        self.btn_stop.setEnabled(self._busy)
+        self.btn_pen.setChecked(self._pen)
+        self.btn_pen.setText("退出圈选\n⌥D" if self._pen else "圈选讲解\n⌥D")
+        self._paint_status()
+
+    # -- theme -------------------------------------------------------------
+    def _apply_theme(self) -> None:
+        if _is_light():
+            self.setStyleSheet(
+                "QFrame#card { background: rgba(248,249,252,248); border: 1px solid rgba(30,36,50,36); border-radius: 18px; }"
+                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 12px; font-size: 20px; font-weight: 700; }"
+                "QLabel#title { font-size: 16px; font-weight: 600; color: #1a1c24; background: transparent; }"
+                "QLabel#subtitle { font-size: 11px; color: #5f667d; background: transparent; }"
+                "QLabel#status { font-size: 12px; font-weight: 600; color: #1a1c24; background: transparent; }"
+                "QLabel#section { font-size: 11px; font-weight: 600; color: #5f667d; padding-left: 4px; background: transparent; }"
+                "QLabel#hint { font-size: 11px; color: #6a7188; background: transparent; }"
+                "QPushButton { outline: none; border: none; color: #1a1c24; }"
+                "QPushButton#tile { background: #ffffff; border: 1px solid #d5dbe8; border-radius: 12px; padding: 8px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#tile:hover { background: #eaf1ff; border-color: #9fbdff; }"
+                "QPushButton#tile:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
+                "QPushButton#tile:pressed { background: #dfe9ff; }"
+                "QPushButton#toggle { background: #f0f3fa; border: 1px solid #d5dbe8; border-radius: 14px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#toggle:hover { background: #e8eeff; }"
+                "QPushButton#toggle:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
+                "QFrame#group { background: #f0f3fa; border: 1px solid #dde3ef; border-radius: 12px; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#groupbtn:hover { background: #e1e9fb; }"
+                "QPushButton#groupbtn:disabled { color: #a6adc0; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; }"
+                "QPushButton#row:hover { background: #e8eefb; }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; color: #d43c32; }"
+                "QPushButton#rowQuit:hover { background: #fde9e7; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#card { background: rgba(22,24,32,244); border: 1px solid rgba(255,255,255,28); border-radius: 18px; }"
+                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 12px; font-size: 20px; font-weight: 700; }"
+                "QLabel#title { font-size: 16px; font-weight: 600; color: #eef0f6; background: transparent; }"
+                "QLabel#subtitle { font-size: 11px; color: #9aa0b4; background: transparent; }"
+                "QLabel#status { font-size: 12px; font-weight: 600; color: #eef0f6; background: transparent; }"
+                "QLabel#section { font-size: 11px; font-weight: 600; color: #8a91a8; padding-left: 4px; background: transparent; }"
+                "QLabel#hint { font-size: 11px; color: #7e859c; background: transparent; }"
+                "QPushButton { outline: none; border: none; color: #eef0f6; }"
+                "QPushButton#tile { background: rgba(35,38,52,235); border: 1px solid rgba(255,255,255,22); border-radius: 12px; padding: 8px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#tile:hover { background: rgba(52,60,88,245); border-color: rgba(110,150,255,150); }"
+                "QPushButton#tile:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
+                "QPushButton#tile:pressed { background: rgba(40,46,68,245); }"
+                "QPushButton#toggle { background: rgba(35,38,52,235); border: 1px solid rgba(255,255,255,22); border-radius: 14px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#toggle:hover { background: rgba(52,60,88,245); }"
+                "QPushButton#toggle:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
+                "QFrame#group { background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,18); border-radius: 12px; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#groupbtn:hover { background: rgba(255,255,255,22); }"
+                "QPushButton#groupbtn:disabled { color: #5c6379; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; }"
+                "QPushButton#row:hover { background: rgba(255,255,255,20); }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; color: #ff6b5e; }"
+                "QPushButton#rowQuit:hover { background: rgba(255,90,80,36); }"
+            )
+        self._paint_status()
+
+    # -- show / hide animation --------------------------------------------
+    def _place_near(self, anchor: QRect | None) -> None:
+        screens = QApplication.screens()
+        screen = None
+        if anchor is not None and not anchor.isNull():
+            for s in screens:
+                if s.geometry().intersects(anchor):
+                    screen = s
+                    break
+        if screen is None:
+            try:
+                idx = int(getattr(CONFIG, "display_index", 0) or 0)
+            except Exception:
+                idx = 0
+            screen = screens[min(max(0, idx), len(screens) - 1)] if screens else None
+        if screen is None:
+            return
+        full = screen.geometry()
+        avail = screen.availableGeometry()
+        top_inset = max(0, avail.top() - full.top())
+        self.adjustSize()
+        w, h = self.width(), self.height()
+        y = full.top() + max(top_inset, 24) + 6
+        if anchor is not None and not anchor.isNull():
+            x = anchor.center().x() - w // 2
+        else:
+            x = avail.right() - w - 18
+        x = max(avail.left() + 8, min(avail.right() - w - 8, x))
+        if y + h > avail.bottom() - 4:
+            y = max(full.top() + top_inset + 3, avail.bottom() - h - 4)
+        self.move(int(x), int(y))
+
+    def _stop_anims(self) -> None:
+        for a in self._anim_in:
+            try:
+                a.stop()
+            except Exception:
+                pass
+        self._anim_in = []
+        if self._anim_out is not None:
+            try:
+                self._anim_out.stop()
+            except Exception:
+                pass
+            self._anim_out = None
+
+    def _hide_now(self) -> None:
+        self._stop_anims()
+        self._last_hidden_at = time.monotonic()
+        self.setWindowOpacity(1.0)
+        self.hide()
+
+    def toggle_from_tray(self, anchor: QRect | None = None) -> None:
+        if self.isVisible():
+            self.hide_animated()
+            return
+        if time.monotonic() - self._last_hidden_at < 0.25:
+            return
+        self.show_hub(anchor)
+
+    def show_hub(self, anchor: QRect | None = None) -> None:
+        self._stop_anims()
+        self._apply_theme()
+        self._refresh_state()
+        self._place_near(anchor)
+        target = self.pos()
+        start = QPoint(target.x(), target.y() - 10)
+        self.move(start)
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+        self.activateWindow()
+        try:
+            fade = QPropertyAnimation(self, b"windowOpacity", self)
+            fade.setDuration(160)
+            fade.setStartValue(0.0)
+            fade.setEndValue(1.0)
+            fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+            slide = QPropertyAnimation(self, b"pos", self)
+            slide.setDuration(180)
+            slide.setStartValue(start)
+            slide.setEndValue(target)
+            slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+            fade.start()
+            slide.start()
+            self._anim_in = [fade, slide]
+        except Exception:
+            self.setWindowOpacity(1.0)
+
+    def hide_animated(self) -> None:
+        if not self.isVisible():
+            return
+        self._stop_anims()
+        try:
+            fade = QPropertyAnimation(self, b"windowOpacity", self)
+            fade.setDuration(110)
+            fade.setStartValue(float(self.windowOpacity()))
+            fade.setEndValue(0.0)
+            fade.setEasingCurve(QEasingCurve.Type.InCubic)
+            fade.finished.connect(self._after_hide)
+            self._anim_out = fade
+            fade.start()
+        except Exception:
+            self._after_hide()
+
+    def _after_hide(self) -> None:
+        self._anim_out = None
+        self._last_hidden_at = time.monotonic()
+        self.hide()
+        self.setWindowOpacity(1.0)
+
+    def event(self, ev: Any) -> bool:
+        try:
+            if ev.type() == QEvent.Type.WindowDeactivate and self.isVisible():
+                self.hide_animated()
+            elif ev.type() == QEvent.Type.KeyPress and ev.key() == Qt.Key_Escape:
+                self.hide_animated()
+                return True
+        except Exception:
+            pass
+        return super().event(ev)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Escape:
+            self.hide_animated()
             return
         super().keyPressEvent(event)
 

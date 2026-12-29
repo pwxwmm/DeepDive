@@ -21,7 +21,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .. import __version__
-from ..config import CONFIG
+from ..config import CONFIG, save_prefs
 from ..planner import coerce_bool, validate_actions
 from ..prompts import is_annotate_only
 from ..safety import (
@@ -58,6 +58,7 @@ from ..metrics import Telemetry
 from .overlay import (
     ConfirmBarWindow,
     ControlBarWindow,
+    DeepDiveHub,
     InkState,
     OverlayBridge,
     OverlayWindow,
@@ -560,7 +561,38 @@ class DeepDiveController:
             self.bridge.end_session_requested.connect(lambda: self.event_q.put(("end_session", None)))
         if hasattr(self.bridge, "settings_changed"):
             self.bridge.settings_changed.connect(lambda d: self.event_q.put(("settings", dict(d))))
+        if hasattr(self.bridge, "hub_action"):
+            self.bridge.hub_action.connect(self._on_hub_action)
+        if hasattr(self.bridge, "toggle_pen_requested"):
+            self.bridge.toggle_pen_requested.connect(lambda: self.event_q.put(("pen", None)))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
+
+    def _on_hub_action(self, name: str) -> None:
+        name = str(name or "")
+        if name == "memory_search":
+            self.bridge.request_text_input("查找记忆 ")
+            return
+        if name == "voice_reply_toggle":
+            new = not bool(CONFIG.voice_reply)
+            try:
+                save_prefs({"voice_reply": new}, CONFIG.data_dir / "prefs.json")
+            except Exception:
+                pass
+            self.event_q.put(("voice_reply", new))
+            return
+        if name in (
+            "awake",
+            "pen",
+            "text_input",
+            "escape",
+            "memory_show",
+            "memory_reset",
+            "pause_toggle",
+            "end_session",
+            "diagnose",
+            "help",
+        ):
+            self.event_q.put((name, None))
 
     def _start_input_listeners(self) -> None:
         if self._worker_stop.is_set():
@@ -2797,54 +2829,33 @@ def main() -> int:
     text_input = TextInputWindow(bridge)
     settings_window = SettingsWindow(bridge)
     control_bar = ControlBarWindow(bridge)
+    hub = DeepDiveHub(bridge)
     overlay.show()
     if CONFIG.show_control_bar:
         control_bar.show()
 
     controller = DeepDiveController(bridge, ink_state)
 
-    # tray menu
+    # menu-bar icon opens the DeepDive Hub popover
     tray = QSystemTrayIcon(_make_tray_icon(), app)
     tray.setToolTip("DeepDive 深潜")
-    menu = QMenu()
-    act_awake = menu.addAction("唤醒 / 休眠  (⌥S)")
-    act_pen = menu.addAction("圈选模式  (⌥D)")
-    act_text = menu.addAction("文字指令  (⌥T)")
-    act_clear = menu.addAction("清除 / 停止  (Esc)")
-    menu.addSeparator()
-    act_mem_show = menu.addAction("查看近期记忆")
-    act_mem_search = menu.addAction("搜索记忆…")
-    act_mem_reset = menu.addAction("清除记忆与上下文")
-    act_voice = menu.addAction("语音朗读回复")
-    act_voice.setCheckable(True)
-    act_voice.setChecked(bool(CONFIG.voice_reply))
-    act_settings = menu.addAction("设置…")
-    act_diag = menu.addAction("自检 / 状态")
-    act_help = menu.addAction("使用帮助")
-    menu.addSeparator()
-    act_quit = menu.addAction("退出 DeepDive")
-    act_awake.triggered.connect(lambda: controller.event_q.put(("awake", None)))
-    act_pen.triggered.connect(lambda: controller.event_q.put(("pen", None)))
-    act_text.triggered.connect(lambda: controller.event_q.put(("text_input", None)))
-    act_clear.triggered.connect(lambda: controller.event_q.put(("escape", None)))
-    act_mem_show.triggered.connect(lambda: controller.event_q.put(("memory_show", None)))
-    act_mem_search.triggered.connect(lambda *_a: bridge.request_text_input("查找记忆 "))
-    act_mem_reset.triggered.connect(lambda: controller.event_q.put(("memory_reset", None)))
-    act_voice.triggered.connect(lambda checked: controller.event_q.put(("voice_reply", bool(checked))))
-    if hasattr(bridge, "voice_reply_changed"):
-        bridge.voice_reply_changed.connect(act_voice.setChecked)
-    act_settings.triggered.connect(lambda *_a: bridge.request_settings())
-    act_diag.triggered.connect(lambda: controller.event_q.put(("diagnose", None)))
-    act_help.triggered.connect(lambda: controller.event_q.put(("help", None)))
-    act_quit.triggered.connect(app.quit)
-    tray.setContextMenu(menu)
+    tray.setContextMenu(None)
+    bridge.quit_requested.connect(app.quit)
 
     def _tray_activated(reason: Any) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            controller.event_q.put(("awake", None))
+        try:
+            R = QSystemTrayIcon.ActivationReason
+            if reason in (R.Trigger, R.Context, R.DoubleClick):
+                hub.toggle_from_tray(tray.geometry())
+        except Exception:
+            pass
 
     tray.activated.connect(_tray_activated)
     tray.show()
+    try:
+        bridge.show_toast("DeepDive 已启动 · 点击菜单栏 D 打开 Hub", 2600)
+    except Exception:
+        pass
 
     controller.start()
 
@@ -2862,7 +2873,7 @@ def main() -> int:
             tray.hide()
         except Exception:
             pass
-        for w in (overlay, stop_button, confirm_bar, text_input, settings_window, control_bar):
+        for w in (overlay, stop_button, confirm_bar, text_input, settings_window, control_bar, hub):
             try:
                 w.hide()
             except Exception:
