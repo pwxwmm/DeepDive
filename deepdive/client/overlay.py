@@ -1278,7 +1278,10 @@ class TextInputWindow(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedSize(660, 58)
         self._edit = QLineEdit(self)
-        self._edit.setPlaceholderText("输入指令给 DeepDive · Enter 发送 · Esc 取消")
+        self._edit.setPlaceholderText("输入指令给 DeepDive · Enter 发送 · Esc 取消 · ↑↓ 历史")
+        self._history: list[str] = []
+        self._history_pos: int | None = None
+        self._history_draft = ""
         self._edit.setStyleSheet(
             "QLineEdit { background: rgba(20, 22, 30, 240); color: #ffffff; "
             "border: 1px solid rgba(255, 255, 255, 80); border-radius: 16px; "
@@ -1306,10 +1309,48 @@ class TextInputWindow(QWidget):
                 text = self._edit.text().strip()
                 self.hide()
                 if text:
+                    self._remember_submission(text)
                     self._edit.clear()
                     self.bridge.text_submitted.emit(text)
                 return True
+            if event.key() == Qt.Key_Up:
+                self._history_prev()
+                return True
+            if event.key() == Qt.Key_Down:
+                self._history_next()
+                return True
         return super().eventFilter(obj, event)
+
+    def _remember_submission(self, text: str) -> None:
+        if not self._history or self._history[-1] != text:
+            self._history.append(text)
+            self._history = self._history[-50:]
+        self._history_pos = None
+        self._history_draft = ""
+
+    def _history_prev(self) -> None:
+        if not self._history:
+            return
+        if self._history_pos is None:
+            self._history_draft = self._edit.text()
+            self._history_pos = len(self._history) - 1
+        elif self._history_pos > 0:
+            self._history_pos -= 1
+        text = self._history[self._history_pos]
+        self._edit.setText(text)
+        self._edit.setCursorPosition(len(text))
+
+    def _history_next(self) -> None:
+        if self._history_pos is None:
+            return
+        if self._history_pos < len(self._history) - 1:
+            self._history_pos += 1
+            text = self._history[self._history_pos]
+        else:
+            self._history_pos = None
+            text = self._history_draft
+        self._edit.setText(text)
+        self._edit.setCursorPosition(len(text))
 
     def hideEvent(self, event: Any) -> None:
         super().hideEvent(event)
@@ -1319,6 +1360,8 @@ class TextInputWindow(QWidget):
             pass
 
     def show_input(self) -> None:
+        self._history_pos = None
+        self._history_draft = ""
         geo = _target_screen_geometry()
         if geo is not None:
             self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 72)

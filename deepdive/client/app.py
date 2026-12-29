@@ -225,6 +225,7 @@ SLEEP_COMMANDS = ("休眠", "睡眠", "关闭麦克风", "静音", "暂停聆听
 WAKE_COMMANDS = ("唤醒", "打开麦克风", "开始聆听", "取消静音", "开始监听")
 DIAGNOSE_COMMANDS = ("诊断", "自检", "系统状态", "健康检查", "状态如何")
 HELP_COMMANDS = ("帮助", "help", "使用说明", "指令帮助", "有什么功能")
+SETTINGS_COMMANDS = ("设置面板", "打开设置面板", "显示设置面板", "打开设置窗口", "显示设置")
 VOICEPRINT_RESET_WORDS = ("重置声纹", "清除声纹", "重新校准声纹", "删除声纹")
 VOICE_REPLY_ON_WORDS = ("开启语音回复", "打开语音回复", "开启朗读", "打开朗读")
 VOICE_REPLY_OFF_WORDS = ("关闭语音回复", "关闭朗读", "停止朗读")
@@ -245,6 +246,10 @@ def is_diagnose_command(text: str) -> bool:
 
 def is_help_command(text: str) -> bool:
     return _squash(text) in HELP_COMMANDS
+
+
+def is_settings_command(text: str) -> bool:
+    return _squash(text) in SETTINGS_COMMANDS
 
 
 def is_voiceprint_reset_command(text: str) -> bool:
@@ -743,7 +748,7 @@ class DeepDiveController:
             f"圈选讲解：{pen} 画红圈 → 说话或 {text_key} 输入「讲解这个按钮」\n"
             f"语音/文字：直接说话或 {text_key} 输入；说「停」打断，「不对…」纠偏，「然后…」排队\n"
             f"会话：{sleep} 休眠/唤醒 · Esc 清除/停止 · 0.6 秒内双击 Esc 休眠\n"
-            "命令：查看记忆 · 查找记忆 <关键词/昨天/最近3天> · 清除记忆 · 用量 · 重置声纹 · 语音回复 · 休眠 · 自检 · 帮助\n"
+            "命令：查看记忆 · 查找记忆 <关键词/昨天/最近3天> · 清除记忆 · 用量 · 设置面板 · 重置声纹 · 语音回复 · 休眠 · 自检 · 帮助\n"
             "安全：敏感操作先确认；执行中移动鼠标或点击可接管；拖动/点击可配置速度"
         )
         self.bridge.show_callout(
@@ -1207,6 +1212,15 @@ class DeepDiveController:
                 }
             )
             self.bridge.set_status("已显示今日用量")
+            return
+        if is_settings_command(text):
+            fn = getattr(self.bridge, "request_settings", None)
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            self.bridge.set_status("已打开设置面板")
             return
         if is_diagnose_command(text):
             self._handle_diagnose()

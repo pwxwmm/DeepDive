@@ -7,6 +7,8 @@ import stat
 import subprocess
 from pathlib import Path
 
+from deepdive import __version__
+
 ROOT = Path(__file__).parents[1]
 
 
@@ -28,6 +30,13 @@ def test_build_app_script_creates_valid_bundle(tmp_path):
     assert info["CFBundleExecutable"] == "DeepDive"
     assert info["LSUIElement"] is True
     assert "NSMicrophoneUsageDescription" in info
+    assert info["CFBundleShortVersionString"] == __version__
+    assert info["CFBundleVersion"] == __version__
+    assert info["CFBundleIconFile"] == "AppIcon"
+    assert info["LSApplicationCategoryType"] == "public.app-category.productivity"
+    if Path("/usr/bin/iconutil").exists():
+        icon = app / "Contents" / "Resources" / "AppIcon.icns"
+        assert icon.is_file() and icon.stat().st_size > 1000
     text = exe.read_text(encoding="utf-8")
     assert "scripts/start.sh" in text
     assert str(ROOT) in text or "../../../.." in text
