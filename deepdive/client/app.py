@@ -1204,15 +1204,27 @@ class DeepDiveController:
         self.bridge.set_status("已继续执行")
         return True
 
+    def _set_paused(self, paused: bool) -> None:
+        if paused:
+            self._paused.set()
+        else:
+            self._paused.clear()
+        notify = getattr(self.bridge, "notify_paused", None)
+        if notify is not None:
+            try:
+                notify(bool(paused))
+            except Exception:
+                pass
+
     def _handle_pause_toggle(self) -> None:
         if not self.busy:
             self.bridge.set_status("当前没有运行中的任务")
             return
         if self._paused.is_set():
-            self._paused.clear()
+            self._set_paused(False)
             self.bridge.set_status("已继续执行")
         else:
-            self._paused.set()
+            self._set_paused(True)
             self.bridge.set_status("已暂停 · 点击继续或按 Esc")
 
     def _handle_end_session(self) -> None:
@@ -1221,7 +1233,7 @@ class DeepDiveController:
             self._early_action = None
             self._revert_early_action(early, "end_session")
         self._clear_pending_confirm(invalidate=True)
-        self._paused.clear()
+        self._set_paused(False)
         if self.busy:
             self._request_stop("结束会话")
         self._kill_tts()
@@ -1231,7 +1243,7 @@ class DeepDiveController:
         self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
 
     def _request_stop(self, reason: str = "") -> None:
-        self._paused.clear()
+        self._set_paused(False)
         self._last_stop_ts = time.monotonic()
         self._stop_requested.set()
         # A stop invalidates everything in flight: task revision and plan revision.
@@ -1261,7 +1273,7 @@ class DeepDiveController:
 
     def _finish_busy(self) -> None:
         self.busy = False
-        self._paused.clear()
+        self._set_paused(False)
         try:
             self.stream.stop()
         except Exception:
@@ -1428,7 +1440,7 @@ class DeepDiveController:
             self.stream.stop()
         except Exception:
             pass
-        self._paused.clear()
+        self._set_paused(False)
         if self._stop_requested.is_set() or gen != self._task_gen:
             state["outcome"] = "cancelled"
         elif state.get("outcome") in (None, "", "running", "pending"):
@@ -1581,7 +1593,7 @@ class DeepDiveController:
                 self.stream.stop()
             except Exception:
                 pass
-            self._paused.clear()
+            self._set_paused(False)
         self._commit_history(pstate)
 
     def _run_confirm(self) -> None:
@@ -1635,7 +1647,7 @@ class DeepDiveController:
                 self.stream.stop()
             except Exception:
                 pass
-            self._paused.clear()
+            self._set_paused(False)
         self._commit_history(state)
 
     def _request_plan_cancellable(self, payload: dict[str, Any], token: int, gen: int, timeout: float = 80.0) -> dict[str, Any] | None:

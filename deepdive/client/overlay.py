@@ -88,6 +88,7 @@ class OverlayBridge(QObject):
     text_input_requested = Signal()
     text_input_visibility = Signal(bool)
     voice_reply_changed = Signal(bool)
+    paused_changed = Signal(bool)
     toggle_awake_requested = Signal()
     toggle_pen_requested = Signal()
     clear_requested = Signal()
@@ -137,6 +138,9 @@ class OverlayBridge(QObject):
 
     def notify_voice_reply(self, enabled: bool) -> None:
         self.voice_reply_changed.emit(bool(enabled))
+
+    def notify_paused(self, paused: bool) -> None:
+        self.paused_changed.emit(bool(paused))
 
     def clear_annotations(self) -> None:
         self.clear_annotations_requested.emit()
@@ -869,7 +873,13 @@ class ControlBarWindow(QWidget):
         self.setCursor(Qt.OpenHandCursor)
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
+        bridge.paused_changed.connect(self.set_paused)
         self._place()
+
+    def set_paused(self, paused: bool) -> None:
+        if self._paused != bool(paused):
+            self._paused = bool(paused)
+            self.update()
 
     def _place(self) -> None:
         geo = _target_screen_geometry()
