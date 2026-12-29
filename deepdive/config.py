@@ -37,6 +37,32 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_int(name: str, default: int, lo: int | None = None, hi: int | None = None) -> int:
+    raw = os.environ.get(name)
+    try:
+        val = int(str(raw).strip()) if raw not in (None, "") else int(default)
+    except Exception:
+        val = int(default)
+    if lo is not None:
+        val = max(lo, val)
+    if hi is not None:
+        val = min(hi, val)
+    return val
+
+
+def _env_float(name: str, default: float, lo: float | None = None, hi: float | None = None) -> float:
+    raw = os.environ.get(name)
+    try:
+        val = float(str(raw).strip()) if raw not in (None, "") else float(default)
+    except Exception:
+        val = float(default)
+    if lo is not None:
+        val = max(lo, val)
+    if hi is not None:
+        val = min(hi, val)
+    return val
+
+
 @dataclass
 class Config:
     # model endpoint
@@ -50,7 +76,7 @@ class Config:
 
     # gateway
     gateway_host: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_GATEWAY_HOST", "127.0.0.1"))
-    gateway_port: int = field(default_factory=lambda: int(os.environ.get("DEEPDIVE_GATEWAY_PORT", "8151")))
+    gateway_port: int = field(default_factory=lambda: _env_int("DEEPDIVE_GATEWAY_PORT", 8151, 1, 65535))
     gateway_url: str = field(
         default_factory=lambda: os.environ.get("DEEPDIVE_GATEWAY_URL", "http://127.0.0.1:8151").rstrip("/")
     )
@@ -69,16 +95,17 @@ class Config:
     start_awake: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_START_AWAKE", True))
     voice_reply: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_VOICE_REPLY", False))
     voiceprint_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_VOICEPRINT", True))
-    jpeg_quality: int = field(default_factory=lambda: int(os.environ.get("DEEPDIVE_JPEG_QUALITY", "72")))
+    jpeg_quality: int = field(default_factory=lambda: _env_int("DEEPDIVE_JPEG_QUALITY", 72, 20, 95))
     show_status: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_STATUS", True))
-    max_steps: int = field(default_factory=lambda: int(os.environ.get("DEEPDIVE_MAX_STEPS", "10")))
+    max_steps: int = field(default_factory=lambda: _env_int("DEEPDIVE_MAX_STEPS", 10, 1, 50))
     tts_voice: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_TTS_VOICE", ""))
-    cursor_speed: float = field(default_factory=lambda: max(0.25, min(4.0, float(os.environ.get("DEEPDIVE_CURSOR_SPEED", "1.0")))))
+    cursor_speed: float = field(default_factory=lambda: _env_float("DEEPDIVE_CURSOR_SPEED", 1.0, 0.25, 4.0))
     click_animate: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_CLICK_ANIMATE", True))
-    click_hover_ms: int = field(default_factory=lambda: max(0, min(500, int(os.environ.get("DEEPDIVE_CLICK_HOVER_MS", "20")))))
+    click_hover_ms: int = field(default_factory=lambda: _env_int("DEEPDIVE_CLICK_HOVER_MS", 20, 0, 500))
     metrics_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_METRICS", True))
     memory_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_MEMORY_ENABLED", True))
-    memory_days: float = field(default_factory=lambda: max(0.1, float(os.environ.get("DEEPDIVE_MEMORY_DAYS", "7"))))
+    memory_days: float = field(default_factory=lambda: _env_float("DEEPDIVE_MEMORY_DAYS", 7.0, 0.1, 3650.0))
+    confirm_ttl: float = field(default_factory=lambda: _env_float("DEEPDIVE_CONFIRM_TTL", 30.0, 1.5, 600.0))
     private_apps: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_PRIVATE_APPS", ""))
     hotkey_pen: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_HOTKEY_PEN", "alt+d"))
     hotkey_sleep: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_HOTKEY_SLEEP", "alt+s"))

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -270,7 +271,7 @@ class DeepDiveController:
         self._confirm_flag = threading.Event()
         self._reject_flag = threading.Event()
         self._pending_auth: PendingAuth | None = None
-        self.confirm_ttl = float(os.environ.get("DEEPDIVE_CONFIRM_TTL", "30"))
+        self.confirm_ttl = float(CONFIG.confirm_ttl)
         self._text_input_open = False
         self._partial_prev_intent: str | None = None
         self._partial_intent_count = 0
@@ -2129,6 +2130,52 @@ class DeepDiveController:
                 pass
 
 
+class _NoopLock:
+    pass
+
+
+def acquire_instance_lock(path: Path) -> Any | None:
+    """Prevent two DeepDive clients from fighting over hotkeys/microphone."""
+    try:
+        import fcntl
+    except Exception:
+        return _NoopLock()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a+", encoding="utf-8")
+    except Exception:
+        return _NoopLock()
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            handle.close()
+        except Exception:
+            pass
+        return None
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+    except Exception:
+        pass
+    return handle
+
+
+def release_instance_lock(handle: Any) -> None:
+    try:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
 def _make_tray_icon() -> QIcon:
     pm = QPixmap(44, 44)
     pm.fill(Qt.transparent)
@@ -2147,6 +2194,10 @@ def _make_tray_icon() -> QIcon:
 
 
 def main() -> int:
+    lock_handle = acquire_instance_lock(CONFIG.data_dir / "client.lock")
+    if lock_handle is None:
+        print("[DeepDive] another instance is already running.", file=sys.stderr)
+        return 1
     app = QApplication(sys.argv)
     app.setApplicationName("DeepDive")
     app.setQuitOnLastWindowClosed(False)
@@ -2212,6 +2263,7 @@ def main() -> int:
     def _cleanup() -> None:
         controller.stop()
         tray.hide()
+        release_instance_lock(lock_handle)
 
     app.aboutToQuit.connect(_cleanup)
     return app.exec()
