@@ -2410,6 +2410,42 @@ class DeepDiveController:
                 emit_step("superseded")
                 continue
             done_flag = coerce_bool(resp.get("done", True), True)
+            # Guard against no-progress loops: a model turn that returns neither
+            # actions nor done is a clarification/stall, not something to retry
+            # max_steps times (which used to burn ~10 identical uploads/requests).
+            if not actions and not done_flag:
+                if speak:
+                    state["outcome"] = "clarified"
+                    state["last_error"] = "model clarification"
+                    hist.append(f"步骤{step}: 模型未执行动作并给出补充说明，结束任务")
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 380,
+                            "title": "需要补充说明",
+                            "text": speak[:200],
+                            "circle": False,
+                            "duration_ms": 9000,
+                        }
+                    )
+                    emit_step("clarified")
+                else:
+                    state["outcome"] = "no_actions"
+                    state["last_error"] = "model returned no actions and not done"
+                    hist.append(f"步骤{step}: 模型未给出可执行动作，结束任务")
+                    self.bridge.set_status("模型未给出可执行动作")
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 380,
+                            "title": "需要补充说明",
+                            "text": "模型没有给出可执行动作，请换个说法或补充目标后再试。",
+                            "circle": False,
+                            "duration_ms": 8000,
+                        }
+                    )
+                    emit_step("no_actions")
+                break
             verify_targets = target_apps_from_actions(actions) if actions else []
             need_settle = bool(actions) and (not done_flag or bool(verify_targets))
             if need_settle:
