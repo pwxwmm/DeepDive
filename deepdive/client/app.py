@@ -17,6 +17,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+from .. import __version__
 from ..config import CONFIG
 from ..planner import coerce_bool, validate_actions
 from ..prompts import is_annotate_only
@@ -145,6 +146,7 @@ def is_memory_show_command(text: str) -> bool:
 SLEEP_COMMANDS = ("休眠", "睡眠", "关闭麦克风", "静音", "暂停聆听")
 WAKE_COMMANDS = ("唤醒", "打开麦克风", "开始聆听", "取消静音", "开始监听")
 DIAGNOSE_COMMANDS = ("诊断", "自检", "系统状态", "健康检查", "状态如何")
+HELP_COMMANDS = ("帮助", "help", "使用说明", "指令帮助", "有什么功能")
 VOICEPRINT_RESET_WORDS = ("重置声纹", "清除声纹", "重新校准声纹", "删除声纹")
 VOICE_REPLY_ON_WORDS = ("开启语音回复", "打开语音回复", "开启朗读", "打开朗读")
 VOICE_REPLY_OFF_WORDS = ("关闭语音回复", "关闭朗读", "停止朗读")
@@ -160,6 +162,10 @@ def is_wake_command(text: str) -> bool:
 
 def is_diagnose_command(text: str) -> bool:
     return _squash(text) in DIAGNOSE_COMMANDS
+
+
+def is_help_command(text: str) -> bool:
+    return _squash(text) in HELP_COMMANDS
 
 
 def is_voiceprint_reset_command(text: str) -> bool:
@@ -461,6 +467,8 @@ class DeepDiveController:
                     self._handle_notice(str(payload))
                 elif kind == "diagnose":
                     self._handle_diagnose()
+                elif kind == "help":
+                    self._handle_help()
                 elif kind == "memory_show":
                     self._handle_user_text("查看记忆", None, "text")
                 elif kind == "memory_reset":
@@ -470,8 +478,31 @@ class DeepDiveController:
             except Exception:
                 log.exception("event handler error (%s)", kind)
 
+    def _handle_help(self) -> None:
+        pen = CONFIG.hotkey_pen
+        sleep = CONFIG.hotkey_sleep
+        text_key = CONFIG.hotkey_text
+        card = (
+            f"圈选讲解：{pen} 画红圈 → 说话或 {text_key} 输入「讲解这个按钮」\n"
+            f"语音/文字：直接说话或 {text_key} 输入；说「停」打断，「不对…」纠偏，「然后…」排队\n"
+            f"会话：{sleep} 休眠/唤醒 · Esc 清除/停止 · 0.6 秒内双击 Esc 休眠\n"
+            "命令：查看记忆 · 清除记忆 · 重置声纹 · 开启/关闭语音回复 · 休眠 · 自检 · 帮助\n"
+            "安全：敏感操作先确认；执行中移动鼠标或点击可接管；拖动/点击可配置速度"
+        )
+        self.bridge.show_callout(
+            {
+                "x": 520,
+                "y": 340,
+                "title": f"DeepDive 使用帮助 · v{__version__}",
+                "text": card[:500],
+                "circle": False,
+                "duration_ms": 16000,
+            }
+        )
+        self.bridge.set_status("已显示使用帮助")
+
     def _handle_diagnose(self) -> None:
-        lines: list[str] = []
+        lines: list[str] = [f"版本: DeepDive v{__version__}"]
         try:
             h = self.client.health(timeout=2.0)
             configured = "已配置 API" if h.get("api_configured") else "未配置 API"
@@ -853,6 +884,9 @@ class DeepDiveController:
             return
         if is_diagnose_command(text):
             self._handle_diagnose()
+            return
+        if is_help_command(text):
+            self._handle_help()
             return
         if is_voiceprint_reset_command(text):
             if self._early_action is not None:
@@ -2149,6 +2183,7 @@ def main() -> int:
     act_voice.setCheckable(True)
     act_voice.setChecked(bool(CONFIG.voice_reply))
     act_diag = menu.addAction("自检 / 状态")
+    act_help = menu.addAction("使用帮助")
     menu.addSeparator()
     act_quit = menu.addAction("退出 DeepDive")
     act_awake.triggered.connect(lambda: controller.event_q.put(("awake", None)))
@@ -2161,6 +2196,7 @@ def main() -> int:
     if hasattr(bridge, "voice_reply_changed"):
         bridge.voice_reply_changed.connect(act_voice.setChecked)
     act_diag.triggered.connect(lambda: controller.event_q.put(("diagnose", None)))
+    act_help.triggered.connect(lambda: controller.event_q.put(("help", None)))
     act_quit.triggered.connect(app.quit)
     tray.setContextMenu(menu)
 
