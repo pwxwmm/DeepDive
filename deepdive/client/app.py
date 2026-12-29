@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QIODevice, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .. import __version__
@@ -2799,6 +2799,29 @@ def _make_tray_icon() -> QIcon:
     return QIcon(pm)
 
 
+def _make_status_png() -> bytes:
+    """Monochrome template glyph for the native macOS menu-bar status item."""
+    pm = QPixmap(44, 44)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(QPen(QColor(0, 0, 0), 3.5))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(5, 5, 34, 34), 11, 11)
+    font = QFont("Helvetica", 22)
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(QColor(0, 0, 0))
+    p.drawText(pm.rect(), Qt.AlignCenter, "D")
+    p.end()
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    pm.save(buf, "PNG")
+    data = bytes(buf.data())
+    buf.close()
+    return data
+
+
 def main() -> int:
     try:
         import faulthandler
@@ -2835,29 +2858,124 @@ def main() -> int:
         control_bar.show()
 
     controller = DeepDiveController(bridge, ink_state)
-
-    # menu-bar icon opens the DeepDive Hub popover
-    tray = QSystemTrayIcon(_make_tray_icon(), app)
-    tray.setToolTip("DeepDive 深潜")
-    tray.setContextMenu(None)
     bridge.quit_requested.connect(app.quit)
 
-    def _tray_activated(reason: Any) -> None:
+    # Native NSStatusItem on macOS (QSystemTrayIcon does not reliably show a
+    # status item in an accessory/LSUIElement app). Fall back to Qt tray elsewhere.
+    tray = None
+    status_item = None
+    status_target = None
+    if sys.platform == "darwin":
         try:
-            R = QSystemTrayIcon.ActivationReason
-            if reason in (R.Trigger, R.Context, R.DoubleClick):
-                hub.toggle_from_tray(tray.geometry())
-        except Exception:
-            pass
+            import objc
+            from AppKit import NSImage, NSImageOnly, NSObject, NSStatusBar, NSVariableStatusItemLength
+            from Foundation import NSData
 
-    tray.activated.connect(_tray_activated)
-    tray.show()
+            class _HubTarget(NSObject):
+                def initWithHub_(self, h):
+                    self = objc.super(_HubTarget, self).init()
+                    if self is None:
+                        return None
+                    self._hub = h
+                    return self
+
+                def toggleHub_(self, sender):
+                    rect = None
+                    try:
+                        win = sender.window()
+                        fr = win.frame() if win is not None else None
+                        if fr is not None:
+                            rect = QRect(
+                                int(fr.origin.x),
+                                int(fr.origin.y),
+                                int(fr.size.width),
+                                int(fr.size.height),
+                            )
+                    except Exception:
+                        rect = None
+                    try:
+                        self._hub.toggle_from_tray(rect)
+                    except Exception:
+                        pass
+
+            # macOS 26 positions new status items in the hidden overflow section
+            # by default; set a visible preferred position unless the user has
+            # already saved one, and clear any persisted hidden flag.
+            # macOS 26: status items tracked as the generic "Item-0" identity can
+            # be permanently hidden (and require Menu Bar permission). Give our
+            # item a dedicated autosave name for a fresh tracking identity and
+            # set it to a visible preferred position on first run.
+            status_name = "DeepDive"
+            try:
+                from AppKit import NSUserDefaults
+
+                ud = NSUserDefaults.standardUserDefaults()
+                for vk in (
+                    f"NSStatusItem Visible {status_name}",
+                    f"NSStatusItem VisibleCC {status_name}",
+                ):
+                    ud.setBool_forKey_(True, vk)
+                for pk in (
+                    f"NSStatusItem Preferred Position {status_name}",
+                    f"NSStatusItem Preferred PositionCC {status_name}",
+                ):
+                    if ud.objectForKey_(pk) is None:
+                        ud.setDouble_forKey_(330.0, pk)
+                ud.synchronize()
+            except Exception:
+                pass
+            status_target = _HubTarget.alloc().initWithHub_(hub)
+            status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
+                NSVariableStatusItemLength
+            )
+            try:
+                status_item.setAutosaveName_(status_name)
+            except Exception:
+                pass
+            try:
+                status_item.setVisible_(True)
+            except Exception:
+                pass
+            btn = status_item.button()
+            if btn is not None:
+                png = _make_status_png()
+                data = NSData.dataWithBytes_length_(png, len(png))
+                img = NSImage.alloc().initWithData_(data)
+                if img is not None:
+                    img.setSize_((22.0, 22.0))
+                    img.setTemplate_(True)
+                    btn.setImage_(img)
+                    btn.setImagePosition_(NSImageOnly)
+                btn.setToolTip_("DeepDive 深潜")
+                btn.setTarget_(status_target)
+                btn.setAction_("toggleHub:")
+        except Exception:
+            log.exception("failed to create native status item; falling back to QSystemTrayIcon")
+            status_item = None
+
+    if status_item is None:
+        tray = QSystemTrayIcon(_make_tray_icon(), app)
+        tray.setToolTip("DeepDive 深潜")
+        tray.setContextMenu(None)
+
+        def _tray_activated(reason: Any) -> None:
+            try:
+                R = QSystemTrayIcon.ActivationReason
+                if reason in (R.Trigger, R.Context, R.DoubleClick):
+                    hub.toggle_from_tray(tray.geometry())
+            except Exception:
+                pass
+
+        tray.activated.connect(_tray_activated)
+        tray.show()
     try:
         bridge.show_toast("DeepDive 已启动 · 点击菜单栏 D 打开 Hub", 2600)
     except Exception:
         pass
 
     controller.start()
+    if os.environ.get("DEEPDIVE_SHOW_HUB") == "1":
+        QTimer.singleShot(700, lambda: hub.show_hub(None))
 
     cleaned = {"done": False}
 
@@ -2870,7 +2988,8 @@ def main() -> int:
         except Exception:
             pass
         try:
-            tray.hide()
+            if tray is not None:
+                tray.hide()
         except Exception:
             pass
         for w in (overlay, stop_button, confirm_bar, text_input, settings_window, control_bar, hub):

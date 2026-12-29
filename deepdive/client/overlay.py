@@ -1476,7 +1476,7 @@ class DeepDiveHub(QWidget):
     def _tile(self, text: str, *, checkable: bool = False) -> QPushButton:
         btn = QPushButton(text)
         btn.setObjectName("tile")
-        btn.setMinimumHeight(62)
+        btn.setMinimumHeight(46)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setFocusPolicy(Qt.NoFocus)
         btn.setCheckable(checkable)
@@ -1490,32 +1490,32 @@ class DeepDiveHub(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(6, 6, 6, 6)
         card = QFrame(self)
         card.setObjectName("card")
         try:
             shadow = QGraphicsDropShadowEffect(card)
-            shadow.setBlurRadius(36)
-            shadow.setOffset(0, 10)
-            shadow.setColor(QColor(0, 0, 0, 120))
+            shadow.setBlurRadius(40)
+            shadow.setOffset(0, 12)
+            shadow.setColor(QColor(0, 0, 0, 130))
             card.setGraphicsEffect(shadow)
         except Exception:
             pass
         root.addWidget(card)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 16, 16, 14)
-        lay.setSpacing(11)
+        lay.setContentsMargins(14, 14, 14, 12)
+        lay.setSpacing(10)
 
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(9)
         logo = QLabel("D")
         logo.setObjectName("logo")
-        logo.setFixedSize(38, 38)
+        logo.setFixedSize(30, 30)
         logo.setAlignment(Qt.AlignCenter)
         head.addWidget(logo)
         tv = QVBoxLayout()
-        tv.setSpacing(1)
-        title = QLabel("DeepDive Hub")
+        tv.setSpacing(0)
+        title = QLabel("DeepDive")
         title.setObjectName("title")
         subtitle = QLabel(f"桌面副驾驶 · v{__version__}")
         subtitle.setObjectName("subtitle")
@@ -1523,9 +1523,10 @@ class DeepDiveHub(QWidget):
         tv.addWidget(subtitle)
         head.addLayout(tv)
         head.addStretch(1)
-        self.status_label = QLabel("● 聆听中")
+        self.status_label = QLabel("● 聆听")
         self.status_label.setObjectName("status")
         self.status_label.setTextFormat(Qt.RichText)
+        self.status_label.setAlignment(Qt.AlignCenter)
         head.addWidget(self.status_label, 0, Qt.AlignVCenter)
         lay.addLayout(head)
 
@@ -1543,13 +1544,13 @@ class DeepDiveHub(QWidget):
         self.btn_voice = QPushButton("语音朗读 · 关")
         self.btn_voice.setObjectName("toggle")
         self.btn_voice.setCheckable(True)
-        self.btn_voice.setFixedHeight(34)
+        self.btn_voice.setFixedHeight(30)
         self.btn_voice.setCursor(Qt.PointingHandCursor)
         self.btn_voice.setFocusPolicy(Qt.NoFocus)
         self.btn_theme = QPushButton("浅色外观 · 关")
         self.btn_theme.setObjectName("toggle")
         self.btn_theme.setCheckable(True)
-        self.btn_theme.setFixedHeight(34)
+        self.btn_theme.setFixedHeight(30)
         self.btn_theme.setCursor(Qt.PointingHandCursor)
         self.btn_theme.setFocusPolicy(Qt.NoFocus)
         toggles.addWidget(self.btn_voice, 1)
@@ -1560,8 +1561,8 @@ class DeepDiveHub(QWidget):
         group = QFrame()
         group.setObjectName("group")
         gl = QHBoxLayout(group)
-        gl.setContentsMargins(6, 4, 6, 4)
-        gl.setSpacing(4)
+        gl.setContentsMargins(4, 3, 4, 3)
+        gl.setSpacing(2)
         self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止")
         self.btn_end = QPushButton("结束会话")
@@ -1569,15 +1570,15 @@ class DeepDiveHub(QWidget):
             b.setObjectName("groupbtn")
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
-            b.setFixedHeight(34)
+            b.setFixedHeight(30)
             gl.addWidget(b, 1)
         lay.addWidget(group)
 
         lay.addWidget(self._section("记忆与工具"))
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(4)
+        grid.setHorizontalSpacing(2)
+        grid.setVerticalSpacing(1)
         self.btn_mem_show = QPushButton("查看记忆")
         self.btn_mem_search = QPushButton("查找记忆…")
         self.btn_mem_clear = QPushButton("清除记忆")
@@ -1598,14 +1599,14 @@ class DeepDiveHub(QWidget):
         )
         for i, b in enumerate(buttons):
             b.setObjectName("row")
-            b.setFixedHeight(34)
+            b.setFixedHeight(30)
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
             grid.addWidget(b, i // 2, i % 2)
         self.btn_quit.setObjectName("rowQuit")
         lay.addLayout(grid)
 
-        hint = QLabel("⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除\n敏感操作会先确认 · 移动鼠标可随时接管")
+        hint = QLabel("⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除")
         hint.setObjectName("hint")
         hint.setAlignment(Qt.AlignCenter)
         lay.addWidget(hint)
@@ -1722,11 +1723,10 @@ class DeepDiveHub(QWidget):
         key = self._status_key(self._status_text)
         col = STATUS_COLORS.get(key, STATUS_COLORS["listening"]).name()
         short = self._status_text.strip()
-        for prefix in ("DeepDive ", "DeepDive"):
-            if short.startswith(prefix):
-                short = short[len(prefix):].strip()
-                break
-        short = short.replace("聆听中", "聆听").replace("DeepDive 聆听中", "聆听")[:14] or "就绪"
+        short = short.split("(")[0].split("（")[0].split("·")[0].strip()
+        if short.startswith("DeepDive"):
+            short = short[len("DeepDive"):].strip()
+        short = short.replace("聆听中", "聆听")[:10] or "就绪"
         self.status_label.setText(f'<span style="color:{col}">●</span> {short}')
         self._refresh_awake()
 
@@ -1774,55 +1774,53 @@ class DeepDiveHub(QWidget):
     def _apply_theme(self) -> None:
         if _is_light():
             self.setStyleSheet(
-                "QFrame#card { background: rgba(248,249,252,248); border: 1px solid rgba(30,36,50,36); border-radius: 18px; }"
-                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 12px; font-size: 20px; font-weight: 700; }"
-                "QLabel#title { font-size: 16px; font-weight: 600; color: #1a1c24; background: transparent; }"
-                "QLabel#subtitle { font-size: 11px; color: #5f667d; background: transparent; }"
-                "QLabel#status { font-size: 12px; font-weight: 600; color: #1a1c24; background: transparent; }"
-                "QLabel#section { font-size: 11px; font-weight: 600; color: #5f667d; padding-left: 4px; background: transparent; }"
-                "QLabel#hint { font-size: 11px; color: #6a7188; background: transparent; }"
-                "QPushButton { outline: none; border: none; color: #1a1c24; }"
-                "QPushButton#tile { background: #ffffff; border: 1px solid #d5dbe8; border-radius: 12px; padding: 8px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#tile:hover { background: #eaf1ff; border-color: #9fbdff; }"
-                "QPushButton#tile:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
-                "QPushButton#tile:pressed { background: #dfe9ff; }"
-                "QPushButton#toggle { background: #f0f3fa; border: 1px solid #d5dbe8; border-radius: 14px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#toggle:hover { background: #e8eeff; }"
-                "QPushButton#toggle:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
-                "QFrame#group { background: #f0f3fa; border: 1px solid #dde3ef; border-radius: 12px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#groupbtn:hover { background: #e1e9fb; }"
-                "QPushButton#groupbtn:disabled { color: #a6adc0; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; }"
-                "QPushButton#row:hover { background: #e8eefb; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; color: #d43c32; }"
-                "QPushButton#rowQuit:hover { background: #fde9e7; }"
+                "QFrame#card { background: rgba(248,249,252,250); border: 1px solid rgba(30,36,50,30); border-radius: 18px; }"
+                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 8px; font-size: 15px; font-weight: 700; }"
+                "QLabel#title { font-size: 15px; font-weight: 600; color: #1c1e26; background: transparent; }"
+                "QLabel#subtitle { font-size: 10px; color: #7a8196; background: transparent; }"
+                "QLabel#status { font-size: 11px; font-weight: 500; color: #333746; background: rgba(20,26,40,14); border-radius: 10px; padding: 4px 10px; }"
+                "QLabel#section { font-size: 10px; font-weight: 600; color: #868da2; padding-left: 2px; background: transparent; }"
+                "QLabel#hint { font-size: 10px; color: #8a90a3; background: transparent; }"
+                "QPushButton { outline: none; border: none; color: #1c1e26; }"
+                "QPushButton#tile { background: rgba(20,26,40,8); border: 1px solid rgba(20,26,40,20); border-radius: 10px; padding: 4px 6px; font-size: 12px; font-weight: 500; }"
+                "QPushButton#tile:hover { background: rgba(58,124,255,24); border-color: rgba(58,124,255,80); }"
+                "QPushButton#tile:checked { background: rgba(58,124,255,34); border-color: rgba(58,124,255,120); color: #1f5fd6; }"
+                "QPushButton#toggle { background: transparent; border: 1px solid rgba(20,26,40,24); border-radius: 10px; padding: 4px 10px; font-size: 11px; font-weight: 500; color: #5b6276; }"
+                "QPushButton#toggle:hover { background: rgba(20,26,40,10); color: #1c1e26; }"
+                "QPushButton#toggle:checked { background: rgba(58,124,255,30); border-color: rgba(58,124,255,110); color: #1f5fd6; }"
+                "QFrame#group { background: rgba(20,26,40,8); border: 1px solid rgba(20,26,40,16); border-radius: 11px; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 500; color: #363b4a; }"
+                "QPushButton#groupbtn:hover { background: rgba(20,26,40,14); color: #11131a; }"
+                "QPushButton#groupbtn:disabled { color: #b3b8c7; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #2b2f3c; }"
+                "QPushButton#row:hover { background: rgba(20,26,40,14); color: #11131a; }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #d2453b; }"
+                "QPushButton#rowQuit:hover { background: rgba(210,69,59,26); }"
             )
         else:
             self.setStyleSheet(
-                "QFrame#card { background: rgba(22,24,32,244); border: 1px solid rgba(255,255,255,28); border-radius: 18px; }"
-                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 12px; font-size: 20px; font-weight: 700; }"
-                "QLabel#title { font-size: 16px; font-weight: 600; color: #eef0f6; background: transparent; }"
-                "QLabel#subtitle { font-size: 11px; color: #9aa0b4; background: transparent; }"
-                "QLabel#status { font-size: 12px; font-weight: 600; color: #eef0f6; background: transparent; }"
-                "QLabel#section { font-size: 11px; font-weight: 600; color: #8a91a8; padding-left: 4px; background: transparent; }"
-                "QLabel#hint { font-size: 11px; color: #7e859c; background: transparent; }"
-                "QPushButton { outline: none; border: none; color: #eef0f6; }"
-                "QPushButton#tile { background: rgba(35,38,52,235); border: 1px solid rgba(255,255,255,22); border-radius: 12px; padding: 8px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#tile:hover { background: rgba(52,60,88,245); border-color: rgba(110,150,255,150); }"
-                "QPushButton#tile:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
-                "QPushButton#tile:pressed { background: rgba(40,46,68,245); }"
-                "QPushButton#toggle { background: rgba(35,38,52,235); border: 1px solid rgba(255,255,255,22); border-radius: 14px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#toggle:hover { background: rgba(52,60,88,245); }"
-                "QPushButton#toggle:checked { background: #3a7cff; color: #ffffff; border-color: #3a7cff; }"
-                "QFrame#group { background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,18); border-radius: 12px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#groupbtn:hover { background: rgba(255,255,255,22); }"
-                "QPushButton#groupbtn:disabled { color: #5c6379; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; }"
-                "QPushButton#row:hover { background: rgba(255,255,255,20); }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 6px 10px; border-radius: 9px; font-size: 12px; color: #ff6b5e; }"
-                "QPushButton#rowQuit:hover { background: rgba(255,90,80,36); }"
+                "QFrame#card { background: rgba(27,28,33,250); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }"
+                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 8px; font-size: 15px; font-weight: 700; }"
+                "QLabel#title { font-size: 15px; font-weight: 600; color: #f1f2f6; background: transparent; }"
+                "QLabel#subtitle { font-size: 10px; color: #868c9c; background: transparent; }"
+                "QLabel#status { font-size: 11px; font-weight: 500; color: #d3d6df; background: rgba(255,255,255,12); border-radius: 10px; padding: 4px 10px; }"
+                "QLabel#section { font-size: 10px; font-weight: 600; color: #7c8190; padding-left: 2px; background: transparent; }"
+                "QLabel#hint { font-size: 10px; color: #6c7080; background: transparent; }"
+                "QPushButton { outline: none; border: none; color: #dfe2ea; }"
+                "QPushButton#tile { background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,18); border-radius: 10px; padding: 4px 6px; font-size: 12px; font-weight: 500; color: #dfe2ea; }"
+                "QPushButton#tile:hover { background: rgba(255,255,255,16); border-color: rgba(255,255,255,30); color: #ffffff; }"
+                "QPushButton#tile:checked { background: rgba(58,124,255,40); border-color: rgba(110,160,255,140); color: #dbe8ff; }"
+                "QPushButton#toggle { background: transparent; border: 1px solid rgba(255,255,255,20); border-radius: 10px; padding: 4px 10px; font-size: 11px; font-weight: 500; color: #a9afbd; }"
+                "QPushButton#toggle:hover { background: rgba(255,255,255,10); color: #eef0f5; }"
+                "QPushButton#toggle:checked { background: rgba(58,124,255,34); border-color: rgba(110,160,255,130); color: #cfe0ff; }"
+                "QFrame#group { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,12); border-radius: 11px; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 500; color: #c5c9d4; }"
+                "QPushButton#groupbtn:hover { background: rgba(255,255,255,14); color: #ffffff; }"
+                "QPushButton#groupbtn:disabled { color: #505664; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #d5d8e1; }"
+                "QPushButton#row:hover { background: rgba(255,255,255,12); color: #ffffff; }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #e56b63; }"
+                "QPushButton#rowQuit:hover { background: rgba(255,90,80,24); }"
             )
         self._paint_status()
 
