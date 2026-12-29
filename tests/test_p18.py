@@ -38,8 +38,9 @@ def test_build_app_script_creates_valid_bundle(tmp_path):
         icon = app / "Contents" / "Resources" / "AppIcon.icns"
         assert icon.is_file() and icon.stat().st_size > 1000
     text = exe.read_text(encoding="utf-8")
-    assert "scripts/start.sh" in text
-    assert str(ROOT) in text or "../../../.." in text
+    assert "scripts/app_entry.py" in text
+    assert str(ROOT) in text  # absolute checkout path embedded at build time
+    assert "exec " in text  # exec replaces bash so LaunchServices owns a real NSApplication
     # Launcher must be valid shell syntax.
     r2 = subprocess.run(["/bin/bash", "-n", str(exe)], capture_output=True, text=True, timeout=10)
     assert r2.returncode == 0, r2.stderr

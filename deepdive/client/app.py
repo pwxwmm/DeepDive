@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -538,8 +539,11 @@ class DeepDiveController:
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
-        self.hotkeys.start()
-        self.mouse_monitor.start()
+        # Start pynput listeners only after NSApplication finishes launching.
+        # pynput's Carbon keyboard-layout query (TISGetInputSourceProperty) is
+        # not thread-safe against AppKit's first-launch menu-bar setup; running
+        # it concurrently can abort with SIGABRT when launched from Finder.
+        QTimer.singleShot(300, self._start_input_listeners)
         self.bridge.stop_requested.connect(lambda: self.event_q.put(("escape", None)))
         self.bridge.confirm_requested.connect(lambda: self.event_q.put(("confirm_button", None)))
         self.bridge.cancel_requested.connect(lambda: self.event_q.put(("reject", None)))
@@ -557,6 +561,15 @@ class DeepDiveController:
         if hasattr(self.bridge, "settings_changed"):
             self.bridge.settings_changed.connect(lambda d: self.event_q.put(("settings", dict(d))))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
+
+    def _start_input_listeners(self) -> None:
+        if self._worker_stop.is_set():
+            return
+        for name, fn in (("hotkeys", self.hotkeys.start), ("mouse", self.mouse_monitor.start)):
+            try:
+                fn()
+            except Exception:
+                log.exception("failed to start %s listener", name)
 
     def stop(self) -> None:
         self._worker_stop.set()
@@ -2855,6 +2868,12 @@ def main() -> int:
             except Exception:
                 pass
         release_instance_lock(lock_handle)
+        gw_pid = os.environ.get("DEEPDIVE_GATEWAY_PID", "")
+        if gw_pid.isdigit():
+            try:
+                os.kill(int(gw_pid), signal.SIGTERM)
+            except Exception:
+                pass
 
     app.aboutToQuit.connect(_cleanup)
     rc = app.exec()

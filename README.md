@@ -281,7 +281,7 @@ deepdive/
 open dist/DeepDive.app            # 启动本地网关 + 客户端（LSUIElement，无 Dock 图标）
 ```
 
-`.app` 使用固定 bundle id `com.deepdive.client` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。构建脚本会从 `deepdive/__init__.py` 自动同步版本号，并用 Pillow + `iconutil` 生成 `AppIcon.icns` 应用图标（缺少工具时自动跳过）；`LSApplicationCategoryType` 标记为效率类应用。当前 `.app` 包装本地 checkout 与 `.venv`，移动仓库后需重新运行 `build_app.sh`；独立分发仍需 PyInstaller/py2app 冻结构建。
+`.app` 使用固定 bundle id `com.deepdive.client` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。构建脚本会从 `deepdive/__init__.py` 自动同步版本号，并用 Pillow + `iconutil` 生成 `AppIcon.icns` 应用图标（缺少工具时自动跳过）；`LSApplicationCategoryType` 标记为效率类应用。启动器写入仓库绝对路径后会 `exec` 进入 Python（由 `scripts/app_entry.py` 拉起/复用本地网关并在同一进程运行 Qt/NSApplication），Finder 双击、重复点击都不会再出现“没有响应”，也可以把 `.app` 拖到「应用程序」目录；pynput 监听器延迟到 NSApplication 启动完成后才启动，避免首次启动的 Carbon/AppKit 线程竞态。当前 `.app` 仍包装本地 checkout 与 `.venv`，移动仓库后需重新运行 `build_app.sh`；独立分发仍需 PyInstaller/py2app 冻结构建。
 
 ## 已知限制 / 路线图
 

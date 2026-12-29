@@ -37,15 +37,17 @@ PLIST
 
 cat > "$APP/Contents/MacOS/DeepDive" <<EOF
 #!/bin/bash
-# DeepDive launcher: starts local CPU gateway + macOS client from the project checkout.
+# DeepDive launcher: exec into Python so LaunchServices sees a real NSApplication
+# (a lingering bash parent would make Finder report "not responding" on reopen).
 set -euo pipefail
-ROOT="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")/../../../.." 2>/dev/null && pwd || true)"
-if [ ! -x "\$ROOT/scripts/start.sh" ]; then
-  ROOT="$ROOT"
+ROOT="$ROOT"
+PY="\$ROOT/.venv/bin/python"
+if [ ! -x "\$PY" ]; then
+  PY="\$(command -v python3)"
 fi
-exec "\$ROOT/scripts/start.sh" "\$@"
+exec "\$PY" "\$ROOT/scripts/app_entry.py" "\$@"
 EOF
-chmod +x "$APP/Contents/MacOS/DeepDive" "$ROOT/scripts/start.sh" 2>/dev/null || true
+chmod +x "$APP/Contents/MacOS/DeepDive" "$ROOT/scripts/start.sh" "$ROOT/scripts/run_gateway.sh" "$ROOT/scripts/app_entry.py" 2>/dev/null || true
 
 # Optional app icon: render a crisp .icns with Pillow + iconutil (skipped if unavailable).
 ICONSET="$APP/Contents/Resources/AppIcon.iconset"
