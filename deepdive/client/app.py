@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +158,12 @@ def is_clear_command(text: str) -> bool:
 
 MEMORY_RESET_WORDS = ("清除记忆", "清空记忆", "忘记之前", "清除上下文", "重置上下文", "清空上下文", "忘记这些", "清除历史")
 MEMORY_SHOW_WORDS = ("查看记忆", "看看记忆", "最近做了什么", "最近任务", "显示记忆")
+MEMORY_SEARCH_RE = re.compile(
+    r"^(?:请|帮我|麻烦)?\s*"
+    r"(查找记忆|搜索记忆|查记忆|搜记忆|查找历史|搜索历史|翻一下记忆|翻记忆|记忆搜索|记忆里找)"
+    r"\s*[：:，,]?\s*(.*)$"
+)
+_CN_COUNTS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
 
 def is_memory_reset_command(text: str) -> bool:
@@ -167,6 +174,52 @@ def is_memory_show_command(text: str) -> bool:
     return _squash(text) in MEMORY_SHOW_WORDS
 
 
+def parse_memory_search_command(text: str) -> dict[str, Any] | None:
+    """Parse '查找记忆 [关键词] [今天/昨天/最近N天/本周...]' -> query + time window."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    m = MEMORY_SEARCH_RE.match(t)
+    if not m:
+        return None
+    rest = re.sub(r"^(?:关于|有关|里面的|里面关于|里面|里)\s*", "", m.group(2).strip())
+    now = time.time()
+    lt = time.localtime(now)
+    today0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    since: float | None = None
+    until: float | None = None
+
+    def take(pattern: str) -> re.Match[str] | None:
+        nonlocal rest
+        mm = re.search(pattern, rest)
+        if mm:
+            rest = (rest[: mm.start()] + " " + rest[mm.end() :]).strip()
+        return mm
+
+    if take(r"今天|今日"):
+        since = today0
+    elif take(r"昨天|昨日"):
+        since, until = today0 - 86400.0, today0
+    elif take(r"前天"):
+        since, until = today0 - 2 * 86400.0, today0 - 86400.0
+    elif take(r"本周|这周|这个星期|这星期"):
+        since = today0 - int(lt.tm_wday) * 86400.0
+    else:
+        mm = take(r"最近\s*(\d+|[一二两三四五六七八九十]+)\s*天")
+        if mm:
+            raw = mm.group(1)
+            days = int(raw) if raw.isdigit() else _CN_COUNTS.get(raw, 3)
+            since = now - max(1, days) * 86400.0
+        elif take(r"最近\s*(?:一周|一星期|7天|七天)"):
+            since = now - 7 * 86400.0
+        elif take(r"最近|近期"):
+            since = now - 7 * 86400.0
+    rest = re.sub(r"^(?:关于|有关|的|里面|里|一下)\s*", "", rest)
+    rest = re.sub(r"\s*(?:的记忆|记忆|的事|记录|相关内容|相关)$", "", rest)
+    query = rest.strip(" ：:，,。.!！?？")
+    return {"query": query, "since": since, "until": until}
+
+
 SLEEP_COMMANDS = ("休眠", "睡眠", "关闭麦克风", "静音", "暂停聆听")
 WAKE_COMMANDS = ("唤醒", "打开麦克风", "开始聆听", "取消静音", "开始监听")
 DIAGNOSE_COMMANDS = ("诊断", "自检", "系统状态", "健康检查", "状态如何")
@@ -174,6 +227,7 @@ HELP_COMMANDS = ("帮助", "help", "使用说明", "指令帮助", "有什么功
 VOICEPRINT_RESET_WORDS = ("重置声纹", "清除声纹", "重新校准声纹", "删除声纹")
 VOICE_REPLY_ON_WORDS = ("开启语音回复", "打开语音回复", "开启朗读", "打开朗读")
 VOICE_REPLY_OFF_WORDS = ("关闭语音回复", "关闭朗读", "停止朗读")
+USAGE_COMMANDS = ("用量", "查看用量", "使用统计", "用量统计", "今天用了多少", "查看统计", "今日用量")
 
 
 def is_sleep_command(text: str) -> bool:
@@ -203,6 +257,95 @@ def voice_reply_command(text: str) -> bool | None:
     if s in VOICE_REPLY_OFF_WORDS:
         return False
     return None
+
+
+def is_usage_command(text: str) -> bool:
+    return _squash(text) in USAGE_COMMANDS
+
+
+def build_usage_card(events: list[Any], since_ts: float) -> str:
+    """Summarize local telemetry since since_ts (no instruction text/screenshots)."""
+    today: list[dict[str, Any]] = []
+    for e in events or []:
+        if not isinstance(e, dict):
+            continue
+        try:
+            if float(e.get("ts") or 0.0) >= since_ts:
+                today.append(e)
+        except Exception:
+            continue
+    tasks = [e for e in today if e.get("event") == "task"]
+    steps = [e for e in today if e.get("event") == "step"]
+    if not tasks and not steps:
+        return "今天还没有任务记录\n仅统计本地遥测（不含指令正文/截图/音频）"
+    reqs = 0
+    for e in tasks:
+        try:
+            reqs += int(e.get("requests") or 0)
+        except Exception:
+            pass
+    if reqs <= 0:
+        reqs = len(steps)
+    up_bytes = 0.0
+    for e in tasks:
+        try:
+            up_bytes += float(e.get("upload_bytes") or 0.0)
+        except Exception:
+            pass
+    if up_bytes <= 0:
+        for e in steps:
+            try:
+                up_bytes += float(e.get("frame_bytes") or 0.0) * 1.34
+            except Exception:
+                pass
+    plans = sorted(float(e.get("plan_ms") or 0.0) for e in steps)
+    parts = [f"今日任务 {len(tasks)} · 步骤 {len(steps)} · 模型请求 {reqs}", f"上传约 {up_bytes / 1048576.0:.2f} MB"]
+    if plans:
+        parts[-1] += f" · 规划 p50 {plans[len(plans) // 2]:.0f}ms"
+    lines = [" · ".join(parts)]
+    outcomes = Counter(str(e.get("outcome") or "?") for e in tasks)
+    if outcomes:
+        lines.append("结果：" + " · ".join(f"{k} {v}" for k, v in outcomes.most_common(4)))
+    lines.append("仅统计本地遥测（不含指令正文/截图/音频）")
+    return "\n".join(lines)
+
+
+def screen_capture_ok() -> bool | None:
+    """Return Screen Recording permission state, or None when the API is unavailable."""
+    try:
+        from Quartz import CGPreflightScreenCaptureAccess
+
+        return bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        return None
+
+
+def build_permission_guide(ax_ok: bool, screen_ok: bool | None) -> tuple[str, str] | None:
+    """Step-by-step first-run permission guide; None when nothing is missing."""
+    missing: list[str] = []
+    if not ax_ok:
+        missing.append("辅助功能")
+    if screen_ok is False:
+        missing.append("屏幕录制")
+    if not missing:
+        return None
+    lines = [
+        f"1. 辅助功能 {'✓' if ax_ok else '✗'} — 开启「辅助功能」中的终端 / Python（控件树、快捷键、键鼠控制）",
+        f"2. 屏幕录制 {'✓' if screen_ok is not False else '✗'} — 开启「屏幕录制」（看屏截图必需）",
+        "3. 麦克风 — 首次说话时系统会弹窗授权；未授权可用 ⌥T 文字输入",
+        "路径：系统设置 → 隐私与安全性。授权后请重启 DeepDive。",
+        "随时可在托盘「自检 / 状态」查看权限状态。",
+    ]
+    return "DeepDive 需要系统授权", "\n".join(lines)
+
+
+def build_welcome_card() -> str:
+    return (
+        "圈选讲解：按 ⌥D 画圈 → 说话或 ⌥T 输入「讲解这个按钮」\n"
+        "直接说话或按 ⌥T 输入指令；说「停」打断，「不对…」纠偏，「然后…」排队\n"
+        "命令：查看记忆 · 查找记忆 <关键词/昨天/最近3天> · 清除记忆 · 自检 · 帮助\n"
+        "敏感操作会先弹确认；执行中移动鼠标可随时接管。"
+    )
 
 
 def detect_call_app() -> bool:
@@ -460,30 +603,50 @@ class DeepDiveController:
         # model / permission hints
         if not self.audio.engine.ready:
             self.bridge.set_status("缺少端侧语音模型：运行 scripts/download_models.py")
-        missing: list[str] = []
-        if not is_trusted():
-            missing.append("辅助功能（Accessibility）")
-            log.warning("Accessibility permission not granted: AX tree + global hotkeys + input control may be limited")
+        ax_ok = False
         try:
-            from Quartz import CGPreflightScreenCaptureAccess
-
-            if not CGPreflightScreenCaptureAccess():
-                missing.append("屏幕录制")
+            ax_ok = bool(is_trusted())
         except Exception:
-            pass
-        if missing:
+            ax_ok = False
+        if not ax_ok:
+            log.warning("Accessibility permission not granted: AX tree + global hotkeys + input control may be limited")
+        screen_ok = screen_capture_ok()
+        guide = build_permission_guide(ax_ok, screen_ok)
+        if guide is not None:
+            title, text = guide
             self.bridge.show_callout(
                 {
-                    "x": 520,
-                    "y": 360,
-                    "title": "DeepDive 需要系统授权",
-                    "text": "请在「系统设置 → 隐私与安全性」中给终端 / Python 开启："
-                    + "、".join(missing)
-                    + "。授权后请重启 DeepDive；未授权时对应能力会降级或不可用。",
+                    "x": 480,
+                    "y": 280,
+                    "title": title,
+                    "text": text[:480],
                     "circle": False,
-                    "duration_ms": 20000,
+                    "duration_ms": 22000,
                 }
             )
+        elif self._mark_first_run_welcome():
+            self.bridge.show_callout(
+                {
+                    "x": 480,
+                    "y": 300,
+                    "title": f"DeepDive 已就绪 · v{__version__}",
+                    "text": build_welcome_card()[:480],
+                    "circle": False,
+                    "duration_ms": 16000,
+                }
+            )
+
+    def _mark_first_run_welcome(self) -> bool:
+        """Return True exactly once per data dir (first successful startup)."""
+        marker = CONFIG.data_dir / ".onboarded"
+        try:
+            if marker.exists():
+                return False
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"v{__version__}\n", encoding="utf-8")
+            return True
+        except Exception:
+            return False
 
     # -- executor callbacks ------------------------------------------------
     def _on_callout(self, data: dict[str, Any]) -> None:
@@ -575,7 +738,7 @@ class DeepDiveController:
             f"圈选讲解：{pen} 画红圈 → 说话或 {text_key} 输入「讲解这个按钮」\n"
             f"语音/文字：直接说话或 {text_key} 输入；说「停」打断，「不对…」纠偏，「然后…」排队\n"
             f"会话：{sleep} 休眠/唤醒 · Esc 清除/停止 · 0.6 秒内双击 Esc 休眠\n"
-            "命令：查看记忆 · 清除记忆 · 重置声纹 · 开启/关闭语音回复 · 休眠 · 自检 · 帮助\n"
+            "命令：查看记忆 · 查找记忆 <关键词/昨天/最近3天> · 清除记忆 · 用量 · 重置声纹 · 语音回复 · 休眠 · 自检 · 帮助\n"
             "安全：敏感操作先确认；执行中移动鼠标或点击可接管；拖动/点击可配置速度"
         )
         self.bridge.show_callout(
@@ -602,13 +765,8 @@ class DeepDiveController:
             ax_ok = bool(is_trusted())
         except Exception:
             ax_ok = False
-        screen_txt = "?"
-        try:
-            from Quartz import CGPreflightScreenCaptureAccess
-
-            screen_txt = "✓" if CGPreflightScreenCaptureAccess() else "✗"
-        except Exception:
-            pass
+        screen_ok = screen_capture_ok()
+        screen_txt = "?" if screen_ok is None else ("✓" if screen_ok else "✗")
         lines.append(f"权限: 辅助功能 {'✓' if ax_ok else '✗'} · 屏幕录制 {screen_txt}")
         eng = getattr(self.audio, "engine", None)
         audio_ok = bool(getattr(eng, "ready", False))
@@ -984,6 +1142,66 @@ class DeepDiveController:
                 }
             )
             self.bridge.set_status("已显示近期记忆")
+            return
+        mem_query = parse_memory_search_command(text)
+        if mem_query is not None:
+            results: list[str] = []
+            if CONFIG.memory_enabled:
+                search_fn = getattr(self.memory, "search", None)
+                if search_fn is not None:
+                    try:
+                        results = list(
+                            search_fn(
+                                mem_query["query"],
+                                limit=8,
+                                since=mem_query["since"],
+                                until=mem_query["until"],
+                            )
+                        )
+                    except Exception:
+                        results = []
+            keyword = str(mem_query.get("query") or "")
+            title = f"记忆搜索：{keyword}" if keyword else "记忆搜索"
+            card = "\n".join(results) if results else "没有找到匹配的记忆"
+            self.bridge.show_callout(
+                {
+                    "x": 480,
+                    "y": 320,
+                    "title": title[:40],
+                    "text": card[:480],
+                    "circle": False,
+                    "duration_ms": 14000,
+                }
+            )
+            self.bridge.set_status(f"找到 {len(results)} 条记忆" if results else "没有找到匹配的记忆")
+            return
+        if is_usage_command(text):
+            events: list[Any] = []
+            recent_fn = getattr(self.telemetry, "recent", None)
+            if recent_fn is not None:
+                try:
+                    events = list(recent_fn(2000))
+                except Exception:
+                    events = []
+            if not events:
+                raw_events = getattr(self.telemetry, "events", None)
+                if isinstance(raw_events, list):
+                    events = list(raw_events)
+            now = time.time()
+            lt = time.localtime(now)
+            today0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+            card = build_usage_card(events, today0)
+            self.bridge.show_callout(
+                {
+                    "x": 480,
+                    "y": 320,
+                    "title": "今日用量",
+                    "text": card[:400],
+                    "circle": False,
+                    "duration_ms": 14000,
+                }
+            )
+            self.bridge.set_status("已显示今日用量")
             return
         if is_diagnose_command(text):
             self._handle_diagnose()

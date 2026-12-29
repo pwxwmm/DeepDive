@@ -65,6 +65,20 @@ class MemoryStore:
             except Exception:
                 pass
 
+    @staticmethod
+    def _format_rows(rows: list[tuple], *, with_date: bool = False) -> list[str]:
+        out: list[str] = []
+        for ts, user_text, app, window, summary in rows:
+            fmt = "%m-%d %H:%M" if with_date else "%H:%M"
+            stamp = time.strftime(fmt, time.localtime(float(ts or 0)))
+            app_part = app or window or "?"
+            outcome = (summary or "").strip().replace("\n", " ")[:90]
+            entry = f"{stamp} [{app_part}] {user_text}"
+            if outcome:
+                entry += f" → {outcome}"
+            out.append(entry[:220])
+        return out
+
     def recent(self, limit: int = 5, max_age_s: float = 3600.0) -> list[str]:
         """Return compact recent-task strings, oldest -> newest."""
         if self._conn is None or not CONFIG.memory_enabled:
@@ -79,16 +93,53 @@ class MemoryStore:
                 rows = cur.fetchall()
             except Exception:
                 return []
-        out: list[str] = []
-        for ts, user_text, app, window, summary in reversed(rows):
-            stamp = time.strftime("%H:%M", time.localtime(float(ts or 0)))
-            app_part = app or window or "?"
-            outcome = (summary or "").strip().replace("\n", " ")[:90]
-            entry = f"{stamp} [{app_part}] {user_text}"
-            if outcome:
-                entry += f" → {outcome}"
-            out.append(entry[:220])
-        return out
+        return self._format_rows(list(reversed(rows)))
+
+    def search(
+        self,
+        query: str = "",
+        *,
+        limit: int = 10,
+        since: float | None = None,
+        until: float | None = None,
+    ) -> list[str]:
+        """Deep recall: keyword + optional time window, newest -> oldest.
+
+        Always bounded by the configured retention window (memory_days). LIKE
+        wildcards in the user keyword are escaped so '%' / '_' match literally.
+        """
+        if self._conn is None or not CONFIG.memory_enabled:
+            return []
+        now = time.time()
+        retention_cut = now - max(0.1, float(CONFIG.memory_days)) * 86400.0
+        lower = retention_cut if since is None else max(retention_cut, float(since))
+        clauses = ["ts >= ?"]
+        params: list[object] = [lower]
+        if until is not None:
+            clauses.append("ts <= ?")
+            params.append(float(until))
+        kw = (query or "").strip()
+        if kw:
+            escaped = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped}%"
+            clauses.append(
+                "(user_text LIKE ? ESCAPE '\\' OR window LIKE ? ESCAPE '\\' "
+                "OR app LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like, like, like])
+        sql = (
+            "SELECT ts, user_text, app, window, summary FROM events WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY id DESC LIMIT ?"
+        )
+        params.append(int(max(1, limit)))
+        with self._lock:
+            try:
+                cur = self._conn.execute(sql, params)
+                rows = cur.fetchall()
+            except Exception:
+                return []
+        return self._format_rows(rows, with_date=True)
 
     def close(self) -> None:
         with self._lock:

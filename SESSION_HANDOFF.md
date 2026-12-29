@@ -2,7 +2,7 @@
 
 > 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
 > 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
-> 当前 HEAD：`a5b4c90` · 自动化测试：**135 passed, 1 warning**
+> 当前 HEAD：见 `git log -1` · 自动化测试：**142 passed, 1 warning**
 
 ---
 
@@ -30,7 +30,7 @@
 # 1) 基准测试（离线、屏蔽真实 API）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
-# 期望：135 passed, 1 warning (StarletteDeprecationWarning)
+# 期望：142 passed, 1 warning (StarletteDeprecationWarning)
 
 # 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
 ./scripts/start.sh
@@ -108,7 +108,7 @@ deepdive/
 - 声纹仅在对模型确认 `addressed=true` 且非会议/非朗读时更新；前两条真实命令自动校准并 Toast「主人声纹已自动校准」
 - 朗读回复时自动静音麦克风输入；支持命令/托盘运行时开关语音回复
 - 稳定半句低风险提前首步：仅已校准主人（或显式关闭声纹）连续两次「打开已知应用」→ 提前 `open_app`；纠偏/改口立即恢复原应用；接受后 `early_opened` 传给规划模型避免重复打开
-- 会话命令：休眠/唤醒、清除、查看/清除记忆、重置声纹、开启/关闭语音回复、诊断、帮助
+- 会话命令：休眠/唤醒、清除、查看/清除记忆、查找记忆（关键词/昨天/最近N天/本周）、今日用量、重置声纹、开启/关闭语音回复、诊断、帮助
 - 流式字幕状态胶囊；说「停」语音打断（含半句）；「不对…」实时纠偏（立即取消旧修订并重规划，不等待旧请求）；「然后…」任务排队
 - 文本输入条 `⌥T`（Enter 发送/Esc 取消）；圈选 `⌥D` **不自动开麦**；`⌥S` 休眠/唤醒；0.6s 内双击 Esc 休眠
 - 快捷键可通过 `.env` 自定义：`DEEPDIVE_HOTKEY_PEN / _SLEEP / _TEXT`（如 `ctrl+shift+p`、`f6`，无效回退默认并提示）
@@ -159,11 +159,11 @@ deepdive/
 其它：`DEEPDIVE_CLIENT_ONLY=1`（start.sh 在客户端进程设置，客户端不拿 API key）；`DEEPDIVE_HF_MIRROR=https://hf-mirror.com`
 
 运行期数据（默认 `~/.deepdive/`，可用 `DEEPDIVE_DATA_DIR` 覆盖）：
-`owner_voiceprint.npy`（声纹）、`memory.db`（情景记忆）、`metrics.jsonl(.1)`（遥测）、`planner_caps.json`（模型能力缓存）、`client.lock`（单实例锁）
+`owner_voiceprint.npy`（声纹）、`memory.db`（情景记忆）、`metrics.jsonl(.1)`（遥测）、`planner_caps.json`（模型能力缓存）、`client.lock`（单实例锁）、`.onboarded`（首次欢迎卡标记）
 
 ---
 
-## 5. 测试体系（135 项）
+## 5. 测试体系（142 项）
 
 - `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
 - `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
@@ -189,6 +189,9 @@ deepdive/
 - `tests/test_p20.py`：Windows 后端纯函数
 - `tests/test_p21.py`：连续流隐私门控、隐私窗口不启动流、HTTP 取消
 - `tests/test_p22.py`：暂停状态与控制条同步
+- `tests/test_p23.py`：情景记忆按关键词/时间段深度回溯（`查找记忆` 命令、LIKE 转义、保留期、禁用、不调用模型）
+- `tests/test_p24.py`：首次权限分步引导、一次性欢迎卡片（`.onboarded` 标记）
+- `tests/test_p25.py`：今日用量卡片（`用量` 命令、遥测汇总与估算回退）
 
 测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
 
@@ -202,7 +205,8 @@ deepdive/
 4. **`.app`**：`build_app.sh` 生成的是包装本地 checkout + `.venv` 的 launcher bundle（固定 bundle id），移动仓库需重建；独立分发级冻结打包（PyInstaller/py2app）未做。
 5. **未与 ChatGPT Skydive 同机定量对比**；模型实际表现依赖 DeepSeek-V4.1-Flash 的视觉定位能力和提示词。
 6. **无图形化设置面板/主题切换**：配置仍走 `.env` + 命令 + 托盘菜单；无独立会话历史 UI。
-7. **未做**：记忆缩略图、按时间/关键词深度回溯、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
+7. **未做**：记忆截图缩略图、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
+8. **已于本轮补齐**：连续流隐私门控在 `latest()/changed_frames()` 读取时立即生效（修掉时序 flake）；情景记忆 `查找记忆 <关键词/昨天/最近3天/本周>`（SQLite 关键词+时间窗搜索、LIKE 转义、受 `memory_days` 约束、不调用模型）；`用量` 今日遥测汇卡片；启动权限分步引导 + 一次性欢迎卡片。
 
 ---
 

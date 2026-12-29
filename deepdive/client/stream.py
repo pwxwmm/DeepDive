@@ -87,7 +87,27 @@ class ScreenStream:
             self._skipped = 0
 
     # -- queries -----------------------------------------------------------
+    def _allowed(self) -> bool:
+        if self._allow_fn is None:
+            return True
+        try:
+            return bool(self._allow_fn())
+        except Exception:
+            return False
+
+    def _clear_frames_locked(self) -> None:
+        self._latest = None
+        self._changes.clear()
+        self._last_sig = None
+
     def latest(self, max_age_s: float | None = None) -> dict[str, Any] | None:
+        # Privacy gate is enforced at read time too: a frame captured before the
+        # foreground switched to a private window must never be returned, even
+        # if the background loop has not woken up yet.
+        if not self._allowed():
+            with self._lock:
+                self._clear_frames_locked()
+            return None
         with self._lock:
             fr = self._latest
         if fr is None:
@@ -97,6 +117,10 @@ class ScreenStream:
         return fr
 
     def changed_frames(self) -> list[dict[str, Any]]:
+        if not self._allowed():
+            with self._lock:
+                self._clear_frames_locked()
+            return []
         with self._lock:
             return list(self._changes)
 
@@ -113,17 +137,12 @@ class ScreenStream:
     def _loop(self) -> None:
         while not self._stop.is_set():
             t0 = time.monotonic()
-            if self._allow_fn is not None:
-                try:
-                    allowed = bool(self._allow_fn())
-                except Exception:
-                    allowed = False
-                if not allowed:
-                    with self._lock:
-                        self._skipped += 1
-                        self._latest = None  # never reuse/capture private windows
-                    self._stop.wait(self._interval)
-                    continue
+            if not self._allowed():
+                with self._lock:
+                    self._skipped += 1
+                    self._clear_frames_locked()  # never reuse/capture private windows
+                self._stop.wait(self._interval)
+                continue
             try:
                 b64, sw, sh, data = self._capture_fn()
                 now = time.monotonic()
