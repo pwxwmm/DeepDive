@@ -103,6 +103,7 @@ class Config:
     click_animate: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_CLICK_ANIMATE", True))
     click_hover_ms: int = field(default_factory=lambda: _env_int("DEEPDIVE_CLICK_HOVER_MS", 20, 0, 500))
     metrics_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_METRICS", True))
+    metrics_max_mb: float = field(default_factory=lambda: _env_float("DEEPDIVE_METRICS_MAX_MB", 5.0, 0.05, 200.0))
     memory_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_MEMORY_ENABLED", True))
     memory_days: float = field(default_factory=lambda: _env_float("DEEPDIVE_MEMORY_DAYS", 7.0, 0.1, 3650.0))
     confirm_ttl: float = field(default_factory=lambda: _env_float("DEEPDIVE_CONFIRM_TTL", 30.0, 1.5, 600.0))

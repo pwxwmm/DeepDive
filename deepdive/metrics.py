@@ -15,9 +15,10 @@ from .config import CONFIG
 
 
 class Telemetry:
-    def __init__(self, path: Path | None = None, enabled: bool | None = None) -> None:
+    def __init__(self, path: Path | None = None, enabled: bool | None = None, max_bytes: int | None = None) -> None:
         self.path = path or (CONFIG.data_dir / "metrics.jsonl")
         self.enabled = bool(CONFIG.metrics_enabled) if enabled is None else bool(enabled)
+        self.max_bytes = int(max_bytes) if max_bytes is not None else int(float(CONFIG.metrics_max_mb) * 1024 * 1024)
         self._lock = threading.Lock()
 
     def record(self, event: dict[str, Any]) -> None:
@@ -29,6 +30,11 @@ class Telemetry:
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             with self._lock:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if self.max_bytes > 0 and self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+                        self.path.replace(self.path.with_name(self.path.name + ".1"))
+                except Exception:
+                    pass
                 with open(self.path, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
         except Exception:

@@ -532,6 +532,19 @@ class DeepDiveController:
         lines.append(f"端侧语音: 模型 {'✓' if audio_ok else '✗'} · 声纹 {vp_txt}")
         lines.append(f"会话: {'唤醒' if self.awake else '休眠'} · 语音回复 {'开' if CONFIG.voice_reply else '关'}")
         lines.append(f"待确认: {'是' if self._has_pending_confirm() else '否'} · 任务: {'执行中' if self.busy else '空闲'}")
+        recent_fn = getattr(self.telemetry, "recent", None)
+        if recent_fn is not None:
+            try:
+                evs = recent_fn(400)
+                steps = [e for e in evs if isinstance(e, dict) and e.get("event") == "step"]
+                if steps:
+                    vals = sorted(float(e.get("plan_ms") or 0.0) for e in steps)
+                    p50 = vals[len(vals) // 2]
+                    lines.append(f"遥测: 最近 {len(steps)} 步 · 规划 p50 {p50:.0f}ms")
+                else:
+                    lines.append("遥测: 暂无步骤记录")
+            except Exception:
+                pass
         self.bridge.show_callout(
             {
                 "x": 520,

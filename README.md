@@ -196,6 +196,7 @@ cp .env.example .env
 | `DEEPDIVE_MAX_STEPS` | `10` | 单任务最大规划步数 |
 | `DEEPDIVE_CONFIRM_TTL` | `30` | 敏感操作确认有效期（秒），超时自动作废 |
 | `DEEPDIVE_METRICS` | `1` | 本地遥测开关（仅耗时/大小/结果，无正文）；文件 `~/.deepdive/metrics.jsonl` |
+| `DEEPDIVE_METRICS_MAX_MB` | `5` | 遥测文件超过大小后轮转为 `.1` 并重新开始 |
 | `DEEPDIVE_MEMORY_ENABLED` | `1` | 情景记忆开关 |
 | `DEEPDIVE_MEMORY_DAYS` | `7` | 情景记忆保留天数（写入时自动清理过期记录） |
 | `DEEPDIVE_PRIVATE_APPS` | 空 | 额外隐私应用名（逗号分隔），命中时不截屏/不读 AX |
