@@ -1,0 +1,225 @@
+# DeepDive 会话交接总结（新会话从这里开始）
+
+> 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
+> 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
+> 当前 HEAD：`a5b4c90` · 自动化测试：**135 passed, 1 warning**
+
+---
+
+## 0. 一分钟了解
+
+**DeepDive（深潜）** 是一个面向 macOS 的个人版 ChatGPT Skydive：全双工语音 + 视觉 + 桌面原生操作 + 屏幕圈画讲解，大脑使用 **DeepSeek-V4.1-Flash**（OpenAI 兼容 `/v1/chat/completions`，已实测支持图片 + `json_schema` + 流式）。
+
+- 语音/文字指挥电脑（点击、输入、快捷键、滚动、拖拽、开关应用）
+- `⌥D` 红笔圈选 + 悬浮讲解卡片（支持自然语言定制颜色、draw 图形）
+- 执行中喊「停」急停、说「不对…」纠偏、说「然后…」排队
+- 移动鼠标/在其他应用键入可随时接管
+- 敏感操作独立本地风控 + 确认卡片/确认栏，绑定窗口/目标/有效期/一次性授权
+- 隐私窗口跳过、输入值不外传、声纹延迟学习、记忆脱敏
+- 本地遥测、任务终态、模型能力缓存、多显示器、连续屏幕流缓存、可移动控制条、`.app` 打包脚本
+
+**重要提醒**：`.env` 已在本地配置好真实 endpoint + key，**被 `.gitignore` 忽略，绝不要提交/外传**；`models/`（ONNX ~268MB）与 `.venv/` 也均未入库。
+
+---
+
+## 1. 常用命令
+
+所有命令在 `/Users/jw/opencodes/core_pro/deepdive` 下执行。
+
+```bash
+# 1) 基准测试（离线、屏蔽真实 API）
+QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
+  DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
+# 期望：135 passed, 1 warning (StarletteDeprecationWarning)
+
+# 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
+./scripts/start.sh
+
+# 3) 打包 .app（dist/DeepDive.app；包装本地 checkout + .venv）
+./scripts/build_app.sh
+open dist/DeepDive.app
+
+# 4) 端侧语音离线冒烟（macOS say 合成语音，声纹隔离在临时目录）
+.venv/bin/python scripts/smoke_audio.py
+.venv/bin/python scripts/smoke_audio.py --text "打开计算器" --expect "计算器" --route command
+
+# 5) 真实模型规划冒烟（消耗真实 API token；.env 已配置 endpoint）
+.venv/bin/python scripts/smoke_planner.py --direct --text "打开计算器"
+.venv/bin/python scripts/smoke_planner.py --direct --text "用红色背景白色文字的卡片给我讲解一下这个界面"
+.venv/bin/python scripts/smoke_planner.py --gateway http://127.0.0.1:8151 --text "打开计算器"
+
+# 6) 查看本地遥测（时长 p50/p95、请求数、上传字节、早动作、任务终态）
+.venv/bin/python scripts/metrics_report.py
+```
+
+系统权限（给运行 DeepDive 的终端 / Python 或 `.app`）：**屏幕录制、辅助功能、麦克风**；授权后重启终端。应用内说/输入 **「诊断」** 或 **「帮助」** 可查看权限/网关/模型/声纹/遥测状态与快捷键。
+
+---
+
+## 2. 目录与代码地图
+
+```text
+deepdive/
+├── deepdive/
+│   ├── config.py            # 全部环境变量配置（容错解析 + 范围夹紧）
+│   ├── protocol.py          # PlanRequest / StepResult（含 early_opened / validation_errors 等）
+│   ├── prompts.py           # JSON Schema + 系统提示词 + is_annotate_only 等
+│   ├── planner.py           # DeepSeek 同步/异步流式调用、能力缓存、动作校验、颜色/讲解兜底
+│   ├── safety.py            # 严格确认词、独立风险评估、PendingAuth（窗口/目标/指纹/TTL/单次）
+│   ├── metrics.py           # 本地遥测（无正文），超阈值轮转
+│   ├── server/app.py        # FastAPI 网关 /api/health /api/plan（脱敏日志）
+│   └── client/
+│       ├── app.py           # 主控制器：事件循环、工作线程、暂停、确认、记忆、遥测、热键、托盘
+│       ├── audio.py         # Silero VAD + SenseVoice + CAM++ 声纹 + 流式重采样 + 静音
+│       ├── capture.py       # screencapture（多显示器/权限预检）+ 红笔合成 + 宽度配置
+│       ├── stream.py        # 有界连续屏幕流缓存（最新帧 + 变化帧 + 隐私门控）
+│       ├── display.py       # 多显示器坐标换算（Cocoa -> top-left，负原点）
+│       ├── ax.py            # macOS Accessibility 控件树（脱敏/安全框跳过/原点归一化）
+│       ├── executor.py      # Quartz CGEvent 执行器（原子性/滑行点击/合成事件追踪/校验）
+│       ├── overlay.py       # PySide6 悬浮层：红笔/draw/Callout/Toast/停止按钮/确认栏/控制条/文字条
+│       ├── hotkeys.py       # 可配置全局热键 + 鼠标/键盘接管监听
+│       ├── memory.py        # SQLite 情景记忆（保留天数、脱敏、epoch 保护）
+│       ├── privacy.py       # 隐私应用/无痕窗口识别
+│       ├── settle.py        # 应用切换自适应等待
+│       ├── windows_backend.py # 实验性 Windows 后端（未实机验证，无 UIA）
+│       └── (兼容入口) app.py / 其他
+├── scripts/
+│   ├── start.sh             # 启动网关 + 客户端；lib_env.sh 安全解析 .env；退出回收网关
+│   ├── build_app.sh         # 生成 dist/DeepDive.app
+│   ├── download_models.py   # 并行分片 + 断点续传下载 VAD/SenseVoice/CAM++（默认 hf-mirror）
+│   ├── smoke_planner.py     # 真实模型规划冒烟（模拟界面 + 中文字体）
+│   ├── smoke_audio.py       # 端侧语音冒烟（隔离声纹临时目录 + 文本/路由断言）
+│   ├── metrics_report.py    # 遥测汇总
+│   └── lib_env.sh
+├── tests/                   # test_core.py + test_p0..p22.py
+├── models/                  # 本地 ONNX 模型（gitignored）
+├── .env                     # 真实 endpoint + key（gitignored，勿提交）
+├── README.md                # 产品说明/使用文档（对外定位：直接对标 ChatGPT Skydive）
+├── SKYDIVE_GAP_ANALYSIS.md  # 第三方差距分析（P0/P1/P2 与源码定位）
+└── SESSION_HANDOFF.md       # 本文件
+```
+
+---
+
+## 3. 已实现功能清单
+
+### 全双工语音与指令
+- 端侧 Silero VAD v5 → SenseVoice-Small int8（中英 ASR/AED/SER）→ CAM++ 自适应 3 区间声纹锁
+- 声纹仅在对模型确认 `addressed=true` 且非会议/非朗读时更新；前两条真实命令自动校准并 Toast「主人声纹已自动校准」
+- 朗读回复时自动静音麦克风输入；支持命令/托盘运行时开关语音回复
+- 稳定半句低风险提前首步：仅已校准主人（或显式关闭声纹）连续两次「打开已知应用」→ 提前 `open_app`；纠偏/改口立即恢复原应用；接受后 `early_opened` 传给规划模型避免重复打开
+- 会话命令：休眠/唤醒、清除、查看/清除记忆、重置声纹、开启/关闭语音回复、诊断、帮助
+- 流式字幕状态胶囊；说「停」语音打断（含半句）；「不对…」实时纠偏（立即取消旧修订并重规划，不等待旧请求）；「然后…」任务排队
+- 文本输入条 `⌥T`（Enter 发送/Esc 取消）；圈选 `⌥D` **不自动开麦**；`⌥S` 休眠/唤醒；0.6s 内双击 Esc 休眠
+- 快捷键可通过 `.env` 自定义：`DEEPDIVE_HOTKEY_PEN / _SLEEP / _TEXT`（如 `ctrl+shift+p`、`f6`，无效回退默认并提示）
+
+### 视觉与执行
+- 每步截图 + AX 控件树；`ScreenStream` 有界连续流缓存（约 0.55s，最新帧 + ≤4 变化帧，新鲜帧优先，红笔/超龄直接重截，隐私窗口门控清空缓存）
+- 执行前新鲜观察复核：窗口/title 或目标 AX 控件变化 → 旧坐标不执行并重规划；连续 3 次剧变暂停
+- 应用打开/切换后自适应等待（目标出现/新窗口/超时），本地验证失败判 `verification_failed`
+- 鼠标接管（精确合成事件位置/键码匹配，不再 250ms 一刀切）、键盘接管（文字输入条内键入不算）、Windows/其它应用键入也算
+- 点击光标滑行 + 悬停稳定（`DEEPDIVE_CURSOR_SPEED`、`DEEPDIVE_CLICK_ANIMATE`、`DEEPDIVE_CLICK_HOVER_MS`）；拖拽中断在最后有效位置释放
+- 多显示器：`DEEPDIVE_DISPLAY_INDEX`；本机 3 屏实测映射正确（DELL 2560×1440 / 内建 2940×1912 原生 / U27 5120×2880 原生）
+
+### 安全 / 隐私 / 稳定性
+- 讲解模式客户端锁：`mode=annotate` 只允许 callout/annotate/draw（即便模型返回 click 也会被剥离）
+- 动作严格校验：必填参数、整数/坐标范围、严格布尔、按键配对、批次 ≤12 动作/≤16s、未知动作 → 整批拒绝；`1000` 映射屏幕最后有效像素
+- 敏感确认：模型 `sensitive` 或本地独立风控（发送/删除类控件、回车提交、终端回车、提交/删除快捷键、高风险请求词；计算器回车豁免）；确认方式为确认栏按钮或可信声纹的精确「确认」；`PendingAuth` 绑定任务版本、动作、前台窗口/标题、目标控件、AX 内容指纹（含输入值哈希 → 收件人变化可检出）、TTL 30s、一次性；确认等待期间冻结任务队列；取消/过期/换窗/换目标/换收件人/重复确认全部拒绝
+- 隐私窗口（1Password、Bitwarden、钥匙串、Passwords/密码、Wallet/钱包、InPrivate/无痕/隐私浏览）不截屏不读 AX 不调模型；连续流同样门控
+- 安全输入框（AXSecureTextField）完全跳过；AXValue 不再作为控件标题发给模型（只本地参与指纹哈希）
+- 旁白不进入历史；敏感任务记忆脱敏；记忆/上下文重置与声纹重置使用 epoch 防止在途任务回填或重新校准
+- 单实例文件锁 `~/.deepdive/client.lock`；配置数值非法自动回退/夹紧；优雅退出关闭 HTTP/SQLite；悬浮层 paint 异常隔离
+- 模型能力缓存：按 endpoint+model 持久化已验证 `json_schema/json_object` 组合；错误分类（仅 400/404/422 降级，401/403 认证失败直接报错，网络/坏 JSON/5xx 不重复上传）
+- 请求真正可取消（asyncio task cancel，停止/纠偏/休眠立即中断在途 `/api/plan`）
+
+### 界面与产品化
+- 悬浮层：红笔、draw（arrow/line/circle/rect/text/highlight）、Callout（颜色可定制）、标注、Toast、状态胶囊
+- 可移动控制条 `ControlBarWindow`：听/休、文字、暂停/继续（状态同步）、停止、结束
+- 停止按钮（执行中顶部）、确认栏（确认执行/取消）、文字输入条；全部 `NSWindowSharingNone`，实测不出现在截图中
+- 托盘菜单：唤醒/休眠、圈选、文字、清除/停止、查看/恢复记忆、语音朗读开关、自检、帮助、退出
+- 反馈生命周期：任务结束不清空卡片，按自身时限过期；清除命令清空；确认取消只移除确认卡
+- 记忆/诊断/帮助/清除/声纹/朗读命令；自检卡片含版本、网关、权限、端侧语音、声纹、会话/确认、遥测规划 p50
+- `.app` 打包脚本 `scripts/build_app.sh`（bundle id `com.deepdive.client`、LSUIElement、权限描述）
+
+### 遥测与任务终态
+- 每步记录：capture/context/recheck/plan/gateway_ms/execute/settle + `settle_reason`、`verified`、`frame_source`、`frame_age_ms`、帧号/大小/分辨率、上传字节、progress、动作名、结果
+- 任务级：outcome、steps_executed、requests、upload_bytes、error；outcome 区分 `completed / action_failed / verification_failed / stale_observation / rejected_invalid / cancelled / max_steps / model_error / capture_error / not_addressed / awaiting_confirm / private_window_blocked / rejected`
+- 遥测不记录正文/截图/音频；超过 `DEEPDIVE_METRICS_MAX_MB`（默认 5MB）轮转 `.1`
+- 示例真实冒烟结果：`打开计算器` 1.25s 返回 `open_app Calculator`；红底白字讲解 1.81s 自动补色，`validation_errors=[]`
+
+---
+
+## 4. 配置速查（完整见 `.env.example` / README）
+
+核心：`DEEPDIVE_API_BASE`、`DEEPDIVE_API_KEY`、`DEEPDIVE_MODEL=deepseek-v4-flash`（用户 .env 实际填 `deepseek-v4.1-flash` 系列）、`DEEPDIVE_GATEWAY_URL`、`DEEPDIVE_GATEWAY_TOKEN`
+模型/链路：`DEEPDIVE_CONFIRM_TTL=30`、`DEEPDIVE_MAX_STEPS=10`、`DEEPDIVE_JPEG_QUALITY=72`、`DEEPDIVE_IMAGE_MAX_WIDTH=1920`
+界面/交互：`DEEPDIVE_SHOW_STATUS=1`、`DEEPDIVE_SHOW_CONTROL_BAR=1`、`DEEPDIVE_VOICE_REPLY=0`、`DEEPDIVE_TTS_VOICE`、`DEEPDIVE_CURSOR_SPEED=1.0`、`DEEPDIVE_CLICK_ANIMATE=1`、`DEEPDIVE_CLICK_HOVER_MS=20`、`DEEPDIVE_HOTKEY_PEN=alt+d`、`DEEPDIVE_HOTKEY_SLEEP=alt+s`、`DEEPDIVE_HOTKEY_TEXT=alt+t`
+隐私/记忆：`DEEPDIVE_MEMORY_ENABLED=1`、`DEEPDIVE_MEMORY_DAYS=7`、`DEEPDIVE_PRIVATE_APPS=`、`DEEPDIVE_METRICS=1`、`DEEPDIVE_METRICS_MAX_MB=5`、`DEEPDIVE_DATA_DIR=~/.deepdive`
+流/多屏：`DEEPDIVE_DISPLAY_INDEX=0`、`DEEPDIVE_STREAM_ENABLED=1`、`DEEPDIVE_STREAM_INTERVAL_MS=550`、`DEEPDIVE_STREAM_MAX_AGE_MS=700`
+其它：`DEEPDIVE_CLIENT_ONLY=1`（start.sh 在客户端进程设置，客户端不拿 API key）；`DEEPDIVE_HF_MIRROR=https://hf-mirror.com`
+
+运行期数据（默认 `~/.deepdive/`，可用 `DEEPDIVE_DATA_DIR` 覆盖）：
+`owner_voiceprint.npy`（声纹）、`memory.db`（情景记忆）、`metrics.jsonl(.1)`（遥测）、`planner_caps.json`（模型能力缓存）、`client.lock`（单实例锁）
+
+---
+
+## 5. 测试体系（135 项）
+
+- `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
+- `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
+- `tests/test_p1.py`：反馈生命周期（真实 Qt 信号 offscreen）、重采样精度、声纹学习门控、TTS 静音
+- `tests/test_p2.py`：规划能力缓存/错误分类、遥测字段、任务终态、记忆保留、metrics 报告
+- `tests/test_p3.py`：stale observation、自适应 settle、应用动作本地校验
+- `tests/test_p4.py`：稳定半句提前打开 + 撤销 + early_opened 提示
+- `tests/test_p5.py`：隐私窗口阻断、AX 安全字段/无值标题、记忆查看/清除、敏感任务脱敏、start.sh env 解析
+- `tests/test_p6.py`：休眠/唤醒命令、自检卡片、托盘事件
+- `tests/test_p7.py`：声纹重置、运行时语音回复开关、依赖校验
+- `tests/test_p8.py`：点击滑行/速度/中断、每任务请求/上传统计
+- `tests/test_p9.py`：权限预检、声纹校准 Toast、同位置 hover
+- `tests/test_p10.py`：paint 异常隔离、优雅退出资源关闭
+- `tests/test_p11.py`：可配置热键、圈选不开麦、进度显示
+- `tests/test_p12.py`：帮助/版本化自检
+- `tests/test_p13.py`：配置容错夹紧、单实例锁
+- `tests/test_p14.py`：遥测轮转、诊断延迟摘要
+- `tests/test_p15.py`：截图宽度配置、mock 字体/JPEG
+- `tests/test_p16.py`：记忆/声纹 epoch 隔离在途任务
+- `tests/test_p17.py`：ScreenStream、控制条、暂停阻断/恢复、结束会话
+- `tests/test_p18.py`：`.app` 构建产物/plist/launcher
+- `tests/test_p19.py`：多屏坐标换算/执行器原点/AX 归一化/`-D`
+- `tests/test_p20.py`：Windows 后端纯函数
+- `tests/test_p21.py`：连续流隐私门控、隐私窗口不启动流、HTTP 取消
+- `tests/test_p22.py`：暂停状态与控制条同步
+
+测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
+
+---
+
+## 6. 尚未完成 / 已知限制（新会话优先看这里）
+
+1. **真实桌面端到端验收未做**：真实麦克风多人场景、真实 TCC 权限流程、真实多步点击/输入成功率、真实模型视觉定位准确率与 p50/p95 延迟，需要用户实际运行 `./scripts/start.sh` 或 `.app`，看 `~/.deepdive/metrics.jsonl` + `scripts/metrics_report.py`（可用「诊断」卡片）。
+2. **不是连续视频 token 通路**：当前是每步最新帧 + 连续帧缓存 + AX + 执行前复核；首步提前仅限「打开已知应用」。真正实时音视频模型接入需要支持视频/音频 token 流的上游模型与协议。
+3. **Windows**：`windows_backend.py` 只是实验性（PIL ImageGrab、ctypes 键鼠/剪贴板/窗口、无 UIA 控件树，未在真实 Windows 跑过）；`requirements` 针对 macOS。
+4. **`.app`**：`build_app.sh` 生成的是包装本地 checkout + `.venv` 的 launcher bundle（固定 bundle id），移动仓库需重建；独立分发级冻结打包（PyInstaller/py2app）未做。
+5. **未与 ChatGPT Skydive 同机定量对比**；模型实际表现依赖 DeepSeek-V4.1-Flash 的视觉定位能力和提示词。
+6. **无图形化设置面板/主题切换**：配置仍走 `.env` + 命令 + 托盘菜单；无独立会话历史 UI。
+7. **未做**：记忆缩略图、按时间/关键词深度回溯、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
+
+---
+
+## 7. 新会话建议工作顺序
+
+1. 先读本文件 + `README.md` + `SKYDIVE_GAP_ANALYSIS.md`；跑基准 pytest 确认 135 passed。
+2. 需要真实推进时，先让用户在真机跑 `./scripts/start.sh`，执行 `诊断`、真实任务并查看 `scripts/metrics_report.py`；据真实失败样本修复。
+3. 工程化候选：PyInstaller 独立 `.app`；Windows UIA 控件树/实机验证；真正可用的流式音视频模型接入；控制条/设置面板优化；真实模型延迟优化（命中 telemetry p50/p95 后再改）。
+4. 改代码后保持：`pytest` 全绿、只增不删既有安全护栏、离线/离屏测试不触碰真实桌面/密钥/付费接口。
+
+---
+
+## 8. 重要约定与坑
+
+- 不要把 `.env`、`models/`、`.venv/`、真实 key 提交到 Git。
+- 在测试里 `DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE=''` 屏蔽真实模型；真实 smoke 会消耗 `.env` 中的 token。
+- 真实模型 smoke 曾确认：`deepseek-v4.1-flash` 需要 `reasoning_effort: "none"` + `chat_template_kwargs: {"enable_thinking": false}` 才不输出 reasoning_content；规划器已默认携带并按能力缓存降级。
+- 本机有 3 台显示器（DELL / 内建视网膜 / U27U3XD）；`screencapture -D` 1/2/3 与 NSScreen/Qt 顺序一致，已实测。
+- 截图前 `CGPreflightScreenCaptureAccess()` 预检；悬浮窗口依赖 `NSWindowSharingNone` 不入镜（已实测洋红窗口像素为 0）。
+- 新会话若继续用 `git`：仓库是私有 `pwxwmm/DeepDive`，`master` 分支；提交前跑测试并 `git push`。
