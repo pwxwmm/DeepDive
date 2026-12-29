@@ -2714,9 +2714,9 @@ def main() -> int:
     confirm_bar = ConfirmBarWindow(bridge)
     text_input = TextInputWindow(bridge)
     settings_window = SettingsWindow(bridge)
-    control_bar = ControlBarWindow(bridge) if CONFIG.show_control_bar else None
+    control_bar = ControlBarWindow(bridge)
     overlay.show()
-    if control_bar is not None:
+    if CONFIG.show_control_bar:
         control_bar.show()
 
     controller = DeepDiveController(bridge, ink_state)
@@ -2731,6 +2731,7 @@ def main() -> int:
     act_clear = menu.addAction("清除 / 停止  (Esc)")
     menu.addSeparator()
     act_mem_show = menu.addAction("查看近期记忆")
+    act_mem_search = menu.addAction("搜索记忆…")
     act_mem_reset = menu.addAction("清除记忆与上下文")
     act_voice = menu.addAction("语音朗读回复")
     act_voice.setCheckable(True)
@@ -2745,6 +2746,7 @@ def main() -> int:
     act_text.triggered.connect(lambda: controller.event_q.put(("text_input", None)))
     act_clear.triggered.connect(lambda: controller.event_q.put(("escape", None)))
     act_mem_show.triggered.connect(lambda: controller.event_q.put(("memory_show", None)))
+    act_mem_search.triggered.connect(lambda *_a: bridge.request_text_input("查找记忆 "))
     act_mem_reset.triggered.connect(lambda: controller.event_q.put(("memory_reset", None)))
     act_voice.triggered.connect(lambda checked: controller.event_q.put(("voice_reply", bool(checked))))
     if hasattr(bridge, "voice_reply_changed"):

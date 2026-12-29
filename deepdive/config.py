@@ -149,6 +149,8 @@ PREF_SPECS: dict[str, tuple[str, str, float | None, float | None]] = {
     "image_max_width": ("DEEPDIVE_IMAGE_MAX_WIDTH", "int", 800, 2560),
     "jpeg_quality": ("DEEPDIVE_JPEG_QUALITY", "int", 20, 95),
     "memory_enabled": ("DEEPDIVE_MEMORY_ENABLED", "bool", None, None),
+    "show_status": ("DEEPDIVE_SHOW_STATUS", "bool", None, None),
+    "show_control_bar": ("DEEPDIVE_SHOW_CONTROL_BAR", "bool", None, None),
 }
 
 

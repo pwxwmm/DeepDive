@@ -97,6 +97,7 @@ class OverlayBridge(QObject):
     confirm_ui_changed = Signal(bool)
     text_submitted = Signal(str)
     text_input_requested = Signal()
+    text_input_prefill = Signal(str)
     text_input_visibility = Signal(bool)
     voice_reply_changed = Signal(bool)
     paused_changed = Signal(bool)
@@ -105,6 +106,8 @@ class OverlayBridge(QObject):
     clear_requested = Signal()
     settings_requested = Signal()
     settings_changed = Signal(dict)
+    show_status_changed = Signal(bool)
+    show_control_bar_changed = Signal(bool)
     quit_requested = Signal()
 
     def set_status(self, text: str) -> None:
@@ -146,8 +149,11 @@ class OverlayBridge(QObject):
     def emit_text(self, text: str) -> None:
         self.text_submitted.emit(text)
 
-    def request_text_input(self) -> None:
-        self.text_input_requested.emit()
+    def request_text_input(self, prefill: str = "") -> None:
+        if prefill:
+            self.text_input_prefill.emit(str(prefill))
+        else:
+            self.text_input_requested.emit()
 
     def request_settings(self) -> None:
         self.settings_requested.emit()
@@ -238,11 +244,17 @@ class OverlayWindow(QWidget):
         bridge.pen_mode_changed.connect(self._on_pen_mode)
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
+        if hasattr(bridge, "show_status_changed"):
+            bridge.show_status_changed.connect(self.set_status_enabled)
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._prune)
         self._timer.start()
+
+    def set_status_enabled(self, enabled: bool) -> None:
+        self.show_status = bool(enabled)
+        self.update()
 
     # -- slots -------------------------------------------------------------
     def _on_status(self, text: str) -> None:
@@ -883,6 +895,7 @@ class ControlBarWindow(QWidget):
         self._drag_offset = None
         self._paused = False
         self._pressed_btn = ""
+        self._visible_pref = bool(getattr(CONFIG, "show_control_bar", True))
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
         )
@@ -893,12 +906,21 @@ class ControlBarWindow(QWidget):
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
         bridge.paused_changed.connect(self.set_paused)
+        if hasattr(bridge, "show_control_bar_changed"):
+            bridge.show_control_bar_changed.connect(self.set_bar_visible)
         self._place()
 
     def set_paused(self, paused: bool) -> None:
         if self._paused != bool(paused):
             self._paused = bool(paused)
             self.update()
+
+    def set_bar_visible(self, visible: bool) -> None:
+        self._visible_pref = bool(visible)
+        if self._visible_pref:
+            self.show()
+        else:
+            self.hide()
 
     def _place(self) -> None:
         geo = _target_screen_geometry()
@@ -938,7 +960,8 @@ class ControlBarWindow(QWidget):
         self.hide()
 
     def _on_show(self, evt: threading.Event) -> None:
-        self.show()
+        if self._visible_pref:
+            self.show()
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
@@ -1082,6 +1105,8 @@ class SettingsWindow(QWidget):
         self.jpeg_quality = QSpinBox()
         self.jpeg_quality.setRange(20, 95)
         self.memory = QCheckBox("启用情景记忆（SQLite）")
+        self.show_status = QCheckBox("显示状态胶囊")
+        self.show_control_bar = QCheckBox("显示可移动控制条")
 
         form.addRow("语音回复", self.voice)
         form.addRow("鼠标速度", self.cursor_speed)
@@ -1092,6 +1117,8 @@ class SettingsWindow(QWidget):
         form.addRow("截图最大宽度", self.image_width)
         form.addRow("JPEG 质量", self.jpeg_quality)
         form.addRow("情景记忆", self.memory)
+        form.addRow("状态胶囊", self.show_status)
+        form.addRow("控制条", self.show_control_bar)
         outer.addLayout(form)
 
         hint = QLabel("修改立即生效并保存到 ~/.deepdive/prefs.json（进程环境变量优先于面板，面板优先于 .env）。")
@@ -1112,6 +1139,8 @@ class SettingsWindow(QWidget):
         self.image_width.valueChanged.connect(self._on_change)
         self.jpeg_quality.valueChanged.connect(self._on_change)
         self.memory.toggled.connect(self._on_change)
+        self.show_status.toggled.connect(self._on_change)
+        self.show_control_bar.toggled.connect(self._on_change)
         bridge.settings_requested.connect(self.show_settings)
         bridge.voice_reply_changed.connect(self._sync_voice_reply)
         self.hide()
@@ -1128,6 +1157,8 @@ class SettingsWindow(QWidget):
             self.image_width.setValue(int(CONFIG.image_max_width))
             self.jpeg_quality.setValue(int(CONFIG.jpeg_quality))
             self.memory.setChecked(bool(CONFIG.memory_enabled))
+            self.show_status.setChecked(bool(CONFIG.show_status))
+            self.show_control_bar.setChecked(bool(CONFIG.show_control_bar))
         finally:
             self._loading = False
 
@@ -1142,6 +1173,8 @@ class SettingsWindow(QWidget):
             "image_max_width": int(self.image_width.value()),
             "jpeg_quality": int(self.jpeg_quality.value()),
             "memory_enabled": bool(self.memory.isChecked()),
+            "show_status": bool(self.show_status.isChecked()),
+            "show_control_bar": bool(self.show_control_bar.isChecked()),
         }
 
     def _on_change(self, *_args: Any) -> None:
@@ -1159,6 +1192,11 @@ class SettingsWindow(QWidget):
             pass
         try:
             self.bridge.notify_settings_changed(changes)
+        except Exception:
+            pass
+        try:
+            self.bridge.show_status_changed.emit(bool(changes["show_status"]))
+            self.bridge.show_control_bar_changed.emit(bool(changes["show_control_bar"]))
         except Exception:
             pass
 
@@ -1211,7 +1249,15 @@ class TextInputWindow(QWidget):
         self._edit.setGeometry(4, 4, 652, 50)
         self._edit.installEventFilter(self)
         bridge.text_input_requested.connect(self.show_input)
+        if hasattr(bridge, "text_input_prefill"):
+            bridge.text_input_prefill.connect(self.show_input_with_prefill)
         self.hide()
+
+    def show_input_with_prefill(self, prefill: str) -> None:
+        self.show_input()
+        text = str(prefill or "")
+        self._edit.setText(text)
+        self._edit.setCursorPosition(len(text))
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
         if obj is self._edit and event.type() == QEvent.KeyPress:
