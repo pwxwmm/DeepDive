@@ -270,12 +270,15 @@ class OverlayWindow(QWidget):
         if hasattr(bridge, "show_status_changed"):
             bridge.show_status_changed.connect(self.set_status_enabled)
         if hasattr(bridge, "theme_changed"):
-            bridge.theme_changed.connect(lambda *_a: self.update())
+            bridge.theme_changed.connect(self._on_theme_changed)
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._prune)
         self._timer.start()
+
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self.update()
 
     def set_status_enabled(self, enabled: bool) -> None:
         self.show_status = bool(enabled)
@@ -755,7 +758,10 @@ class StopButtonWindow(QWidget):
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
         if hasattr(bridge, "theme_changed"):
-            bridge.theme_changed.connect(lambda *_a: self.update())
+            bridge.theme_changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self.update()
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
@@ -836,7 +842,10 @@ class ConfirmBarWindow(QWidget):
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
         if hasattr(bridge, "theme_changed"):
-            bridge.theme_changed.connect(lambda *_a: self.update())
+            bridge.theme_changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self.update()
 
     def set_pending(self, pending: bool) -> None:
         self._pending = bool(pending)
@@ -938,8 +947,11 @@ class ControlBarWindow(QWidget):
         if hasattr(bridge, "show_control_bar_changed"):
             bridge.show_control_bar_changed.connect(self.set_bar_visible)
         if hasattr(bridge, "theme_changed"):
-            bridge.theme_changed.connect(lambda *_a: self.update())
+            bridge.theme_changed.connect(self._on_theme_changed)
         self._place()
+
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self.update()
 
     def set_paused(self, paused: bool) -> None:
         if self._paused != bool(paused):
@@ -1346,8 +1358,11 @@ class TextInputWindow(QWidget):
         if hasattr(bridge, "text_input_prefill"):
             bridge.text_input_prefill.connect(self.show_input_with_prefill)
         if hasattr(bridge, "theme_changed"):
-            bridge.theme_changed.connect(lambda *_a: self._apply_theme_style())
+            bridge.theme_changed.connect(self._on_theme_changed)
         self.hide()
+
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self._apply_theme_style()
 
     def _apply_theme_style(self) -> None:
         if _is_light():

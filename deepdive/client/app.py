@@ -2816,13 +2816,39 @@ def main() -> int:
 
     controller.start()
 
+    cleaned = {"done": False}
+
     def _cleanup() -> None:
-        controller.stop()
-        tray.hide()
+        if cleaned["done"]:
+            return
+        cleaned["done"] = True
+        try:
+            controller.stop()
+        except Exception:
+            pass
+        try:
+            tray.hide()
+        except Exception:
+            pass
+        for w in (overlay, stop_button, confirm_bar, text_input, settings_window, control_bar):
+            try:
+                w.hide()
+            except Exception:
+                pass
         release_instance_lock(lock_handle)
 
     app.aboutToQuit.connect(_cleanup)
-    return app.exec()
+    rc = app.exec()
+    _cleanup()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    # Skip Python/PySide interpreter teardown on exit: PySide6 6.12 can race a
+    # main-thread QTimer destructor against worker-thread Python GC cleanup of
+    # signal slots (SIGSEGV on quit). All resources are stopped/closed above.
+    os._exit(int(rc))
 
 
 if __name__ == "__main__":
