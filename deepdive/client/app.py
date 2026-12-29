@@ -2742,6 +2742,12 @@ def _make_tray_icon() -> QIcon:
 
 
 def main() -> int:
+    try:
+        import faulthandler
+
+        faulthandler.enable(all_threads=True)
+    except Exception:
+        pass
     lock_handle = acquire_instance_lock(CONFIG.data_dir / "client.lock")
     if lock_handle is None:
         print("[DeepDive] another instance is already running.", file=sys.stderr)

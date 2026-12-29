@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+import queue
 import threading
 import time
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -133,83 +134,127 @@ class OverlayBridge(QObject):
     theme_changed = Signal(bool)
     quit_requested = Signal()
 
+    def __init__(self) -> None:
+        super().__init__()
+        # All signal emissions must happen on the GUI thread: emitting PySide
+        # signals from worker threads can race PySide's connection map against
+        # garbage collection (SIGSEGV/SIGBUS). Non-GUI callers enqueue here and
+        # a lightweight timer drains the queue on the main thread.
+        self._main_thread = threading.current_thread()
+        self._pending: queue.SimpleQueue[tuple[str, tuple[Any, ...]]] = queue.SimpleQueue()
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setInterval(50)
+        self._flush_timer.timeout.connect(self._flush_pending)
+        self._flush_timer.start()
+
+    def _emit(self, name: str, *args: Any) -> None:
+        if threading.current_thread() is self._main_thread:
+            getattr(self, name).emit(*args)
+        else:
+            self._pending.put((name, args))
+            try:
+                # Thread-safe wake-up for the GUI thread (low latency, no polling).
+                QCoreApplication.postEvent(self, QEvent(QEvent.Type.User))
+            except Exception:
+                pass
+
+    def event(self, ev: Any) -> bool:
+        try:
+            if ev.type() == QEvent.Type.User:
+                self._flush_pending()
+                return True
+        except Exception:
+            pass
+        return super().event(ev)
+
+    def _flush_pending(self) -> None:
+        while True:
+            try:
+                name, args = self._pending.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                getattr(self, name).emit(*args)
+            except Exception:
+                pass
+
     def set_status(self, text: str) -> None:
-        self.status_changed.emit(text)
+        self._emit("status_changed", text)
 
     def show_callout(self, data: dict[str, Any]) -> None:
-        self.callout_requested.emit(dict(data))
+        self._emit("callout_requested", dict(data))
 
     def show_annotation(self, data: dict[str, Any]) -> None:
-        self.annotation_requested.emit(dict(data))
+        self._emit("annotation_requested", dict(data))
 
     def show_drawing(self, data: dict[str, Any]) -> None:
-        self.drawing_requested.emit(dict(data))
+        self._emit("drawing_requested", dict(data))
 
     def show_toast(self, text: str, duration_ms: int = 3500) -> None:
-        self.toast_requested.emit({"text": text, "duration_ms": duration_ms})
+        self._emit("toast_requested", {"text": text, "duration_ms": duration_ms})
 
     def set_busy(self, busy: bool) -> None:
-        self.busy_changed.emit(bool(busy))
+        self._emit("busy_changed", bool(busy))
 
     def request_stop(self) -> None:
-        self.stop_requested.emit()
+        self._emit("stop_requested")
 
     def request_pause_toggle(self) -> None:
-        self.pause_toggle_requested.emit()
+        self._emit("pause_toggle_requested")
 
     def request_end_session(self) -> None:
-        self.end_session_requested.emit()
+        self._emit("end_session_requested")
 
     def request_confirm(self) -> None:
-        self.confirm_requested.emit()
+        self._emit("confirm_requested")
 
     def request_cancel(self) -> None:
-        self.cancel_requested.emit()
+        self._emit("cancel_requested")
 
     def set_confirm_pending(self, pending: bool) -> None:
-        self.confirm_ui_changed.emit(bool(pending))
+        self._emit("confirm_ui_changed", bool(pending))
 
     def emit_text(self, text: str) -> None:
-        self.text_submitted.emit(text)
+        self._emit("text_submitted", text)
 
     def request_text_input(self, prefill: str = "") -> None:
         if prefill:
-            self.text_input_prefill.emit(str(prefill))
+            self._emit("text_input_prefill", str(prefill))
         else:
-            self.text_input_requested.emit()
+            self._emit("text_input_requested")
 
     def request_settings(self) -> None:
-        self.settings_requested.emit()
+        self._emit("settings_requested")
 
     def notify_settings_changed(self, changes: dict[str, Any]) -> None:
-        self.settings_changed.emit(dict(changes))
+        self._emit("settings_changed", dict(changes))
 
     def notify_voice_reply(self, enabled: bool) -> None:
-        self.voice_reply_changed.emit(bool(enabled))
+        self._emit("voice_reply_changed", bool(enabled))
 
     def notify_paused(self, paused: bool) -> None:
-        self.paused_changed.emit(bool(paused))
+        self._emit("paused_changed", bool(paused))
 
     def clear_annotations(self) -> None:
-        self.clear_annotations_requested.emit()
+        self._emit("clear_annotations_requested")
 
     def clear_ink(self) -> None:
-        self.clear_ink_requested.emit()
+        self._emit("clear_ink_requested")
 
     def clear_confirm(self) -> None:
-        self.clear_confirm_requested.emit()
+        self._emit("clear_confirm_requested")
 
     def set_pen_mode(self, enabled: bool) -> None:
-        self.pen_mode_changed.emit(bool(enabled))
+        self._emit("pen_mode_changed", bool(enabled))
 
     def hide_overlay(self, timeout: float = 0.3) -> None:
         evt = threading.Event()
-        self.hide_requested.emit(evt)
+        self._emit("hide_requested", evt)
         evt.wait(timeout)
 
     def show_overlay(self, timeout: float = 0.3) -> None:
         evt = threading.Event()
-        self.show_requested.emit(evt)
+        self._emit("show_requested", evt)
         evt.wait(timeout)
 
 

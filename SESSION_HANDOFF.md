@@ -2,7 +2,7 @@
 
 > 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
 > 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
-> 当前 HEAD：见 `git log -1` · 自动化测试：**158 passed, 1 warning**
+> 当前 HEAD：见 `git log -1` · 自动化测试：**159 passed, 1 warning**
 
 ---
 
@@ -30,7 +30,7 @@
 # 1) 基准测试（离线、屏蔽真实 API）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
-# 期望：158 passed, 1 warning (StarletteDeprecationWarning)
+# 期望：159 passed, 1 warning (StarletteDeprecationWarning)
 
 # 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
 ./scripts/start.sh
@@ -132,6 +132,7 @@ deepdive/
 - 单实例文件锁 `~/.deepdive/client.lock`；配置数值非法自动回退/夹紧；优雅退出关闭 HTTP/SQLite；悬浮层 paint 异常隔离
 - 模型能力缓存：按 endpoint+model 持久化已验证 `json_schema/json_object` 组合；错误分类（仅 400/404/422 降级，401/403 认证失败直接报错，网络/坏 JSON/5xx 不重复上传）
 - 请求真正可取消（asyncio task cancel，停止/纠偏/休眠立即中断在途 `/api/plan`）
+- 跨线程 UI 安全：`OverlayBridge` 方法检测调用线程，非主线程写入 `SimpleQueue` 并 `QCoreApplication.postEvent(QEvent.User)` 唤醒主线程统一 emit；避免 PySide6 跨线程信号/GC 竞态（真机 SIGSEGV/SIGBUS 修复）；`faulthandler.enable(all_threads=True)`
 
 ### 界面与产品化
 - 悬浮层：红笔、draw（arrow/line/circle/rect/text/highlight）、Callout（颜色可定制）、标注、Toast、状态胶囊
@@ -166,7 +167,7 @@ deepdive/
 
 ---
 
-## 5. 测试体系（158 项）
+## 5. 测试体系（159 项）
 
 - `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
 - `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
@@ -201,6 +202,7 @@ deepdive/
 - `tests/test_p29.py`：设置面板语音命令（不误触系统设置/不调用模型）、文字输入条历史 ↑↓ 回溯与草稿恢复
 - `tests/test_p30.py`：浅色外观主题（`_surface/_ink` 调色、设置面板开关持久化 + `theme_changed` 广播、设置面板/文字输入条样式实时切换）
 - `tests/test_p31.py`：真机观测到的空动作澄清循环修复（`done=false + actions=[]` 立即结束 `clarified`/`no_actions`，不空转 max_steps）+ prompt 第 17 条
+- `tests/test_p32.py`：后台线程调用 `OverlayBridge` 信号必须经主线程队列 + `postEvent` 派发（不在工作线程直接 emit）
 
 测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
 
@@ -215,7 +217,7 @@ deepdive/
 5. **未与 ChatGPT Skydive 同机定量对比**；模型实际表现依赖 DeepSeek-V4.1-Flash 的视觉定位能力和提示词。
 6. **无独立会话历史 UI**：已有图形化设置面板（托盘 → 设置…，`SettingsWindow`）与深/浅外观主题；尚未做单独的会话历史浏览器。
 7. **未做**：记忆截图缩略图、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
-8. **近期补齐（五轮）**：① 连续流隐私门控读取时立即生效（修时序 flake）；② `查找记忆 <关键词/昨天/最近3天/本周>` 深度回溯；③ `用量` 今日遥测卡片；④ 启动权限分步引导 + 一次性欢迎卡片；⑤ 图形化设置面板（语音回复/鼠标速度/点击动画/悬停/连续流开关与间隔/截图宽度/JPEG/记忆开关；即时生效并持久化 `prefs.json`；菜单项“设置…”）；⑥ prefs 优先级 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`_DOTENV_KEYS` 跟踪 .env 来源，面板改动不会被 .env 默认值压掉）；⑦ 设置面板新增状态胶囊/控制条实时显示开关；⑧ 托盘新增「搜索记忆…」预填文字输入条；⑨ 设置面板新增「登录时自动启动」（`autostart.py` 写 `~/Library/LaunchAgents/com.deepdive.client.autostart.plist`，优先 `open -a dist/DeepDive.app` 否则 `scripts/start.sh`，`launchctl bootstrap/bootout` 尽力而为，失败回滚勾选并 Toast）；⑩ `build_app.sh` 自动同步版本号 + 生成 `AppIcon.icns` + 效率分类；⑪ 「设置面板/显示设置」语音命令打开设置面板；⑫ 文字输入条 ↑/↓ 历史回溯（最近 50 条、去重、保留草稿）；⑬ 深色/浅色外观主题（`CONFIG.light_theme` / `DEEPDIVE_LIGHT_THEME` / prefs；`overlay._surface/_ink/_border` 调色，覆盖卡片/标注/Toast/状态胶囊/停止/确认/控制条/设置面板/文字输入条；`bridge.theme_changed` 实时重绘；模型显式 `bg_color/fg_color` 仍优先）；⑭ 真机运行发现模型澄清回复 `done=false, actions=[]` 会空转到 max_steps（10 次重复上传 + 13s）：现在客户端立即结束为 `clarified`（speak 显示 9s 卡片）或 `no_actions`，并在系统 prompt 加第 17 条要求澄清时 `done=true, actions=[]`。
+8. **近期补齐（五轮）**：① 连续流隐私门控读取时立即生效（修时序 flake）；② `查找记忆 <关键词/昨天/最近3天/本周>` 深度回溯；③ `用量` 今日遥测卡片；④ 启动权限分步引导 + 一次性欢迎卡片；⑤ 图形化设置面板（语音回复/鼠标速度/点击动画/悬停/连续流开关与间隔/截图宽度/JPEG/记忆开关；即时生效并持久化 `prefs.json`；菜单项“设置…”）；⑥ prefs 优先级 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`_DOTENV_KEYS` 跟踪 .env 来源，面板改动不会被 .env 默认值压掉）；⑦ 设置面板新增状态胶囊/控制条实时显示开关；⑧ 托盘新增「搜索记忆…」预填文字输入条；⑨ 设置面板新增「登录时自动启动」（`autostart.py` 写 `~/Library/LaunchAgents/com.deepdive.client.autostart.plist`，优先 `open -a dist/DeepDive.app` 否则 `scripts/start.sh`，`launchctl bootstrap/bootout` 尽力而为，失败回滚勾选并 Toast）；⑩ `build_app.sh` 自动同步版本号 + 生成 `AppIcon.icns` + 效率分类；⑪ 「设置面板/显示设置」语音命令打开设置面板；⑫ 文字输入条 ↑/↓ 历史回溯（最近 50 条、去重、保留草稿）；⑬ 深色/浅色外观主题（`CONFIG.light_theme` / `DEEPDIVE_LIGHT_THEME` / prefs；`overlay._surface/_ink/_border` 调色，覆盖卡片/标注/Toast/状态胶囊/停止/确认/控制条/设置面板/文字输入条；`bridge.theme_changed` 实时重绘；模型显式 `bg_color/fg_color` 仍优先）；⑭ 真机运行发现模型澄清回复 `done=false, actions=[]` 会空转到 max_steps（10 次重复上传 + 13s）：现在客户端立即结束为 `clarified`（speak 显示 9s 卡片）或 `no_actions`，并在系统 prompt 加第 17 条要求澄清时 `done=true, actions=[]`；⑮ 修复真机退出/运行中段错误（SIGSEGV/SIGBUS）：`OverlayBridge` 所有方法在非主线程调用时改为入队 + `QCoreApplication.postEvent(QEvent.User)` 唤醒主线程统一 emit，绝不在后台线程直接 emit PySide 信号；主题信号改绑定方法；退出时 `_cleanup` 幂等隐藏窗口 + flush + `os._exit` 跳过 Qt 包装器析构竞态；`faulthandler.enable(all_threads=True)` 便于后续抓线程栈。
 
 ---
 
