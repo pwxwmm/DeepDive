@@ -84,7 +84,7 @@ def capture_jpeg(
     quality: int | None = None,
     before: Callable[[], None] | None = None,
     after: Callable[[], None] | None = None,
-    max_width: int = 1920,
+    max_width: int | None = None,
 ) -> tuple[str, int, int, bytes]:
     """Capture the main screen, composite the user's red ink, return JPEG base64.
 
@@ -107,9 +107,10 @@ def capture_jpeg(
                 x0, y0 = pts[0]
                 draw.ellipse([x0 - radius, y0 - radius, x0 + radius, y0 + radius], fill=(255, 45, 60))
 
-    if img.width > max_width:
-        ratio = max_width / float(img.width)
-        img = img.resize((max_width, max(1, int(img.height * ratio))), Image.LANCZOS)
+    limit = int(CONFIG.image_max_width if max_width is None else max(320, int(max_width)))
+    if img.width > limit:
+        ratio = limit / float(img.width)
+        img = img.resize((limit, max(1, int(img.height * ratio))), Image.LANCZOS)
 
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=int(q), optimize=True)

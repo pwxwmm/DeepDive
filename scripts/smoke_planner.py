@@ -24,18 +24,46 @@ from PIL import Image, ImageDraw  # noqa: E402
 from deepdive.config import CONFIG  # noqa: E402
 
 
+def _load_font(size: int):
+    try:
+        from PIL import ImageFont
+
+        for path in (
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
 def make_mock_screen(text: str = "DeepDive 测试窗口") -> str:
     img = Image.new("RGB", (1440, 900), (245, 247, 251))
     d = ImageDraw.Draw(img)
+    font_big = _load_font(28)
+    font_mid = _load_font(20)
+    font_small = _load_font(16)
+
+    def draw(xy, s, fill, font=None):
+        if font is not None:
+            d.text(xy, s, fill=fill, font=font)
+        else:
+            d.text(xy, s, fill=fill)
+
     d.rectangle([0, 0, 1440, 74], fill=(32, 36, 48))
-    d.text((24, 26), "MockApp — DeepDive Smoke Test", fill=(255, 255, 255))
+    draw((24, 22), "MockApp — DeepDive Smoke Test", (255, 255, 255), font_big)
     d.rectangle([120, 160, 1320, 780], fill=(255, 255, 255), outline=(210, 216, 228), width=2)
-    d.text((160, 200), text, fill=(20, 24, 36))
-    d.text((160, 240), "这是一块演示面板：左侧清单、右侧详情、顶部搜索框。", fill=(70, 76, 90))
+    draw((160, 196), text, (20, 24, 36), font_big)
+    draw((160, 244), "这是一块演示面板：左侧清单、右侧详情、顶部搜索框。", (70, 76, 90), font_mid)
     d.rectangle([160, 320, 420, 372], fill=(58, 124, 255))
-    d.text((250, 336), "Primary Action", fill=(255, 255, 255))
+    draw((238, 334), "Primary Action", (255, 255, 255), font_small)
     d.rectangle([460, 320, 700, 372], fill=(235, 238, 245), outline=(180, 190, 205))
-    d.text((520, 336), "Cancel", fill=(40, 44, 56))
+    draw((548, 334), "Cancel", (40, 44, 56), font_small)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=72)
     return base64.b64encode(buf.getvalue()).decode("ascii")

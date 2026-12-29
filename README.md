@@ -189,6 +189,7 @@ cp .env.example .env
 | `DEEPDIVE_TTS_VOICE` | 系统默认 | `say -v` 音色，如 `Tingting` / `Eddy (中文（中国大陆）)` |
 | `DEEPDIVE_VOICEPRINT` | `1` | 声纹锁开关；首次 2 条真实指令自动校准 |
 | `DEEPDIVE_JPEG_QUALITY` | `72` | 截图 JPEG 质量 |
+| `DEEPDIVE_IMAGE_MAX_WIDTH` | `1920` | 发给模型的截图最大宽度（800–2560；降低可加速并减少图像 token） |
 | `DEEPDIVE_SHOW_STATUS` | `1` | 是否显示右下角状态胶囊 |
 | `DEEPDIVE_CURSOR_SPEED` | `1.0` | 鼠标移动/手势速度倍率（0.25–4.0；影响点击滑行、拖拽与相对移动） |
 | `DEEPDIVE_CLICK_ANIMATE` | `1` | 1 = 点击前光标短距离滑行到目标；0 = 直接跳转 |
