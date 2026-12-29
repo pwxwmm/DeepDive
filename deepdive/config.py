@@ -108,6 +108,7 @@ class Config:
     stream_max_age_ms: int = field(default_factory=lambda: _env_int("DEEPDIVE_STREAM_MAX_AGE_MS", 700, 100, 3000))
     show_status: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_STATUS", True))
     show_control_bar: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_CONTROL_BAR", True))
+    light_theme: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_LIGHT_THEME", False))
     max_steps: int = field(default_factory=lambda: _env_int("DEEPDIVE_MAX_STEPS", 10, 1, 50))
     tts_voice: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_TTS_VOICE", ""))
     cursor_speed: float = field(default_factory=lambda: _env_float("DEEPDIVE_CURSOR_SPEED", 1.0, 0.25, 4.0))
@@ -151,6 +152,7 @@ PREF_SPECS: dict[str, tuple[str, str, float | None, float | None]] = {
     "memory_enabled": ("DEEPDIVE_MEMORY_ENABLED", "bool", None, None),
     "show_status": ("DEEPDIVE_SHOW_STATUS", "bool", None, None),
     "show_control_bar": ("DEEPDIVE_SHOW_CONTROL_BAR", "bool", None, None),
+    "light_theme": ("DEEPDIVE_LIGHT_THEME", "bool", None, None),
 }
 
 

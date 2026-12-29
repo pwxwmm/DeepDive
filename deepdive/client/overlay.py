@@ -34,6 +34,27 @@ from ..config import CONFIG, save_prefs
 from . import autostart
 
 
+def _is_light() -> bool:
+    try:
+        return bool(getattr(CONFIG, "light_theme", False))
+    except Exception:
+        return False
+
+
+def _surface(alpha: int = 236) -> QColor:
+    return QColor(248, 249, 252, int(alpha)) if _is_light() else QColor(24, 25, 32, int(alpha))
+
+
+def _ink(alpha: int = 255) -> QColor:
+    return QColor(24, 26, 34, int(alpha)) if _is_light() else QColor(255, 255, 255, int(alpha))
+
+
+def _border(alpha: int = 46) -> QColor:
+    if _is_light():
+        return QColor(30, 36, 50, min(255, int(alpha) + 20))
+    return QColor(255, 255, 255, int(alpha))
+
+
 def _target_screen_geometry() -> Any:
     """Qt geometry of the configured display (multi-monitor aware, clamped)."""
     screens = QApplication.screens()
@@ -109,6 +130,7 @@ class OverlayBridge(QObject):
     settings_changed = Signal(dict)
     show_status_changed = Signal(bool)
     show_control_bar_changed = Signal(bool)
+    theme_changed = Signal(bool)
     quit_requested = Signal()
 
     def set_status(self, text: str) -> None:
@@ -247,6 +269,8 @@ class OverlayWindow(QWidget):
         bridge.show_requested.connect(self._on_show)
         if hasattr(bridge, "show_status_changed"):
             bridge.show_status_changed.connect(self.set_status_enabled)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(lambda *_a: self.update())
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
@@ -506,8 +530,8 @@ class OverlayWindow(QWidget):
         title = str(c.get("title") or "DeepDive 讲解")
         text = str(c.get("text") or "")
         circle = bool(c.get("circle", True))
-        bg_color = self._parse_color(c.get("bg_color"), QColor(24, 25, 32, 236), 236)
-        fg_color = self._parse_color(c.get("fg_color"), QColor(255, 255, 255, 255), 255)
+        bg_color = self._parse_color(c.get("bg_color"), _surface(236), 236)
+        fg_color = self._parse_color(c.get("fg_color"), _ink(255), 255)
         fg_soft = QColor(fg_color.red(), fg_color.green(), fg_color.blue(), 235)
 
         if circle:
@@ -561,7 +585,7 @@ class OverlayWindow(QWidget):
         painter.drawPolygon(QPolygonF([QPointF(tx, ty), p1, p2]))
 
         # card
-        painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
+        painter.setPen(QPen(_border(46), 1.0))
         painter.setBrush(QBrush(bg_color))
         painter.drawRoundedRect(card_rect, 14.0, 14.0)
 
@@ -626,9 +650,9 @@ class OverlayWindow(QWidget):
                 th = fm.height() + 12
                 rect = QRectF(x, y, tw, th)
                 painter.setPen(QPen(color, 1.6))
-                painter.setBrush(QBrush(QColor(24, 25, 32, 235)))
+                painter.setBrush(QBrush(_surface(235)))
                 painter.drawRoundedRect(rect, 9.0, 9.0)
-                painter.setPen(QColor(255, 255, 255))
+                painter.setPen(_ink(255))
                 painter.drawText(rect, Qt.AlignCenter, label)
 
     def _paint_annotation(self, painter: QPainter, a: dict[str, Any]) -> None:
@@ -645,9 +669,9 @@ class OverlayWindow(QWidget):
         th = fm.height() + 8
         rect = QRectF(x + 14, y - th - 8, tw, th)
         painter.setPen(QPen(QColor(255, 90, 70, 220), 1.6))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 225)))
+        painter.setBrush(QBrush(_surface(225)))
         painter.drawRoundedRect(rect, 8.0, 8.0)
-        painter.setPen(QColor(255, 255, 255))
+        painter.setPen(_ink(255))
         painter.drawText(rect, Qt.AlignCenter, label)
         painter.setBrush(QBrush(QColor(255, 90, 70, 230)))
         painter.setPen(Qt.NoPen)
@@ -669,10 +693,10 @@ class OverlayWindow(QWidget):
         x = (w - tw) / 2.0
         y = h - th - 64.0
         rect = QRectF(x, y, tw, th)
-        painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 232)))
+        painter.setPen(QPen(_border(46), 1.0))
+        painter.setBrush(QBrush(_surface(232)))
         painter.drawRoundedRect(rect, 16.0, 16.0)
-        painter.setPen(QColor(240, 241, 246))
+        painter.setPen(_ink(240))
         painter.drawText(QRectF(x + 18.0, y + 9.0, tw - 36.0, th - 18.0), Qt.TextWordWrap | Qt.AlignCenter, text)
 
     def _paint_hint(self, painter: QPainter, text: str) -> None:
@@ -684,9 +708,9 @@ class OverlayWindow(QWidget):
         tw = fm.horizontalAdvance(text) + 32
         rect = QRectF((w - tw) / 2.0, 16.0, tw, 34.0)
         painter.setPen(QPen(QColor(255, 90, 70, 190), 1.2))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 228)))
+        painter.setBrush(QBrush(_surface(228)))
         painter.drawRoundedRect(rect, 17.0, 17.0)
-        painter.setPen(QColor(255, 255, 255))
+        painter.setPen(_ink(255))
         painter.drawText(rect, Qt.AlignCenter, text)
 
     def _paint_status(self, painter: QPainter) -> None:
@@ -700,14 +724,14 @@ class OverlayWindow(QWidget):
         tw = fm.horizontalAdvance(text) + 36
         th = 28.0
         rect = QRectF(w - tw - 16.0, h - th - 16.0, tw, th)
-        painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 190)))
+        painter.setPen(QPen(_border(36), 1.0))
+        painter.setBrush(QBrush(_surface(190)))
         painter.drawRoundedRect(rect, 14.0, 14.0)
         color = STATUS_COLORS.get(self._status_key, STATUS_COLORS["listening"])
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
         painter.drawEllipse(QPointF(rect.x() + 14.0, rect.center().y()), 4.0, 4.0)
-        painter.setPen(QColor(235, 236, 242))
+        painter.setPen(_ink(235))
         painter.drawText(QRectF(rect.x() + 24.0, rect.y(), tw - 28.0, th), Qt.AlignVCenter | Qt.AlignLeft, text)
 
 
@@ -730,6 +754,8 @@ class StopButtonWindow(QWidget):
         bridge.busy_changed.connect(self.set_busy)
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(lambda *_a: self.update())
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
@@ -775,8 +801,8 @@ class StopButtonWindow(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        painter.setPen(QPen(QColor(255, 255, 255, 54), 1.0))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 236)))
+        painter.setPen(QPen(_border(54), 1.0))
+        painter.setBrush(QBrush(_surface(236)))
         painter.drawRoundedRect(rect, 18.0, 18.0)
         # red stop square
         painter.setPen(Qt.NoPen)
@@ -785,7 +811,7 @@ class StopButtonWindow(QWidget):
         font = QFont("PingFang SC", 12)
         font.setBold(True)
         painter.setFont(font)
-        painter.setPen(QColor(255, 255, 255))
+        painter.setPen(_ink(255))
         painter.drawText(QRectF(36.0, 0.0, 76.0, self.height()), Qt.AlignVCenter | Qt.AlignLeft, "停止  Esc")
         painter.end()
 
@@ -809,6 +835,8 @@ class ConfirmBarWindow(QWidget):
         bridge.confirm_ui_changed.connect(self.set_pending)
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(lambda *_a: self.update())
 
     def set_pending(self, pending: bool) -> None:
         self._pending = bool(pending)
@@ -870,9 +898,9 @@ class ConfirmBarWindow(QWidget):
         painter.setPen(QColor(255, 255, 255))
         painter.drawText(confirm_rect, Qt.AlignCenter, "确认执行")
         painter.setPen(QPen(QColor(255, 90, 80, 150), 1.2))
-        painter.setBrush(QBrush(QColor(24, 25, 32, 235)))
+        painter.setBrush(QBrush(_surface(235)))
         painter.drawRoundedRect(cancel_rect, 16.0, 16.0)
-        painter.setPen(QColor(255, 220, 216))
+        painter.setPen(QColor(180, 40, 30) if _is_light() else QColor(255, 220, 216))
         painter.drawText(cancel_rect, Qt.AlignCenter, "取消")
         painter.end()
 
@@ -909,6 +937,8 @@ class ControlBarWindow(QWidget):
         bridge.paused_changed.connect(self.set_paused)
         if hasattr(bridge, "show_control_bar_changed"):
             bridge.show_control_bar_changed.connect(self.set_bar_visible)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(lambda *_a: self.update())
         self._place()
 
     def set_paused(self, paused: bool) -> None:
@@ -1017,8 +1047,8 @@ class ControlBarWindow(QWidget):
         try:
             painter.setRenderHint(QPainter.Antialiasing, True)
             rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-            painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
-            painter.setBrush(QBrush(QColor(24, 25, 32, 205)))
+            painter.setPen(QPen(_border(46), 1.0))
+            painter.setBrush(QBrush(_surface(205)))
             painter.drawRoundedRect(rect, 20.0, 20.0)
             margin = 8.0
             n = len(self.BUTTONS)
@@ -1036,14 +1066,14 @@ class ControlBarWindow(QWidget):
                     painter.setBrush(QBrush(QColor(255, 159, 10, 220)))
                     painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 14.0, 14.0)
                 elif key == "end":
-                    painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+                    painter.setPen(QPen(_border(36), 1.0))
                     painter.setBrush(Qt.NoBrush)
                     painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 12.0, 12.0)
                 if i > 0:
-                    painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+                    painter.setPen(QPen(_border(28), 1.0))
                     xline = margin + i * bw
                     painter.drawLine(QPointF(xline, 10.0), QPointF(xline, self.height() - 10.0))
-                text_color = QColor(255, 255, 255) if key == "stop" else QColor(235, 236, 242)
+                text_color = QColor(255, 255, 255) if key == "stop" else _ink(235)
                 painter.setPen(text_color)
                 painter.drawText(cell, Qt.AlignCenter, label)
         finally:
@@ -1062,17 +1092,7 @@ class SettingsWindow(QWidget):
             Qt.Dialog | Qt.WindowStaysOnTopHint | Qt.WindowTitleHint | Qt.WindowCloseButtonHint
         )
         self.setMinimumWidth(440)
-        self.setStyleSheet(
-            "QWidget { background: #171922; color: #eef0f6; font-size: 13px; }"
-            "QLabel#title { font-size: 17px; font-weight: 600; }"
-            "QLabel#hint { color: #9aa0b4; font-size: 11px; }"
-            "QCheckBox { spacing: 8px; }"
-            "QSpinBox, QDoubleSpinBox { background: #232634; color: #ffffff; "
-            "border: 1px solid #3a3f52; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
-            "QPushButton { background: #3a7cff; color: #ffffff; border: none; "
-            "border-radius: 8px; padding: 6px 18px; }"
-            "QPushButton:hover { background: #4d8bff; }"
-        )
+        self._apply_theme()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 14)
         outer.setSpacing(10)
@@ -1110,6 +1130,7 @@ class SettingsWindow(QWidget):
         self.show_control_bar = QCheckBox("显示可移动控制条")
         self.autostart = QCheckBox("登录时自动启动 DeepDive")
         self.autostart.setToolTip("登录后后台启动本地网关与客户端（写入 ~/Library/LaunchAgents）")
+        self.light_theme = QCheckBox("浅色外观（卡片与面板）")
 
         form.addRow("语音回复", self.voice)
         form.addRow("鼠标速度", self.cursor_speed)
@@ -1123,6 +1144,7 @@ class SettingsWindow(QWidget):
         form.addRow("状态胶囊", self.show_status)
         form.addRow("控制条", self.show_control_bar)
         form.addRow("登录自启", self.autostart)
+        form.addRow("外观主题", self.light_theme)
         outer.addLayout(form)
 
         hint = QLabel("修改立即生效并保存到 ~/.deepdive/prefs.json（进程环境变量优先于面板，面板优先于 .env）。")
@@ -1145,6 +1167,7 @@ class SettingsWindow(QWidget):
         self.memory.toggled.connect(self._on_change)
         self.show_status.toggled.connect(self._on_change)
         self.show_control_bar.toggled.connect(self._on_change)
+        self.light_theme.toggled.connect(self._on_change)
         self.autostart.toggled.connect(self._on_autostart_toggled)
         bridge.settings_requested.connect(self.show_settings)
         bridge.voice_reply_changed.connect(self._sync_voice_reply)
@@ -1164,6 +1187,7 @@ class SettingsWindow(QWidget):
             self.memory.setChecked(bool(CONFIG.memory_enabled))
             self.show_status.setChecked(bool(CONFIG.show_status))
             self.show_control_bar.setChecked(bool(CONFIG.show_control_bar))
+            self.light_theme.setChecked(bool(getattr(CONFIG, "light_theme", False)))
             try:
                 self.autostart.setChecked(bool(autostart.is_enabled()))
             except Exception:
@@ -1184,6 +1208,7 @@ class SettingsWindow(QWidget):
             "memory_enabled": bool(self.memory.isChecked()),
             "show_status": bool(self.show_status.isChecked()),
             "show_control_bar": bool(self.show_control_bar.isChecked()),
+            "light_theme": bool(self.light_theme.isChecked()),
         }
 
     def _on_change(self, *_args: Any) -> None:
@@ -1208,6 +1233,38 @@ class SettingsWindow(QWidget):
             self.bridge.show_control_bar_changed.emit(bool(changes["show_control_bar"]))
         except Exception:
             pass
+        if "light_theme" in changes:
+            self._apply_theme()
+            try:
+                self.bridge.theme_changed.emit(bool(changes["light_theme"]))
+            except Exception:
+                pass
+
+    def _apply_theme(self) -> None:
+        if _is_light():
+            self.setStyleSheet(
+                "QWidget { background: #f7f8fb; color: #1a1c24; font-size: 13px; }"
+                "QLabel#title { font-size: 17px; font-weight: 600; }"
+                "QLabel#hint { color: #5f667d; font-size: 11px; }"
+                "QCheckBox { spacing: 8px; }"
+                "QSpinBox, QDoubleSpinBox { background: #ffffff; color: #1a1c24; "
+                "border: 1px solid #c6ccda; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
+                "QPushButton { background: #3a7cff; color: #ffffff; border: none; "
+                "border-radius: 8px; padding: 6px 18px; }"
+                "QPushButton:hover { background: #2f6ef0; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QWidget { background: #171922; color: #eef0f6; font-size: 13px; }"
+                "QLabel#title { font-size: 17px; font-weight: 600; }"
+                "QLabel#hint { color: #9aa0b4; font-size: 11px; }"
+                "QCheckBox { spacing: 8px; }"
+                "QSpinBox, QDoubleSpinBox { background: #232634; color: #ffffff; "
+                "border: 1px solid #3a3f52; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
+                "QPushButton { background: #3a7cff; color: #ffffff; border: none; "
+                "border-radius: 8px; padding: 6px 18px; }"
+                "QPushButton:hover { background: #4d8bff; }"
+            )
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         if self._loading:
@@ -1282,17 +1339,29 @@ class TextInputWindow(QWidget):
         self._history: list[str] = []
         self._history_pos: int | None = None
         self._history_draft = ""
-        self._edit.setStyleSheet(
-            "QLineEdit { background: rgba(20, 22, 30, 240); color: #ffffff; "
-            "border: 1px solid rgba(255, 255, 255, 80); border-radius: 16px; "
-            "padding: 8px 16px; font-size: 15px; }"
-        )
+        self._apply_theme_style()
         self._edit.setGeometry(4, 4, 652, 50)
         self._edit.installEventFilter(self)
         bridge.text_input_requested.connect(self.show_input)
         if hasattr(bridge, "text_input_prefill"):
             bridge.text_input_prefill.connect(self.show_input_with_prefill)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(lambda *_a: self._apply_theme_style())
         self.hide()
+
+    def _apply_theme_style(self) -> None:
+        if _is_light():
+            self._edit.setStyleSheet(
+                "QLineEdit { background: rgba(248, 249, 252, 246); color: #1a1c24; "
+                "border: 1px solid rgba(30, 36, 50, 80); border-radius: 16px; "
+                "padding: 8px 16px; font-size: 15px; }"
+            )
+        else:
+            self._edit.setStyleSheet(
+                "QLineEdit { background: rgba(20, 22, 30, 240); color: #ffffff; "
+                "border: 1px solid rgba(255, 255, 255, 80); border-radius: 16px; "
+                "padding: 8px 16px; font-size: 15px; }"
+            )
 
     def show_input_with_prefill(self, prefill: str) -> None:
         self.show_input()
