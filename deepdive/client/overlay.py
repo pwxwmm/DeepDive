@@ -19,6 +19,21 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
+from ..config import CONFIG
+
+
+def _target_screen_geometry() -> Any:
+    """Qt geometry of the configured display (multi-monitor aware, clamped)."""
+    screens = QApplication.screens()
+    if not screens:
+        return None
+    try:
+        idx = int(getattr(CONFIG, "display_index", 0) or 0)
+    except Exception:
+        idx = 0
+    idx = max(0, min(idx, len(screens) - 1))
+    return screens[idx].geometry()
+
 
 class InkState:
     """Thread-safe store of user red-pen strokes in normalized 0..1000 coords."""
@@ -64,6 +79,8 @@ class OverlayBridge(QObject):
     hide_requested = Signal(object)
     show_requested = Signal(object)
     stop_requested = Signal()
+    pause_toggle_requested = Signal()
+    end_session_requested = Signal()
     confirm_requested = Signal()
     cancel_requested = Signal()
     confirm_ui_changed = Signal(bool)
@@ -96,6 +113,12 @@ class OverlayBridge(QObject):
 
     def request_stop(self) -> None:
         self.stop_requested.emit()
+
+    def request_pause_toggle(self) -> None:
+        self.pause_toggle_requested.emit()
+
+    def request_end_session(self) -> None:
+        self.end_session_requested.emit()
 
     def request_confirm(self) -> None:
         self.confirm_requested.emit()
@@ -176,8 +199,7 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
-        screen = QApplication.primaryScreen()
-        geo = screen.geometry() if screen is not None else None
+        geo = _target_screen_geometry()
         if geo is not None:
             self.setGeometry(geo)
         self.setMouseTracking(True)
@@ -676,8 +698,7 @@ class StopButtonWindow(QWidget):
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         if self._busy:
-            screen = QApplication.primaryScreen()
-            geo = screen.geometry() if screen is not None else None
+            geo = _target_screen_geometry()
             if geo is not None:
                 self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 12)
             self.show()
@@ -756,8 +777,7 @@ class ConfirmBarWindow(QWidget):
     def set_pending(self, pending: bool) -> None:
         self._pending = bool(pending)
         if self._pending:
-            screen = QApplication.primaryScreen()
-            geo = screen.geometry() if screen is not None else None
+            geo = _target_screen_geometry()
             if geo is not None:
                 self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 56)
             self.show()
@@ -821,6 +841,162 @@ class ConfirmBarWindow(QWidget):
         painter.end()
 
 
+class ControlBarWindow(QWidget):
+    """Movable compact session control bar: listen/sleep, text, pause, stop, end."""
+
+    BUTTONS = (
+        ("awake", "听/休"),
+        ("text", "文字"),
+        ("pause", "暂停"),
+        ("stop", "停止"),
+        ("end", "结束"),
+    )
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._ns_win: Any = None
+        self._dragging = False
+        self._drag_offset = None
+        self._paused = False
+        self._pressed_btn = ""
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFixedSize(320, 40)
+        self.setCursor(Qt.OpenHandCursor)
+        bridge.hide_requested.connect(self._on_hide)
+        bridge.show_requested.connect(self._on_show)
+        self._place()
+
+    def _place(self) -> None:
+        geo = _target_screen_geometry()
+        if geo is not None:
+            self.move(geo.x() + 18, geo.y() + geo.height() - self.height() - 46)
+
+    def _button_hit(self, x: float, y: float) -> str:
+        if not (0 <= y <= self.height()):
+            return ""
+        margin = 8.0
+        n = len(self.BUTTONS)
+        bw = (self.width() - margin * 2) / n
+        if x < margin or x > self.width() - margin:
+            return ""
+        idx = int((x - margin) / bw)
+        if 0 <= idx < n:
+            return self.BUTTONS[idx][0]
+        return ""
+
+    def _activate(self, name: str) -> None:
+        if name == "awake":
+            self.bridge.toggle_awake_requested.emit()
+        elif name == "text":
+            self.bridge.text_input_requested.emit()
+        elif name == "pause":
+            self._paused = not self._paused
+            self.bridge.pause_toggle_requested.emit()
+            self.update()
+        elif name == "stop":
+            self.bridge.stop_requested.emit()
+        elif name == "end":
+            self._paused = False
+            self.bridge.end_session_requested.emit()
+            self.update()
+
+    def _on_hide(self, evt: threading.Event) -> None:
+        self.hide()
+
+    def _on_show(self, evt: threading.Event) -> None:
+        self.show()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        try:
+            if QApplication.platformName() != "cocoa":
+                return
+            import objc
+            from ctypes import c_void_p
+
+            view = objc.objc_object(c_void_p=c_void_p(int(self.winId())))
+            ns_win = view.window() if view is not None else None
+            if ns_win is not None:
+                self._ns_win = ns_win
+                ns_win.setSharingType_(0)
+                ns_win.setIgnoresMouseEvents_(False)
+        except Exception:
+            self._ns_win = None
+
+    def mousePressEvent(self, event: Any) -> None:
+        if getattr(event, "button", lambda: None)() != Qt.LeftButton:
+            return
+        pos = event.position() if hasattr(event, "position") else None
+        x = float(pos.x()) if pos is not None else 0.0
+        y = float(pos.y()) if pos is not None else 0.0
+        name = self._button_hit(x, y)
+        if name:
+            self._pressed_btn = name
+            self._activate(name)
+            return
+        self._dragging = True
+        self.setCursor(Qt.ClosedHandCursor)
+        try:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        except Exception:
+            self._drag_offset = None
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if self._dragging and self._drag_offset is not None and hasattr(event, "globalPosition"):
+            try:
+                self.move(event.globalPosition().toPoint() - self._drag_offset)
+            except Exception:
+                pass
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        self._dragging = False
+        self._drag_offset = None
+        self._pressed_btn = ""
+        self.setCursor(Qt.OpenHandCursor)
+
+    def paintEvent(self, event: Any) -> None:
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+            painter.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
+            painter.setBrush(QBrush(QColor(24, 25, 32, 205)))
+            painter.drawRoundedRect(rect, 20.0, 20.0)
+            margin = 8.0
+            n = len(self.BUTTONS)
+            bw = (self.width() - margin * 2) / n
+            font = QFont("PingFang SC", 11)
+            painter.setFont(font)
+            for i, (key, label) in enumerate(self.BUTTONS):
+                cell = QRectF(margin + i * bw, 4.0, bw, self.height() - 8.0)
+                if key == "stop":
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(QColor(255, 69, 58, 215)))
+                    painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 14.0, 14.0)
+                elif key == "pause" and self._paused:
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(QColor(255, 159, 10, 220)))
+                    painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 14.0, 14.0)
+                elif key == "end":
+                    painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 12.0, 12.0)
+                if i > 0:
+                    painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+                    xline = margin + i * bw
+                    painter.drawLine(QPointF(xline, 10.0), QPointF(xline, self.height() - 10.0))
+                text_color = QColor(255, 255, 255) if key == "stop" else QColor(235, 236, 242)
+                painter.setPen(text_color)
+                painter.drawText(cell, Qt.AlignCenter, label)
+        finally:
+            painter.end()
+
+
 class TextInputWindow(QWidget):
     """Skydive-style mixed input: type instructions and press Enter."""
 
@@ -865,8 +1041,7 @@ class TextInputWindow(QWidget):
             pass
 
     def show_input(self) -> None:
-        screen = QApplication.primaryScreen()
-        geo = screen.geometry() if screen is not None else None
+        geo = _target_screen_geometry()
         if geo is not None:
             self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 72)
         self.show()

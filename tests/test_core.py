@@ -393,10 +393,31 @@ def _make_controller(monkeypatch, client, ink_hook=None):
         def record(self, event):
             self.events.append(dict(event))
 
+    class FakeScreenStream:
+        def __init__(self, *a, **k):
+            self.running = False
+            self.started = 0
+            self.stopped = 0
+
+        def start(self):
+            self.running = True
+            self.started += 1
+
+        def stop(self):
+            self.running = False
+            self.stopped += 1
+
+        def latest(self, max_age_s=None):
+            return None
+
+        def stats(self):
+            return {"frames": 0, "changed": 0, "errors": 0}
+
     monkeypatch.setattr(app_mod, "AudioEngine", FakeAudio)
     monkeypatch.setattr(app_mod, "MacExecutor", FakeExecutor)
     monkeypatch.setattr(app_mod, "MemoryStore", FakeMemory)
     monkeypatch.setattr(app_mod, "Telemetry", FakeTelemetry)
+    monkeypatch.setattr(app_mod, "ScreenStream", FakeScreenStream)
     monkeypatch.setattr(app_mod, "capture_jpeg", lambda **kw: ("FRAME", 1440, 900, b"jpeg"))
     monkeypatch.setattr(
         app_mod,
@@ -417,6 +438,7 @@ def _make_controller(monkeypatch, client, ink_hook=None):
     monkeypatch.setattr(app_mod, "frontmost_app", lambda: {"app": "MockApp", "pid": 1, "bundle_id": ""})
     monkeypatch.setattr(app_mod, "frontmost_title", lambda pid=None: "")
     monkeypatch.setattr(app_mod, "get_screen_size", lambda: (1440, 900))
+    monkeypatch.setattr(app_mod, "get_screen_origin", lambda: (0, 0))
 
     bridge = _FakeBridge()
     from deepdive.client.overlay import InkState

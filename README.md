@@ -47,7 +47,7 @@
 - **句末前提前首步**：仅在**已校准主人声纹（或显式关闭声纹锁）**、连续两个半句都给出明确「打开 已知应用」时，直接提前打开该应用（低风险、可逆，不经过模型）；若最终识别到「不对 / 换成… / 其他应用」或停止/清除，立即把前台恢复为之前的应用并记录撤销；若最终句确认或继续说「然后…」，则把 `early_opened` 提示交给规划模型，避免重复打开。该提前动作只限常见的 `open_app` 白名单别名，不执行输入、点击、发送等任何其他操作。
 
 ### 2. 看屏与原生执行（macOS）
-- **视觉输入**：`screencapture` 获取主屏画面，自动合成红笔圈选；JPEG 控制体积，每步重新取帧，杜绝多步任务看旧图误点。
+- **视觉输入**：`screencapture` 获取所选显示器画面，自动合成红笔圈选；JPEG 控制体积。任务期间后台有界连续屏幕流（`ScreenStream`，约每 0.55s 一帧，只保留最新帧与少量变化帧）持续观察，每步优先复用新鲜缓存帧，带红笔或过旧时直接重取帧。支持 `DEEPDIVE_DISPLAY_INDEX` 选择显示器（含负原点坐标换算）。
 - **辅助功能树**：通过 macOS Accessibility API 提取前台窗口可交互控件（按钮/输入框/链接/菜单项等）及归一化 `0..1000` 坐标，与截图一起交给模型。
 - **原生动作执行**：Quartz CGEvent / AppKit —— 点击、双击、右键、粘贴输入、快捷键、滚动、拖拽、长按、相对移动、切换/打开应用（Calculator、TextEdit、Safari、Chrome、Terminal、System Settings、Finder、Notes、Mail、WeChat、VS Code、URL 等）。
 - **多步状态账本与任务终态**：`plan / completed / next_step / progress / done`，最多 10 步闭环；重复动作卡死检测 `STUCK_WARNING`；动作后自动等待界面稳定。任务终态区分 `completed / action_failed / verification_failed / stale_observation / rejected_invalid / cancelled / max_steps / model_error` 等，动作失败或步数耗尽不会被记忆误记为“已完成”。
@@ -63,6 +63,7 @@
 - **状态胶囊**：右下角实时显示聆听中 / 思考中 / 执行中 / 纠正 / 休眠。
 - **反馈生命周期**：任务结束后讲解卡片 / 图形 / 字幕保留至各自时效自动消失，不随任务结束被清空；`Esc` 或说/输入「清除」可立即清空全部标注。
 - **屏幕停止按钮**：任务执行期间顶部出现「■ 停止 Esc」可点击按钮。
+- **可移动控制条**：左下角悬浮控制条（可拖动）：`听/休` 切换麦克风、`文字` 输入条、`暂停`（下一步前暂停，点击继续）、`停止` 当前任务、`结束` 结束会话并休眠；`DEEPDIVE_SHOW_CONTROL_BAR=0` 可关闭。
 - **隐私隐身**：所有悬浮窗口设置 `NSWindowSharingNone`，截图前还会瞬时隐藏，避免遮挡或污染模型视野。
 - **隐私窗口保护**：默认跳过密码管理器/钱包（1Password、Bitwarden、钥匙串、Passwords/密码、Wallet 等）以及无痕/隐私浏览窗口，不做截屏、不读 AX、不向模型发送任何内容；可用 `DEEPDIVE_PRIVATE_APPS` 追加应用名。
 - **AX 输入值不外传**：安全输入框（`AXSecureTextField`）完全跳过；普通输入框只发送标签/占位符，不把 AXValue（未发送草稿、收件人等）当标题发给模型，输入值只在本地参与确认指纹哈希。
@@ -191,6 +192,11 @@ cp .env.example .env
 | `DEEPDIVE_JPEG_QUALITY` | `72` | 截图 JPEG 质量 |
 | `DEEPDIVE_IMAGE_MAX_WIDTH` | `1920` | 发给模型的截图最大宽度（800–2560；降低可加速并减少图像 token） |
 | `DEEPDIVE_SHOW_STATUS` | `1` | 是否显示右下角状态胶囊 |
+| `DEEPDIVE_SHOW_CONTROL_BAR` | `1` | 是否显示可移动会话控制条 |
+| `DEEPDIVE_DISPLAY_INDEX` | `0` | 目标显示器索引（0 = 主屏/菜单栏屏） |
+| `DEEPDIVE_STREAM_ENABLED` | `1` | 任务期间启用有界连续屏幕流缓存 |
+| `DEEPDIVE_STREAM_INTERVAL_MS` | `550` | 屏幕流采样间隔（200–5000ms） |
+| `DEEPDIVE_STREAM_MAX_AGE_MS` | `700` | 缓存帧最大可复用时长（100–3000ms） |
 | `DEEPDIVE_CURSOR_SPEED` | `1.0` | 鼠标移动/手势速度倍率（0.25–4.0；影响点击滑行、拖拽与相对移动） |
 | `DEEPDIVE_CLICK_ANIMATE` | `1` | 1 = 点击前光标短距离滑行到目标；0 = 直接跳转 |
 | `DEEPDIVE_CLICK_HOVER_MS` | `20` | 光标到达点击目标后的悬停稳定时间（ms） |
@@ -258,13 +264,25 @@ deepdive/
 .venv/bin/python scripts/metrics_report.py
 ```
 
+## 打包为 macOS `.app`
+
+```bash
+./scripts/build_app.sh            # 生成 dist/DeepDive.app
+open dist/DeepDive.app            # 启动本地网关 + 客户端（LSUIElement，无 Dock 图标）
+```
+
+`.app` 使用固定 bundle id `com.deepdive.client` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。当前 `.app` 包装本地 checkout 与 `.venv`，移动仓库后需重新运行 `build_app.sh`；独立分发仍需 PyInstaller/py2app 冻结构建。
+
 ## 已知限制 / 路线图
 
-- [ ] Windows 客户端适配（当前仅 macOS）
-- [ ] 多显示器支持（当前只覆盖主屏）
-- [ ] 连续视频流式看屏（当前为每步新鲜帧 + AX 树）
+- [x] 可移动统一控制条（听/休、文字、暂停、停止、结束）
+- [x] 多显示器坐标换算与显示器选择（`DEEPDIVE_DISPLAY_INDEX`）
+- [x] 有界连续屏幕流缓存（最新帧 + 变化帧）
+- [x] `.app` 打包脚本
+- [ ] Windows 适配：已提供实验性 `windows_backend.py`（PIL ImageGrab 截屏、ctypes 键鼠/窗口/剪贴板、无 AX 树视觉定位），**尚未在真实 Windows 上验证**，且缺 UIA 控件树
+- [ ] 真正实时视频流式模型接入（需支持连续视频输入的模型/协议；当前为新鲜帧 + 连续屏幕流缓存）
 - [ ] 记忆缩略图与按时间/关键词的深度回溯
-- [ ] 打包 `.app` 与更完善的首次权限引导
+- [ ] 独立分发级 `.app` 冻结打包与首次权限分步引导
 - [ ] 模型侧更细粒度的语音流式直连与更低首字延迟
 
 ## 致谢

@@ -33,15 +33,38 @@ from ..safety import (
     targets_unchanged,
 )
 from .audio import AudioEngine, Transcript
-from .ax import collect_context, frontmost_app, frontmost_title, is_trusted, list_open_windows
-from .capture import capture_jpeg, get_screen_size
-from .executor import APP_ALIASES, MacExecutor
+if sys.platform == "win32":  # experimental Windows backend (vision-only, no UIA yet)
+    from .windows_backend import (
+        APP_ALIASES,
+        WindowsExecutor as MacExecutor,
+        capture_jpeg,
+        collect_context,
+        frontmost_app,
+        frontmost_title,
+        get_screen_origin,
+        get_screen_size,
+        is_trusted,
+        list_open_windows,
+    )
+else:
+    from .ax import collect_context, frontmost_app, frontmost_title, is_trusted, list_open_windows
+    from .capture import capture_jpeg, get_screen_origin, get_screen_size
+    from .executor import APP_ALIASES, MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
 from .memory import MemoryStore
 from ..metrics import Telemetry
-from .overlay import ConfirmBarWindow, InkState, OverlayBridge, OverlayWindow, StopButtonWindow, TextInputWindow
+from .overlay import (
+    ConfirmBarWindow,
+    ControlBarWindow,
+    InkState,
+    OverlayBridge,
+    OverlayWindow,
+    StopButtonWindow,
+    TextInputWindow,
+)
 from .privacy import is_private_window
 from .settle import target_apps_from_actions, wait_for_app_settle
+from .stream import ScreenStream
 
 log = logging.getLogger("deepdive.client")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -266,6 +289,7 @@ class DeepDiveController:
         self.busy = False
         self.pen_mode = False
         self.awake = CONFIG.start_awake
+        self._paused = threading.Event()
         self._task_gen = 0
         self._plan_token = 0
         self._confirm_flag = threading.Event()
@@ -282,6 +306,10 @@ class DeepDiveController:
         self.memory = MemoryStore()
         self.telemetry = Telemetry()
         self._frame_seq = 0
+        self.stream = ScreenStream(
+            lambda: capture_jpeg(strokes=self.ink_state.snapshot()),
+            interval_s=CONFIG.stream_interval_ms / 1000.0,
+        )
         self.history: list[str] = []
         self._tts_proc: subprocess.Popen | None = None
         self._last_stop_ts = 0.0
@@ -334,6 +362,12 @@ class DeepDiveController:
             self.bridge.text_input_visibility.connect(
                 lambda visible: self.event_q.put(("text_ui_visibility", bool(visible)))
             )
+        if hasattr(self.bridge, "toggle_awake_requested"):
+            self.bridge.toggle_awake_requested.connect(lambda: self.event_q.put(("awake", None)))
+        if hasattr(self.bridge, "pause_toggle_requested"):
+            self.bridge.pause_toggle_requested.connect(lambda: self.event_q.put(("pause_toggle", None)))
+        if hasattr(self.bridge, "end_session_requested"):
+            self.bridge.end_session_requested.connect(lambda: self.event_q.put(("end_session", None)))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
 
     def stop(self) -> None:
@@ -472,6 +506,10 @@ class DeepDiveController:
                     self._handle_diagnose()
                 elif kind == "help":
                     self._handle_help()
+                elif kind == "pause_toggle":
+                    self._handle_pause_toggle()
+                elif kind == "end_session":
+                    self._handle_end_session()
                 elif kind == "memory_show":
                     self._handle_user_text("查看记忆", None, "text")
                 elif kind == "memory_reset":
@@ -1107,7 +1145,45 @@ class DeepDiveController:
             return
         self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)")
 
+    def _wait_if_paused(self, gen: int, token: int) -> bool:
+        if not self._paused.is_set():
+            return True
+        self.bridge.set_status("已暂停 · 点击继续或按 Esc")
+        while self._paused.is_set():
+            if self._stop_requested.is_set() or gen != self._task_gen:
+                return False
+            time.sleep(0.05)
+        self.bridge.set_status("已继续执行")
+        return True
+
+    def _handle_pause_toggle(self) -> None:
+        if not self.busy:
+            self.bridge.set_status("当前没有运行中的任务")
+            return
+        if self._paused.is_set():
+            self._paused.clear()
+            self.bridge.set_status("已继续执行")
+        else:
+            self._paused.set()
+            self.bridge.set_status("已暂停 · 点击继续或按 Esc")
+
+    def _handle_end_session(self) -> None:
+        if self._early_action is not None:
+            early = self._early_action
+            self._early_action = None
+            self._revert_early_action(early, "end_session")
+        self._clear_pending_confirm(invalidate=True)
+        self._paused.clear()
+        if self.busy:
+            self._request_stop("结束会话")
+        self._kill_tts()
+        self.audio.set_awake(False)
+        self.awake = False
+        self.bridge.clear_annotations()
+        self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
+
     def _request_stop(self, reason: str = "") -> None:
+        self._paused.clear()
         self._last_stop_ts = time.monotonic()
         self._stop_requested.set()
         # A stop invalidates everything in flight: task revision and plan revision.
@@ -1137,6 +1213,11 @@ class DeepDiveController:
 
     def _finish_busy(self) -> None:
         self.busy = False
+        self._paused.clear()
+        try:
+            self.stream.stop()
+        except Exception:
+            pass
         self._stop_requested.clear()
         self.bridge.set_busy(False)
         self.executor.release_all()
@@ -1295,6 +1376,11 @@ class DeepDiveController:
             pass
 
     def _finalize_task(self, state: dict[str, Any], gen: int, token: int) -> None:
+        try:
+            self.stream.stop()
+        except Exception:
+            pass
+        self._paused.clear()
         if self._stop_requested.is_set() or gen != self._task_gen:
             state["outcome"] = "cancelled"
         elif state.get("outcome") in (None, "", "running", "pending"):
@@ -1440,7 +1526,14 @@ class DeepDiveController:
             return
         # Sensitive action was only one step of a multi-step goal: keep going.
         pstate["outcome"] = "running"
-        self._plan_loop(pstate, start_step=int(pstate.get("next_step", 2)))
+        try:
+            self._plan_loop(pstate, start_step=int(pstate.get("next_step", 2)))
+        finally:
+            try:
+                self.stream.stop()
+            except Exception:
+                pass
+            self._paused.clear()
         self._commit_history(pstate)
 
     def _run_confirm(self) -> None:
@@ -1487,7 +1580,14 @@ class DeepDiveController:
             "memory_epoch": self._memory_epoch,
             "voiceprint_epoch": self._voiceprint_epoch,
         }
-        self._plan_loop(state, start_step=1)
+        try:
+            self._plan_loop(state, start_step=1)
+        finally:
+            try:
+                self.stream.stop()
+            except Exception:
+                pass
+            self._paused.clear()
         self._commit_history(state)
 
     def _request_plan_cancellable(self, payload: dict[str, Any], token: int, gen: int, timeout: float = 80.0) -> dict[str, Any] | None:
@@ -1519,10 +1619,18 @@ class DeepDiveController:
         gen = self._task_gen
         token = self._plan_token
         state["outcome"] = "running"
+        if bool(getattr(CONFIG, "screen_stream_enabled", False)):
+            try:
+                self.stream.start()
+            except Exception:
+                pass
 
         for step in range(max(1, int(start_step)), max(1, CONFIG.max_steps) + 1):
             if self._stop_requested.is_set() or gen != self._task_gen:
                 break
+            if self._paused.is_set():
+                if not self._wait_if_paused(gen, token):
+                    break
             self.executor.reset_abort()
             with self._steering_lock:
                 live = list(self._steering)
@@ -1554,6 +1662,8 @@ class DeepDiveController:
                 "actions": [],
                 "upload_bytes": 0,
                 "progress": "",
+                "frame_source": "direct",
+                "frame_age_ms": 0.0,
                 "outcome": "running",
             }
 
@@ -1591,38 +1701,59 @@ class DeepDiveController:
                 break
 
             # Ink may be added mid-task; always reflect the latest strokes.
+            # Prefer a very fresh frame from the bounded continuous stream; when
+            # red ink is present, capture directly so the newest strokes are included.
             draw_ink = bool(self.ink_state)
+            streamed = None
+            if not draw_ink and bool(getattr(CONFIG, "screen_stream_enabled", False)):
+                try:
+                    streamed = self.stream.latest(max_age_s=CONFIG.stream_max_age_ms / 1000.0)
+                except Exception:
+                    streamed = None
             t_cap = time.monotonic()
-            try:
-                frame_b64, sw, sh, jpeg_bytes = capture_jpeg(
-                    strokes=self.ink_state.snapshot(),
-                    before=self.bridge.hide_overlay,
-                    after=self.bridge.show_overlay,
+            if streamed is not None:
+                frame_b64 = str(streamed.get("b64") or "")
+                sw = int(streamed.get("screen_w") or 0)
+                sh = int(streamed.get("screen_h") or 0)
+                jpeg_bytes = streamed.get("data") or b""
+                frame_age_ms = round(
+                    (time.monotonic() - float(streamed.get("ts", time.monotonic()))) * 1000.0, 1
                 )
-            except Exception as e:
-                step_metrics["capture_ms"] = round((time.monotonic() - t_cap) * 1000.0, 1)
-                if self._stop_requested.is_set() or gen != self._task_gen:
-                    emit_step("cancelled")
-                    break
-                if token != self._plan_token:
-                    emit_step("superseded")
-                    continue
-                emit_step("capture_error", note=str(e)[:80])
-                state["outcome"] = "capture_error"
-                state["last_error"] = str(e)[:120]
-                self.bridge.show_callout(
-                    {
-                        "x": 500,
-                        "y": 420,
-                        "title": "DeepDive 无法截屏",
-                        "text": str(e)[:140],
-                        "circle": False,
-                        "duration_ms": 12000,
-                    }
-                )
-                self.bridge.set_status("截屏失败")
-                self._finalize_task(state, gen, token)
-                return
+                step_metrics["frame_source"] = "stream"
+                step_metrics["frame_age_ms"] = frame_age_ms
+            else:
+                try:
+                    frame_b64, sw, sh, jpeg_bytes = capture_jpeg(
+                        strokes=self.ink_state.snapshot(),
+                        before=self.bridge.hide_overlay,
+                        after=self.bridge.show_overlay,
+                    )
+                except Exception as e:
+                    step_metrics["capture_ms"] = round((time.monotonic() - t_cap) * 1000.0, 1)
+                    if self._stop_requested.is_set() or gen != self._task_gen:
+                        emit_step("cancelled")
+                        break
+                    if token != self._plan_token:
+                        emit_step("superseded")
+                        continue
+                    emit_step("capture_error", note=str(e)[:80])
+                    state["outcome"] = "capture_error"
+                    state["last_error"] = str(e)[:120]
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 420,
+                            "title": "DeepDive 无法截屏",
+                            "text": str(e)[:140],
+                            "circle": False,
+                            "duration_ms": 12000,
+                        }
+                    )
+                    self.bridge.set_status("截屏失败")
+                    self._finalize_task(state, gen, token)
+                    return
+                step_metrics["frame_source"] = "direct"
+                step_metrics["frame_age_ms"] = 0.0
             step_metrics["capture_ms"] = round((time.monotonic() - t_cap) * 1000.0, 1)
             frame_bytes = len(jpeg_bytes) if jpeg_bytes is not None else len(frame_b64)
             self._frame_seq += 1
@@ -1639,6 +1770,16 @@ class DeepDiveController:
                 emit_step("superseded")
                 continue
             self.executor.set_screen(sw, sh)
+            try:
+                ox, oy = get_screen_origin()
+            except Exception:
+                ox, oy = 0, 0
+            set_origin = getattr(self.executor, "set_screen_origin", None)
+            if set_origin is not None:
+                try:
+                    set_origin(ox, oy)
+                except Exception:
+                    pass
             t_ctx = time.monotonic()
             ctx = collect_context(mode=mode)
             step_metrics["context_ms"] = round((time.monotonic() - t_ctx) * 1000.0, 1)
@@ -1904,6 +2045,9 @@ class DeepDiveController:
                 return
 
             if actions:
+                if self._paused.is_set():
+                    if not self._wait_if_paused(gen, token):
+                        break
                 if self._stop_requested.is_set() or gen != self._task_gen:
                     emit_step("cancelled")
                     break
@@ -2087,11 +2231,19 @@ class DeepDiveController:
         self._kill_tts()
         set_muted = getattr(self.audio, "set_muted", None)
         try:
-            cmd = ["/usr/bin/say"]
-            voice = CONFIG.tts_voice if hasattr(CONFIG, "tts_voice") else ""
-            if voice:
-                cmd += ["-v", voice]
-            cmd.append(text)
+            if sys.platform == "win32":
+                safe = text.replace("'", "''")
+                cmd = [
+                    "powershell", "-NoProfile", "-Command",
+                    "Add-Type -AssemblyName System.Speech; "
+                    f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')",
+                ]
+            else:
+                cmd = ["/usr/bin/say"]
+                voice = CONFIG.tts_voice if hasattr(CONFIG, "tts_voice") else ""
+                if voice:
+                    cmd += ["-v", voice]
+                cmd.append(text)
             if set_muted is not None:
                 set_muted(True)
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2244,7 +2396,10 @@ def main() -> int:
     stop_button = StopButtonWindow(bridge)
     confirm_bar = ConfirmBarWindow(bridge)
     text_input = TextInputWindow(bridge)
+    control_bar = ControlBarWindow(bridge) if CONFIG.show_control_bar else None
     overlay.show()
+    if control_bar is not None:
+        control_bar.show()
 
     controller = DeepDiveController(bridge, ink_state)
 

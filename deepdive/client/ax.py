@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from .capture import get_screen_size
+from .capture import get_screen_origin, get_screen_size
 
 INTERACTIVE_ROLES = {
     "AXButton",
@@ -179,12 +179,33 @@ def list_open_windows(front_pid: int = 0) -> list[str]:
     return out
 
 
+def normalize_point(
+    cx: float,
+    cy: float,
+    origin_x: float,
+    origin_y: float,
+    screen_w: int,
+    screen_h: int,
+) -> tuple[int, int]:
+    """Global top-left points -> normalized 0..1000 relative to the selected display."""
+    w = max(1, int(screen_w))
+    h = max(1, int(screen_h))
+    nx = (float(cx) - float(origin_x)) / w * 1000.0
+    ny = (float(cy) - float(origin_y)) / h * 1000.0
+    return (
+        int(round(max(0.0, min(1000.0, nx)))),
+        int(round(max(0.0, min(1000.0, ny)))),
+    )
+
+
 def extract_controls(
     pid: int,
     screen_w: int,
     screen_h: int,
     max_controls: int = 28,
     meta: dict[str, Any] | None = None,
+    origin_x: int = 0,
+    origin_y: int = 0,
 ) -> list[dict[str, Any]]:
     """BFS the application's AX tree and return interactive controls with coords.
 
@@ -245,14 +266,16 @@ def extract_controls(
                     if title and pos is not None and size is not None:
                         cx = pos[0] + size[0] / 2.0
                         cy = pos[1] + size[1] / 2.0
-                        if 0 <= cx <= screen_w and 0 <= cy <= screen_h:
+                        rel_x, rel_y = cx - origin_x, cy - origin_y
+                        if 0 <= rel_x <= screen_w and 0 <= rel_y <= screen_h:
+                            nx, ny = normalize_point(cx, cy, origin_x, origin_y, screen_w, screen_h)
                             controls.append(
                                 {
                                     "id": len(controls) + 1,
                                     "role": role,
                                     "title": title[:24],
-                                    "x": int(round(max(0.0, min(1000.0, cx / screen_w * 1000.0)))),
-                                    "y": int(round(max(0.0, min(1000.0, cy / screen_h * 1000.0)))),
+                                    "x": nx,
+                                    "y": ny,
                                 }
                             )
                 if depth < MAX_DEPTH:
@@ -272,15 +295,22 @@ def extract_controls(
 def collect_context(mode: str = "control") -> dict[str, Any]:
     """Collect everything the planner needs about the current screen."""
     screen_w, screen_h = get_screen_size()
+    origin_x, origin_y = get_screen_origin()
     info = frontmost_app()
     pid = int(info.get("pid", 0))
     title = _window_title(pid) if pid > 0 else ""
     meta: dict[str, Any] = {}
-    controls = extract_controls(pid, screen_w, screen_h, meta=meta) if pid > 0 else []
+    controls = (
+        extract_controls(pid, screen_w, screen_h, meta=meta, origin_x=origin_x, origin_y=origin_y)
+        if pid > 0
+        else []
+    )
     windows = list_open_windows(pid)
     return {
         "screen_w": screen_w,
         "screen_h": screen_h,
+        "screen_origin_x": origin_x,
+        "screen_origin_y": origin_y,
         "foreground_app": info.get("app", ""),
         "foreground_title": title,
         "open_windows": windows,

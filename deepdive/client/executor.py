@@ -128,6 +128,8 @@ class MacExecutor:
         self._src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState) if _QUARTZ_OK else None
         self.screen_w = 1440
         self.screen_h = 900
+        self.screen_origin_x = 0
+        self.screen_origin_y = 0
         self._last_synthetic_mouse_ts = 0.0
         self._synthetic_mouse_marks: deque[tuple[float, float, float]] = deque(maxlen=256)
         self._synthetic_key_marks: deque[tuple[float, int]] = deque(maxlen=256)
@@ -185,9 +187,15 @@ class MacExecutor:
         self.abort_event.set()
         self.release_all()
 
-    def set_screen(self, w: int, h: int) -> None:
+    def set_screen(self, w: int, h: int, origin_x: int = 0, origin_y: int = 0) -> None:
         self.screen_w = max(1, int(w))
         self.screen_h = max(1, int(h))
+        self.screen_origin_x = int(origin_x)
+        self.screen_origin_y = int(origin_y)
+
+    def set_screen_origin(self, origin_x: int, origin_y: int) -> None:
+        self.screen_origin_x = int(origin_x)
+        self.screen_origin_y = int(origin_y)
 
     # -- coordinate helpers ------------------------------------------------
     def _px(self, a: dict[str, Any]) -> tuple[int, int]:
@@ -196,9 +204,10 @@ class MacExecutor:
             raise ValueError("missing or non-integer coordinates")
         if not (0 <= x <= 1000 and 0 <= y <= 1000):
             raise ValueError("coordinates out of range")
-        # Normalized 1000 maps to the LAST valid pixel on screen.
-        px = int(round(x / 1000.0 * max(0, self.screen_w - 1)))
-        py = int(round(y / 1000.0 * max(0, self.screen_h - 1)))
+        # Normalized 1000 maps to the LAST valid pixel on the selected display,
+        # offset by that display's top-left global origin (multi-monitor aware).
+        px = self.screen_origin_x + int(round(x / 1000.0 * max(0, self.screen_w - 1)))
+        py = self.screen_origin_y + int(round(y / 1000.0 * max(0, self.screen_h - 1)))
         return px, py
 
     @staticmethod
@@ -398,8 +407,10 @@ class MacExecutor:
         except Exception:
             sx, sy = float(self.screen_w // 2), float(self.screen_h // 2)
         self._mark_synthetic_mouse(sx, sy)
-        tx = max(0.0, min(float(self.screen_w - 1), sx + dx / 1000.0 * self.screen_w))
-        ty = max(0.0, min(float(self.screen_h - 1), sy + dy / 1000.0 * self.screen_h))
+        lo_x, hi_x = float(self.screen_origin_x), float(self.screen_origin_x + max(0, self.screen_w - 1))
+        lo_y, hi_y = float(self.screen_origin_y), float(self.screen_origin_y + max(0, self.screen_h - 1))
+        tx = max(lo_x, min(hi_x, sx + dx / 1000.0 * self.screen_w))
+        ty = max(lo_y, min(hi_y, sy + dy / 1000.0 * self.screen_h))
         steps = max(4, min(40, int(duration_ms / 16)))
         for i in range(1, steps + 1):
             if self.abort_event.is_set():

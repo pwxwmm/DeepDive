@@ -12,7 +12,21 @@ pynput 1.8.2 on macOS).
 """
 from __future__ import annotations
 
+import sys
 from typing import Any, Callable
+
+
+def _platform_keycodes() -> dict[str, int]:
+    try:
+        if sys.platform == "win32":
+            from .windows_backend import WIN_KEYCODES
+
+            return WIN_KEYCODES
+        from .executor import KEYCODES
+
+        return KEYCODES
+    except Exception:
+        return {}
 
 _OPTION_CHAR_ALIASES = {
     "d": "∂", "s": "ß", "t": "†", "a": "å", "e": "´", "n": "˜", "u": "¨", "i": "ˆ",
@@ -24,7 +38,7 @@ _MODIFIER_SPEC_NAMES = {
     "alt": "alt", "option": "alt", "opt": "alt", "⌥": "alt",
     "ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl",
     "shift": "shift", "⇧": "shift",
-    "cmd": "cmd", "command": "cmd", "meta": "cmd", "super": "cmd", "⌘": "cmd",
+    "cmd": "cmd", "command": "cmd", "meta": "cmd", "super": "cmd", "win": "cmd", "⌘": "cmd",
 }
 
 _MODIFIER_MEMBER_NAMES = {
@@ -65,9 +79,7 @@ def _vk_chars() -> dict[int, set[str]]:
         return _reverse_cache
     table: dict[int, set[str]] = {}
     try:
-        from .executor import KEYCODES
-
-        for token, code in KEYCODES.items():
+        for token, code in _platform_keycodes().items():
             if len(token) == 1:
                 table.setdefault(int(code), set()).add(token.lower())
                 alias = _OPTION_CHAR_ALIASES.get(token.lower())
@@ -95,12 +107,7 @@ def parse_hotkey_spec(spec: Any) -> tuple[frozenset[str], int] | None:
             keys.append(p)
     if len(keys) != 1:
         return None
-    try:
-        from .executor import KEYCODES
-
-        code = KEYCODES.get(keys[0])
-    except Exception:
-        code = None
+    code = _platform_keycodes().get(keys[0])
     if code is None:
         return None
     return frozenset(mods), int(code)

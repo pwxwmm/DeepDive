@@ -128,10 +128,27 @@ def _make_qt_env(monkeypatch, qapp, client):
         def record(self, event):
             self.events.append(dict(event))
 
+    class _FakeScreenStream:
+        def __init__(self, *a, **k):
+            self.running = False
+
+        def start(self):
+            self.running = True
+
+        def stop(self):
+            self.running = False
+
+        def latest(self, max_age_s=None):
+            return None
+
+        def stats(self):
+            return {"frames": 0, "changed": 0, "errors": 0}
+
     monkeypatch.setattr(app_mod, "AudioEngine", _FakeAudio)
     monkeypatch.setattr(app_mod, "MacExecutor", _FakeExecutor)
     monkeypatch.setattr(app_mod, "MemoryStore", _FakeMemory)
     monkeypatch.setattr(app_mod, "Telemetry", _FakeTelemetry)
+    monkeypatch.setattr(app_mod, "ScreenStream", _FakeScreenStream)
     monkeypatch.setattr(app_mod, "capture_jpeg", lambda **kw: ("FRAME", 1440, 900, b"jpeg"))
     monkeypatch.setattr(
         app_mod,
@@ -146,6 +163,7 @@ def _make_qt_env(monkeypatch, qapp, client):
     monkeypatch.setattr(app_mod, "frontmost_app", lambda: {"app": "MockApp", "pid": 1, "bundle_id": ""})
     monkeypatch.setattr(app_mod, "frontmost_title", lambda pid=None: "")
     monkeypatch.setattr(app_mod, "get_screen_size", lambda: (1440, 900))
+    monkeypatch.setattr(app_mod, "get_screen_origin", lambda: (0, 0))
 
     bridge = OverlayBridge()
     ink = InkState()

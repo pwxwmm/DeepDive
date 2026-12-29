@@ -23,28 +23,65 @@ def screen_capture_allowed() -> bool:
         return True
 
 
-def get_screen_size() -> tuple[int, int]:
-    """Logical size of the main display in points (overlay / AX coordinate space)."""
+def get_screen_size(display_index: int | None = None) -> tuple[int, int]:
+    """Logical size of the selected display in points (overlay / AX coordinate space)."""
+    idx = CONFIG.display_index if display_index is None else int(display_index)
+    try:
+        from .display import get_display_rect
+
+        _x, _y, w, h = get_display_rect(idx)
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    except Exception:
+        pass
     try:
         from AppKit import NSScreen
 
-        f = NSScreen.mainScreen().frame()
-        return int(f.size.width), int(f.size.height)
+        screens = NSScreen.screens()
+        if screens:
+            s = screens[idx] if 0 <= idx < len(screens) else NSScreen.mainScreen()
+            f = s.frame()
+            return int(f.size.width), int(f.size.height)
     except Exception:
-        try:
-            from Quartz import CGDisplayPixelsHigh, CGDisplayPixelsWide, CGMainDisplayID
+        pass
+    try:
+        from Quartz import CGDisplayPixelsHigh, CGDisplayPixelsWide, CGMainDisplayID
 
-            d = CGMainDisplayID()
-            return int(CGDisplayPixelsWide(d)), int(CGDisplayPixelsHigh(d))
-        except Exception:
-            return 1440, 900
+        d = CGMainDisplayID()
+        return int(CGDisplayPixelsWide(d)), int(CGDisplayPixelsHigh(d))
+    except Exception:
+        return 1440, 900
 
 
-def screenshot_image(before: Callable[[], None] | None = None, after: Callable[[], None] | None = None) -> Image.Image:
+def get_screen_origin(display_index: int | None = None) -> tuple[int, int]:
+    """Top-left global point of the selected display (multi-monitor aware)."""
+    idx = CONFIG.display_index if display_index is None else int(display_index)
+    try:
+        from .display import get_display_origin
+
+        return get_display_origin(idx)
+    except Exception:
+        return 0, 0
+
+
+def _screencapture_args(path: str, display_index: int) -> list[str]:
+    args = ["/usr/sbin/screencapture", "-x", "-t", "jpg"]
+    if display_index and int(display_index) > 0:
+        args += ["-D", str(int(display_index) + 1)]
+    args.append(path)
+    return args
+
+
+def screenshot_image(
+    before: Callable[[], None] | None = None,
+    after: Callable[[], None] | None = None,
+    display_index: int | None = None,
+) -> Image.Image:
     if not screen_capture_allowed():
         raise RuntimeError(
             "screencapture failed — 缺少「屏幕录制」权限，请在系统设置 → 隐私与安全性中给终端/Python 授权后重启"
         )
+    idx = CONFIG.display_index if display_index is None else int(display_index)
     tmp = tempfile.NamedTemporaryFile(prefix="deepdive_", suffix=".jpg", delete=False)
     tmp.close()
     try:
@@ -55,7 +92,7 @@ def screenshot_image(before: Callable[[], None] | None = None, after: Callable[[
                 pass
         try:
             proc = subprocess.run(
-                ["/usr/sbin/screencapture", "-x", "-t", "jpg", tmp.name],
+                _screencapture_args(tmp.name, idx),
                 capture_output=True,
                 text=True,
                 timeout=8,
@@ -85,15 +122,20 @@ def capture_jpeg(
     before: Callable[[], None] | None = None,
     after: Callable[[], None] | None = None,
     max_width: int | None = None,
+    display_index: int | None = None,
 ) -> tuple[str, int, int, bytes]:
-    """Capture the main screen, composite the user's red ink, return JPEG base64.
+    """Capture the selected display, composite red ink, return JPEG base64.
 
     Returns ``(frame_b64, screen_w, screen_h, jpeg_bytes)`` where screen_w/h are
     logical points used to map normalized 0..1000 action coordinates.
     """
     q = CONFIG.jpeg_quality if quality is None else quality
-    screen_w, screen_h = get_screen_size()
-    img = screenshot_image(before=before, after=after)
+    idx = CONFIG.display_index if display_index is None else int(display_index)
+    screen_w, screen_h = get_screen_size(idx) if idx != CONFIG.display_index else get_screen_size()
+    if idx != 0:
+        img = screenshot_image(before=before, after=after, display_index=idx)
+    else:
+        img = screenshot_image(before=before, after=after)
 
     if strokes:
         draw = ImageDraw.Draw(img)
