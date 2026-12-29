@@ -291,6 +291,8 @@ class DeepDiveController:
         self._last_mouse_pos: tuple[float, float] | None = None
         self._threads: list[threading.Thread] = []
         self._resources_closed = False
+        self._memory_epoch = 0
+        self._voiceprint_epoch = 0
 
         self.audio = AudioEngine(
             on_partial=lambda t: self.event_q.put(("partial", t)),
@@ -864,6 +866,7 @@ class DeepDiveController:
                 self._revert_early_action(early, "memory_reset")
             if self._has_pending_confirm():
                 self._reject_pending_confirm("已清除记忆与上下文")
+            self._memory_epoch += 1
             try:
                 self.memory.clear()
             except Exception:
@@ -907,6 +910,7 @@ class DeepDiveController:
                 early = self._early_action
                 self._early_action = None
                 self._revert_early_action(early, "voiceprint_reset")
+            self._voiceprint_epoch += 1
             fn = getattr(self.audio, "clear_owner_profile", None)
             ok = False
             if fn is not None:
@@ -1217,6 +1221,9 @@ class DeepDiveController:
         emb = state.get("voice_emb")
         if emb is None:
             return
+        if int(state.get("voiceprint_epoch", self._voiceprint_epoch)) != self._voiceprint_epoch:
+            state["voice_emb"] = None
+            return  # a voiceprint reset happened while this task was in flight
         zone = str(state.get("voiceprint_zone") or "")
         if zone not in ("owner", "learning"):
             return
@@ -1242,9 +1249,16 @@ class DeepDiveController:
                 except Exception:
                     pass
 
+    def _commit_history(self, state: dict[str, Any]) -> None:
+        if int(state.get("memory_epoch", self._memory_epoch)) != self._memory_epoch:
+            return  # context was reset while this task was in flight
+        self.history = state["hist"][-8:]
+
     def _record_memory(self, state: dict[str, Any], gen: int | None = None, token: int | None = None) -> None:
         if not CONFIG.memory_enabled or not state.get("addressed_once") or self.memory is None:
             return
+        if int(state.get("memory_epoch", self._memory_epoch)) != self._memory_epoch:
+            return  # memory was cleared while this task was in flight
         # Never persist a stale/cancelled task as completed.
         if self._stop_requested.is_set():
             return
@@ -1411,23 +1425,23 @@ class DeepDiveController:
                 }
             )
             self.bridge.set_status("操作未完成")
-            self.history = pstate["hist"][-8:]
+            self._commit_history(pstate)
             self._finalize_task(pstate, auth.task_gen, auth.plan_token)
             return
         if self._stop_requested.is_set() or auth.task_gen != self._task_gen:
             pstate["outcome"] = "cancelled"
-            self.history = pstate["hist"][-8:]
+            self._commit_history(pstate)
             self._finalize_task(pstate, auth.task_gen, auth.plan_token)
             return
         if pstate.get("was_done", True):
             pstate["outcome"] = "completed"
-            self.history = pstate["hist"][-8:]
+            self._commit_history(pstate)
             self._finalize_task(pstate, auth.task_gen, auth.plan_token)
             return
         # Sensitive action was only one step of a multi-step goal: keep going.
         pstate["outcome"] = "running"
         self._plan_loop(pstate, start_step=int(pstate.get("next_step", 2)))
-        self.history = pstate["hist"][-8:]
+        self._commit_history(pstate)
 
     def _run_confirm(self) -> None:
         """Backward-compatible wrapper for direct callers/tests."""
@@ -1470,9 +1484,11 @@ class DeepDiveController:
             "stale_replans": 0,
             "requests_count": 0,
             "upload_bytes": 0,
+            "memory_epoch": self._memory_epoch,
+            "voiceprint_epoch": self._voiceprint_epoch,
         }
         self._plan_loop(state, start_step=1)
-        self.history = state["hist"][-8:]
+        self._commit_history(state)
 
     def _request_plan_cancellable(self, payload: dict[str, Any], token: int, gen: int, timeout: float = 80.0) -> dict[str, Any] | None:
         """Run the blocking HTTP plan in a helper thread; abandon it immediately on stop/steering."""
