@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import CONFIG, save_prefs
+from . import autostart
 
 
 def _target_screen_geometry() -> Any:
@@ -1107,6 +1108,8 @@ class SettingsWindow(QWidget):
         self.memory = QCheckBox("启用情景记忆（SQLite）")
         self.show_status = QCheckBox("显示状态胶囊")
         self.show_control_bar = QCheckBox("显示可移动控制条")
+        self.autostart = QCheckBox("登录时自动启动 DeepDive")
+        self.autostart.setToolTip("登录后后台启动本地网关与客户端（写入 ~/Library/LaunchAgents）")
 
         form.addRow("语音回复", self.voice)
         form.addRow("鼠标速度", self.cursor_speed)
@@ -1119,6 +1122,7 @@ class SettingsWindow(QWidget):
         form.addRow("情景记忆", self.memory)
         form.addRow("状态胶囊", self.show_status)
         form.addRow("控制条", self.show_control_bar)
+        form.addRow("登录自启", self.autostart)
         outer.addLayout(form)
 
         hint = QLabel("修改立即生效并保存到 ~/.deepdive/prefs.json（进程环境变量优先于面板，面板优先于 .env）。")
@@ -1141,6 +1145,7 @@ class SettingsWindow(QWidget):
         self.memory.toggled.connect(self._on_change)
         self.show_status.toggled.connect(self._on_change)
         self.show_control_bar.toggled.connect(self._on_change)
+        self.autostart.toggled.connect(self._on_autostart_toggled)
         bridge.settings_requested.connect(self.show_settings)
         bridge.voice_reply_changed.connect(self._sync_voice_reply)
         self.hide()
@@ -1159,6 +1164,10 @@ class SettingsWindow(QWidget):
             self.memory.setChecked(bool(CONFIG.memory_enabled))
             self.show_status.setChecked(bool(CONFIG.show_status))
             self.show_control_bar.setChecked(bool(CONFIG.show_control_bar))
+            try:
+                self.autostart.setChecked(bool(autostart.is_enabled()))
+            except Exception:
+                self.autostart.setChecked(False)
         finally:
             self._loading = False
 
@@ -1197,6 +1206,35 @@ class SettingsWindow(QWidget):
         try:
             self.bridge.show_status_changed.emit(bool(changes["show_status"]))
             self.bridge.show_control_bar_changed.emit(bool(changes["show_control_bar"]))
+        except Exception:
+            pass
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        ok = False
+        try:
+            ok = bool(autostart.set_enabled(bool(checked)))
+        except Exception:
+            ok = False
+        applied = False
+        try:
+            applied = bool(autostart.is_enabled()) == bool(checked)
+        except Exception:
+            applied = False
+        if not ok or not applied:
+            self._loading = True
+            try:
+                self.autostart.setChecked(not checked)
+            finally:
+                self._loading = False
+            try:
+                self.bridge.show_toast("设置登录自启失败", 3000)
+            except Exception:
+                pass
+            return
+        try:
+            self.bridge.show_toast("已开启登录自启" if checked else "已关闭登录自启", 2500)
         except Exception:
             pass
 

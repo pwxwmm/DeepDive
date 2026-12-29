@@ -2,7 +2,7 @@
 
 > 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
 > 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
-> 当前 HEAD：见 `git log -1` · 自动化测试：**148 passed, 1 warning**
+> 当前 HEAD：见 `git log -1` · 自动化测试：**150 passed, 1 warning**
 
 ---
 
@@ -30,7 +30,7 @@
 # 1) 基准测试（离线、屏蔽真实 API）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
-# 期望：148 passed, 1 warning (StarletteDeprecationWarning)
+# 期望：150 passed, 1 warning (StarletteDeprecationWarning)
 
 # 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
 ./scripts/start.sh
@@ -81,6 +81,7 @@ deepdive/
 │       ├── memory.py        # SQLite 情景记忆（保留天数、脱敏、epoch 保护）
 │       ├── privacy.py       # 隐私应用/无痕窗口识别
 │       ├── settle.py        # 应用切换自适应等待
+│       ├── autostart.py     # 登录自启 LaunchAgent plist（设置面板开关）
 │       ├── windows_backend.py # 实验性 Windows 后端（未实机验证，无 UIA）
 │       └── (兼容入口) app.py / 其他
 ├── scripts/
@@ -165,7 +166,7 @@ deepdive/
 
 ---
 
-## 5. 测试体系（148 项）
+## 5. 测试体系（150 项）
 
 - `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
 - `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
@@ -196,6 +197,7 @@ deepdive/
 - `tests/test_p25.py`：今日用量卡片（`用量` 命令、遥测汇总与估算回退）
 - `tests/test_p26.py`：预持久化 prefs（校验/夹紧/优先级）+ 图形化设置面板（即时生效/持久化/托盘/外部同步）+ 控制器运行期应用设置
 - `tests/test_p27.py`：状态胶囊/控制条实时显示隐藏（含截图隐藏周期不复活已关闭控制条）、设置面板显示开关信号持久化、文字输入条预填（托盘「搜索记忆…」）
+- `tests/test_p28.py`：登录自启 LaunchAgent（plist 字段、优先 .app/回退 start.sh、launchctl bootstrap/bootout、不可写路径失败）+ 设置面板开关（成功 Toast / 失败回滚与提示）
 
 测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
 
@@ -210,7 +212,7 @@ deepdive/
 5. **未与 ChatGPT Skydive 同机定量对比**；模型实际表现依赖 DeepSeek-V4.1-Flash 的视觉定位能力和提示词。
 6. **无主题切换**：已有图形化设置面板（托盘 → 设置…，`SettingsWindow`），但仍是固定深色主题；无独立会话历史 UI。
 7. **未做**：主题切换、记忆截图缩略图、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
-8. **近期补齐（三轮）**：① 连续流隐私门控读取时立即生效（修时序 flake）；② `查找记忆 <关键词/昨天/最近3天/本周>` 深度回溯；③ `用量` 今日遥测卡片；④ 启动权限分步引导 + 一次性欢迎卡片；⑤ 图形化设置面板（语音回复/鼠标速度/点击动画/悬停/连续流开关与间隔/截图宽度/JPEG/记忆开关；即时生效并持久化 `prefs.json`；菜单项“设置…”）；⑥ prefs 优先级 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`_DOTENV_KEYS` 跟踪 .env 来源，面板改动不会被 .env 默认值压掉）；⑦ 设置面板新增状态胶囊/控制条实时显示开关；托盘新增「搜索记忆…」预填文字输入条。
+8. **近期补齐（四轮）**：① 连续流隐私门控读取时立即生效（修时序 flake）；② `查找记忆 <关键词/昨天/最近3天/本周>` 深度回溯；③ `用量` 今日遥测卡片；④ 启动权限分步引导 + 一次性欢迎卡片；⑤ 图形化设置面板（语音回复/鼠标速度/点击动画/悬停/连续流开关与间隔/截图宽度/JPEG/记忆开关；即时生效并持久化 `prefs.json`；菜单项“设置…”）；⑥ prefs 优先级 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`_DOTENV_KEYS` 跟踪 .env 来源，面板改动不会被 .env 默认值压掉）；⑦ 设置面板新增状态胶囊/控制条实时显示开关；⑧ 托盘新增「搜索记忆…」预填文字输入条；⑨ 设置面板新增「登录时自动启动」（`autostart.py` 写 `~/Library/LaunchAgents/com.deepdive.client.autostart.plist`，优先 `open -a dist/DeepDive.app` 否则 `scripts/start.sh`，`launchctl bootstrap/bootout` 尽力而为，失败回滚勾选并 Toast）。
 
 ---
 
