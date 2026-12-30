@@ -282,6 +282,8 @@ class OverlayBridge(QObject):
     theme_changed = Signal(bool)
     hub_action = Signal(str)
     usage_stats = Signal(dict)
+    agent_activity = Signal(list)
+    local_data_wipe_requested = Signal()
     memory_refresh_requested = Signal()
     memory_delete_requested = Signal(int)
     memory_records = Signal(list)
@@ -399,6 +401,9 @@ class OverlayBridge(QObject):
     def notify_memory_records(self, records: list[dict[str, Any]]) -> None:
         self._emit("memory_records", list(records or []))
 
+    def notify_agent_activity(self, steps: list[dict[str, Any]]) -> None:
+        self._emit("agent_activity", list(steps or []))
+
     def request_memory_refresh(self) -> None:
         self._emit("memory_refresh_requested")
 
@@ -432,6 +437,85 @@ class OverlayBridge(QObject):
         evt = threading.Event()
         self._emit("show_requested", evt)
         evt.wait(timeout)
+
+
+AGENT_OUTCOME_LABELS = {
+    "completed": ("已完成并验证", "ok"),
+    "completed_unverified": ("已执行，但结果未验证", "warn"),
+    "action_failed": ("动作执行失败", "err"),
+    "verification_failed": ("目标验证失败", "err"),
+    "permission_denied": ("当前模式或权限不允许", "err"),
+    "rejected": ("操作已取消", "muted"),
+    "cancelled": ("任务已取消", "muted"),
+    "not_addressed_local": ("未明确呼叫，已本地忽略", "muted"),
+    "mode_blocked": ("对话模式未执行桌面操作", "warn"),
+    "model_error": ("模型请求失败", "err"),
+    "clarified": ("需要补充说明", "warn"),
+    "no_actions": ("没有可执行动作", "muted"),
+    "max_steps": ("达到最大步数", "warn"),
+    "timeout": ("任务超时", "err"),
+    "error": ("任务执行异常", "err"),
+}
+
+_AGENT_TOOL_LABELS = {
+    "desktop.execute_batch": "准备执行桌面动作",
+    "overlay.render": "准备展示讲解标注",
+    "verify.compare": "准备比较前后观察",
+}
+
+
+def agent_event_view(event: dict[str, Any]) -> tuple[str, str] | None:
+    """Map a sanitized runtime event to a user-facing timeline line.
+
+    Returns ``(text, tone)`` where tone is ok/warn/err/muted/running. Raw user
+    text, pixels, keys and tool arguments never pass through this function.
+    """
+    typ = str((event or {}).get("type") or "")
+    if typ == "run_started":
+        return "开始处理任务", "running"
+    if typ == "permission":
+        effect = str(event.get("effect") or "")
+        tool = _AGENT_TOOL_LABELS.get(str(event.get("tool") or ""), "调用工具")
+        if effect == "ask":
+            return "需要你确认高风险操作", "warn"
+        if effect == "deny":
+            return "权限检查已拒绝", "err"
+        if effect == "allow" and event.get("confirmed"):
+            return "已收到你的原生确认，允许执行", "ok"
+        return f"权限已允许 · {tool}", "ok"
+    if typ == "tool_started":
+        return _AGENT_TOOL_LABELS.get(str(event.get("tool") or ""), "正在调用工具"), "running"
+    if typ == "tool_finished":
+        return ("工具调用完成", "running") if event.get("ok") else ("工具调用失败", "err")
+    if typ == "subagent_started":
+        return "验证子任务开始", "running"
+    if typ == "subagent_finished":
+        outcome = str(event.get("outcome") or "")
+        if outcome == "verified":
+            return "验证子任务：观察到变化", "ok"
+        if outcome == "unverified":
+            return "验证子任务：未观察到变化", "warn"
+        return "验证子任务结束", "running"
+    if typ == "verification":
+        return ("观察到动作相关变化", "ok") if event.get("verified") else ("未观察到明确变化", "warn")
+    if typ == "subagent_timeout":
+        return "验证子任务超时", "err"
+    if typ == "run_timeout":
+        return "子任务等待超时，已取消", "err"
+    if typ == "run_cancelled":
+        return "已取消正在进行的任务", "muted"
+    if typ == "run_finished":
+        return AGENT_OUTCOME_LABELS.get(str(event.get("outcome") or ""), ("任务已结束", "muted"))
+    return None
+
+
+def format_agent_activity(events: list[dict[str, Any]], limit: int = 5) -> list[tuple[str, str]]:
+    lines: list[tuple[str, str]] = []
+    for event in events or []:
+        view = agent_event_view(event)
+        if view is not None:
+            lines.append(view)
+    return lines[-max(1, int(limit)):]
 
 
 STATUS_COLORS = {
@@ -1404,7 +1488,7 @@ class _ToggleSwitch(QCheckBox):
         super().__init__()
         self.setFixedSize(36, 20)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
 
     def hitButton(self, pos: Any) -> bool:
         return self.rect().contains(pos)
@@ -1508,7 +1592,7 @@ class ControlCenterWindow(QWidget):
             b.setFixedHeight(30)
             b.setMinimumWidth(72)
             b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
+            b.setFocusPolicy(Qt.StrongFocus)
             b.clicked.connect(lambda _c=False, i=idx: self._switch_tab(i))
             tabs.addWidget(b)
             self._nav_buttons.append(b)
@@ -1520,7 +1604,7 @@ class ControlCenterWindow(QWidget):
         self.btn_top_refresh.setObjectName("cpIconBtn")
         self.btn_top_refresh.setFixedSize(30, 30)
         self.btn_top_refresh.setCursor(Qt.PointingHandCursor)
-        self.btn_top_refresh.setFocusPolicy(Qt.NoFocus)
+        self.btn_top_refresh.setFocusPolicy(Qt.StrongFocus)
         self.btn_top_refresh.setToolTip("刷新当前页面")
         self.btn_top_refresh.clicked.connect(self._refresh_current)
         th.addWidget(self.btn_top_refresh)
@@ -1528,7 +1612,7 @@ class ControlCenterWindow(QWidget):
         self.btn_top_settings.setObjectName("cpIconBtn")
         self.btn_top_settings.setFixedSize(30, 30)
         self.btn_top_settings.setCursor(Qt.PointingHandCursor)
-        self.btn_top_settings.setFocusPolicy(Qt.NoFocus)
+        self.btn_top_settings.setFocusPolicy(Qt.StrongFocus)
         self.btn_top_settings.setToolTip("打开通用设置")
         self.btn_top_settings.clicked.connect(lambda: self._switch_tab(1))
         th.addWidget(self.btn_top_settings)
@@ -1703,7 +1787,7 @@ class ControlCenterWindow(QWidget):
         self.btn_fetch_models.setFixedHeight(30)
         self.btn_fetch_models.setFixedWidth(72)
         self.btn_fetch_models.setCursor(Qt.PointingHandCursor)
-        self.btn_fetch_models.setFocusPolicy(Qt.NoFocus)
+        self.btn_fetch_models.setFocusPolicy(Qt.StrongFocus)
         self.btn_fetch_models.setToolTip("从当前 API Base 获取可用模型列表")
         self.btn_fetch_models.clicked.connect(self._fetch_models)
         mwl.addWidget(self.btn_fetch_models)
@@ -1729,7 +1813,7 @@ class ControlCenterWindow(QWidget):
         self.btn_eye.setFixedHeight(30)
         self.btn_eye.setFixedWidth(52)
         self.btn_eye.setCursor(Qt.PointingHandCursor)
-        self.btn_eye.setFocusPolicy(Qt.NoFocus)
+        self.btn_eye.setFocusPolicy(Qt.StrongFocus)
         self.btn_eye.clicked.connect(self._toggle_key_visibility)
         key_row.addWidget(self.key_edit)
         key_row.addWidget(self.btn_eye)
@@ -1753,13 +1837,13 @@ class ControlCenterWindow(QWidget):
         self.btn_reload.setObjectName("cpPill")
         self.btn_reload.setFixedHeight(30)
         self.btn_reload.setCursor(Qt.PointingHandCursor)
-        self.btn_reload.setFocusPolicy(Qt.NoFocus)
+        self.btn_reload.setFocusPolicy(Qt.StrongFocus)
         self.btn_reload.clicked.connect(self._load_remote)
         self.btn_save = QPushButton("保存并应用")
         self.btn_save.setObjectName("cpPrimary")
         self.btn_save.setFixedHeight(30)
         self.btn_save.setCursor(Qt.PointingHandCursor)
-        self.btn_save.setFocusPolicy(Qt.NoFocus)
+        self.btn_save.setFocusPolicy(Qt.StrongFocus)
         self.btn_save.clicked.connect(self._save)
         foot.addWidget(self.btn_reload)
         foot.addWidget(self.btn_save)
@@ -1791,7 +1875,7 @@ class ControlCenterWindow(QWidget):
         self.appearance_btn.setObjectName("cpSelect")
         self.appearance_btn.setFixedHeight(28)
         self.appearance_btn.setCursor(Qt.PointingHandCursor)
-        self.appearance_btn.setFocusPolicy(Qt.NoFocus)
+        self.appearance_btn.setFocusPolicy(Qt.StrongFocus)
         self.appearance_btn.clicked.connect(self._cycle_appearance)
         self.theme_combo = QComboBox()
         self.theme_combo.setObjectName("cpCombo")
@@ -1809,6 +1893,12 @@ class ControlCenterWindow(QWidget):
         self.interaction_mode_combo.activated.connect(self._on_interaction_mode_selected)
         self.memory_thumbnails = _ToggleSwitch()
         self.memory_thumbnails.setToolTip("在本地记忆中保存已发送帧的小尺寸缩略图；敏感任务永不保存")
+        self.private_apps_edit = QLineEdit()
+        self.private_apps_edit.setObjectName("cpEdit")
+        self.private_apps_edit.setFixedSize(188, 28)
+        self.private_apps_edit.setPlaceholderText("应用名，逗号分隔")
+        self.private_apps_edit.setToolTip("额外永不截屏/不读 AX 的应用名，例如：MyBankApp, 私密记事本；内置密码管理器/无痕窗口始终屏蔽")
+        self.private_apps_edit.setAccessibleName("额外隐私应用列表")
         self.cursor_speed = QDoubleSpinBox()
         self.cursor_speed.setRange(0.25, 4.0)
         self.cursor_speed.setSingleStep(0.25)
@@ -1842,6 +1932,7 @@ class ControlCenterWindow(QWidget):
             ("交互模式", self.interaction_mode_combo),
             ("情景记忆", self.memory),
             ("记忆截图缩略图", self.memory_thumbnails),
+            ("额外隐私应用", self.private_apps_edit),
             ("登录时自动启动", self.autostart),
             ("鼠标速度", self.cursor_speed),
             ("点击前光标滑行", self.click_animate),
@@ -1904,8 +1995,48 @@ class ControlCenterWindow(QWidget):
             if i < len(items) - 1:
                 cl.addWidget(self._cp_sep())
         pl.addWidget(card)
+        pl.addSpacing(10)
+        privacy_card = QFrame()
+        privacy_card.setObjectName("cpCard")
+        pvl = QVBoxLayout(privacy_card)
+        pvl.setContentsMargins(16, 12, 14, 12)
+        pvl.setSpacing(6)
+        pv_title = QLabel("本地隐私数据")
+        pv_title.setObjectName("cpRowTitle")
+        pvl.addWidget(pv_title)
+        self.privacy_wipe_hint = QLabel("清除本地记忆、缩略图、遥测与声纹。不会删除 Keychain 中的模型凭据或模型配置。")
+        self.privacy_wipe_hint.setObjectName("cpHint")
+        self.privacy_wipe_hint.setWordWrap(True)
+        pvl.addWidget(self.privacy_wipe_hint)
+        self.btn_wipe_local = QPushButton("清除全部本地数据…")
+        self.btn_wipe_local.setObjectName("cpDanger")
+        self.btn_wipe_local.setFixedHeight(30)
+        self.btn_wipe_local.setCursor(Qt.PointingHandCursor)
+        self.btn_wipe_local.setFocusPolicy(Qt.StrongFocus)
+        self.btn_wipe_local.setAccessibleName("清除全部本地隐私数据")
+        self._wipe_armed = False
+        self.btn_wipe_local.clicked.connect(self._on_wipe_local_clicked)
+        pvl.addWidget(self.btn_wipe_local, 0, Qt.AlignLeft)
+        pl.addWidget(privacy_card)
         pl.addStretch(1)
         self.stack.addWidget(page)
+
+    def _on_wipe_local_clicked(self) -> None:
+        if not getattr(self, "_wipe_armed", False):
+            self._wipe_armed = True
+            self.btn_wipe_local.setText("再次点击确认清除")
+            self.privacy_wipe_hint.setText("再次点击将立即删除本地记忆、缩略图、遥测与声纹。模型凭据和配置不受影响。")
+            QTimer.singleShot(4500, self._disarm_wipe_local)
+            return
+        self._disarm_wipe_local()
+        self.bridge.local_data_wipe_requested.emit()
+
+    def _disarm_wipe_local(self) -> None:
+        self._wipe_armed = False
+        if hasattr(self, "btn_wipe_local"):
+            self.btn_wipe_local.setText("清除全部本地数据…")
+        if hasattr(self, "privacy_wipe_hint"):
+            self.privacy_wipe_hint.setText("清除本地记忆、缩略图、遥测与声纹。不会删除 Keychain 中的模型凭据或模型配置。")
 
     # -- wiring ------------------------------------------------------------
     def _bind_bridge(self) -> None:
@@ -1922,6 +2053,7 @@ class ControlCenterWindow(QWidget):
             w.toggled.connect(self._on_settings_changed)
         for w in (self.cursor_speed, self.click_hover, self.stream_interval, self.image_width, self.jpeg_quality):
             w.valueChanged.connect(self._on_settings_changed)
+        self.private_apps_edit.editingFinished.connect(self._on_settings_changed)
         self.autostart.toggled.connect(self._on_autostart_toggled)
 
     def _switch_tab(self, idx: int) -> None:
@@ -2198,7 +2330,11 @@ class ControlCenterWindow(QWidget):
             + " QScrollArea#cpScroll { background: transparent; border: none; }"
             + f" QPushButton#cpPrimary {{ background: {accent.name()}; color: {contrast}; }}"
             + f" QPushButton#cpPrimary:hover, QPushButton#cpPrimary:pressed {{ background: {_accent(hover=True).name()}; color: {contrast}; }}"
-            + f" QComboBox#cpCombo:focus, QLineEdit#cpEdit:focus {{ border-color: {accent.name()}; }}"
+            + " QPushButton#cpDanger { background: rgba(255,69,58,18); border: 1px solid rgba(255,69,58,58); border-radius: 8px; padding: 4px 12px; font-size: 11px; color: #ff453a; }"
+            + " QPushButton#cpDanger:hover { background: rgba(255,69,58,34); }"
+            + " QPushButton#cpDanger:pressed { background: rgba(255,69,58,52); }"
+            + f" QComboBox#cpCombo:focus, QLineEdit#cpEdit:focus, QPushButton#cpDanger:focus {{ border-color: {accent.name()}; }}"
+            + f" QPushButton#cpPill:focus, QPushButton#cpSelect:focus, QPushButton#cpTopTab:focus, QPushButton#cpIconBtn:focus {{ border: 2px solid {accent.name()}; }}"
         )
 
     # -- model config ------------------------------------------------------
@@ -2355,6 +2491,7 @@ class ControlCenterWindow(QWidget):
             self.jpeg_quality.setValue(int(CONFIG.jpeg_quality))
             self.memory.setChecked(bool(CONFIG.memory_enabled))
             self.memory_thumbnails.setChecked(bool(getattr(CONFIG, "memory_thumbnails", False)))
+            self.private_apps_edit.setText(str(getattr(CONFIG, "private_apps", "") or ""))
             theme_index = self.theme_combo.findData(str(getattr(CONFIG, "theme_name", "graphite")))
             self.theme_combo.setCurrentIndex(max(0, theme_index))
             mode_index = self.interaction_mode_combo.findData(str(getattr(CONFIG, "interaction_mode", "chat")))
@@ -2381,6 +2518,7 @@ class ControlCenterWindow(QWidget):
             "jpeg_quality": int(self.jpeg_quality.value()),
             "memory_enabled": bool(self.memory.isChecked()),
             "memory_thumbnails": bool(self.memory_thumbnails.isChecked()),
+            "private_apps": str(self.private_apps_edit.text().strip())[:500],
             "show_status": bool(self.show_status.isChecked()),
             "show_control_bar": bool(self.show_control_bar.isChecked()),
         }
@@ -3012,7 +3150,7 @@ class _ActionTile(QPushButton):
         super().__init__(text)
         self.setMinimumHeight(44)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_Hover, True)
 
     def paintEvent(self, event: Any) -> None:
@@ -3066,6 +3204,10 @@ class _ActionTile(QPushButton):
                 p.setFont(_ui_font(11, QFont.Weight.DemiBold))
                 p.setPen(title_col)
                 p.drawText(QRectF(0.0, 0.0, w, h), Qt.AlignHCenter | Qt.AlignVCenter, title)
+            if self.hasFocus():
+                p.setPen(QPen(_accent(), 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(QRectF(1.5, 1.5, w - 3.0, h - 3.0), 10.0, 10.0)
         finally:
             p.end()
 
@@ -3078,7 +3220,7 @@ class _ValueRow(QPushButton):
         self._grouped = bool(grouped)
         self.setFixedHeight(34)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_Hover, True)
 
     def paintEvent(self, event: Any) -> None:
@@ -3120,6 +3262,10 @@ class _ValueRow(QPushButton):
             p.setFont(_ui_font(12, QFont.Weight.Medium))
             p.setPen(value_col)
             p.drawText(QRectF(chev_x, 0.0, 14.0, h), Qt.AlignVCenter | Qt.AlignHCenter, "›")
+            if self.hasFocus():
+                p.setPen(QPen(_accent(), 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
         finally:
             p.end()
 
@@ -3133,7 +3279,7 @@ class _ListRow(QPushButton):
         self._chevron = bool(chevron)
         self.setFixedHeight(32)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_Hover, True)
 
     def paintEvent(self, event: Any) -> None:
@@ -3164,6 +3310,10 @@ class _ListRow(QPushButton):
                 p.setFont(_ui_font(12, QFont.Weight.Medium))
                 p.setPen(muted)
                 p.drawText(QRectF(w - 24.0, 0.0, 14.0, h), Qt.AlignVCenter | Qt.AlignHCenter, "›")
+            if self.hasFocus():
+                p.setPen(QPen(_accent(), 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
         finally:
             p.end()
 
@@ -3179,7 +3329,7 @@ class _SwitchRow(QPushButton):
         self.setCheckable(True)
         self.setFixedHeight(34)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_Hover, True)
 
     def enterEvent(self, event: Any) -> None:
@@ -3300,14 +3450,14 @@ class CallWindow(QWidget):
         self.btn_mute.setFixedHeight(26)
         self.btn_mute.setMinimumWidth(56)
         self.btn_mute.setCursor(Qt.PointingHandCursor)
-        self.btn_mute.setFocusPolicy(Qt.NoFocus)
+        self.btn_mute.setFocusPolicy(Qt.StrongFocus)
         head.addWidget(self.btn_mute, 0, Qt.AlignVCenter)
         self.btn_hangup = QPushButton("挂断")
         self.btn_hangup.setObjectName("callEnd")
         self.btn_hangup.setFixedHeight(26)
         self.btn_hangup.setMinimumWidth(52)
         self.btn_hangup.setCursor(Qt.PointingHandCursor)
-        self.btn_hangup.setFocusPolicy(Qt.NoFocus)
+        self.btn_hangup.setFocusPolicy(Qt.StrongFocus)
         head.addWidget(self.btn_hangup, 0, Qt.AlignVCenter)
         lay.addLayout(head)
 
@@ -3336,7 +3486,7 @@ class CallWindow(QWidget):
         self.btn_send.setObjectName("callSend")
         self.btn_send.setFixedHeight(30)
         self.btn_send.setCursor(Qt.PointingHandCursor)
-        self.btn_send.setFocusPolicy(Qt.NoFocus)
+        self.btn_send.setFocusPolicy(Qt.StrongFocus)
         row.addWidget(self.btn_send)
         lay.addLayout(row)
 
@@ -3596,7 +3746,7 @@ class DeepDiveHub(QWidget):
         self.btn_control.setObjectName("hubPanelBtn")
         self.btn_control.setFixedHeight(24)
         self.btn_control.setCursor(Qt.PointingHandCursor)
-        self.btn_control.setFocusPolicy(Qt.NoFocus)
+        self.btn_control.setFocusPolicy(Qt.StrongFocus)
         self.btn_control.setToolTip("打开 DeepDive 设置 (⌘,)")
         head.addWidget(self.btn_control, 0, Qt.AlignVCenter)
         self.status_label = QLabel("● 聆听")
@@ -3622,7 +3772,7 @@ class DeepDiveHub(QWidget):
             b.setCheckable(True)
             b.setFixedHeight(28)
             b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
+            b.setFocusPolicy(Qt.StrongFocus)
             b.clicked.connect(lambda _c=False, idx=i: self._switch_tab(idx))
             self._tab_group.addButton(b, i)
             tl.addWidget(b, 1)
@@ -3658,7 +3808,7 @@ class DeepDiveHub(QWidget):
         self.btn_call.setObjectName("callBtn")
         self.btn_call.setFixedHeight(34)
         self.btn_call.setCursor(Qt.PointingHandCursor)
-        self.btn_call.setFocusPolicy(Qt.NoFocus)
+        self.btn_call.setFocusPolicy(Qt.StrongFocus)
         pa.addWidget(self.btn_call)
 
         pa.addWidget(self._section("会话控制"))
@@ -3673,7 +3823,7 @@ class DeepDiveHub(QWidget):
         for b in (self.btn_pause, self.btn_stop, self.btn_end):
             b.setObjectName("groupbtn")
             b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
+            b.setFocusPolicy(Qt.StrongFocus)
             b.setFixedHeight(32)
             gl.addWidget(b, 1)
         pa.addWidget(group)
@@ -3731,7 +3881,7 @@ class DeepDiveHub(QWidget):
             b.setObjectName("quickBtn")
             b.setFixedHeight(24)
             b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
+            b.setFocusPolicy(Qt.StrongFocus)
             qbar.addWidget(b, 1)
         self.btn_quick_stop.setObjectName("quickDanger")
         self.btn_quick_end.setObjectName("quickDanger")
@@ -3741,6 +3891,59 @@ class DeepDiveHub(QWidget):
         self.btn_quick_end.setToolTip("结束会话并休眠")
         il.addLayout(qbar)
         pa.addWidget(insight)
+
+        activity_card = QFrame()
+        activity_card.setObjectName("listCard")
+        al = QVBoxLayout(activity_card)
+        al.setContentsMargins(10, 7, 10, 7)
+        al.setSpacing(4)
+        ahead = QHBoxLayout()
+        atitle = QLabel("任务时间线")
+        atitle.setObjectName("insightTitle")
+        self.activity_mode_hint = QLabel("")
+        self.activity_mode_hint.setObjectName("insightHint")
+        ahead.addWidget(atitle)
+        ahead.addStretch(1)
+        ahead.addWidget(self.activity_mode_hint)
+        al.addLayout(ahead)
+        self.activity_label = QLabel("尚无任务活动")
+        self.activity_label.setObjectName("agentActivity")
+        self.activity_label.setWordWrap(True)
+        self.activity_label.setTextFormat(Qt.RichText)
+        self.activity_label.setAccessibleName("最近任务时间线")
+        al.addWidget(self.activity_label)
+        self.btn_activity_allow = QPushButton("允许本次操作")
+        self.btn_activity_allow.setObjectName("quickBtn")
+        self.btn_activity_allow.setFixedHeight(26)
+        self.btn_activity_allow.setCursor(Qt.PointingHandCursor)
+        self.btn_activity_allow.setFocusPolicy(Qt.StrongFocus)
+        self.btn_activity_allow.setAccessibleName("仅允许本次被拦截的桌面请求")
+        self.btn_activity_allow.setToolTip("仅授权当前被拦截的请求一次，不改变默认隐私模式")
+        self.btn_activity_allow.hide()
+        self.btn_activity_retry = QPushButton("重试最近任务")
+        self.btn_activity_retry.setObjectName("quickBtn")
+        self.btn_activity_retry.setFixedHeight(26)
+        self.btn_activity_retry.setCursor(Qt.PointingHandCursor)
+        self.btn_activity_retry.setFocusPolicy(Qt.StrongFocus)
+        self.btn_activity_retry.setAccessibleName("重试最近一次未完成的任务")
+        self.btn_activity_retry.hide()
+        self.btn_activity_copy = QPushButton("复制错误")
+        self.btn_activity_copy.setObjectName("quickBtn")
+        self.btn_activity_copy.setFixedHeight(26)
+        self.btn_activity_copy.setCursor(Qt.PointingHandCursor)
+        self.btn_activity_copy.setFocusPolicy(Qt.StrongFocus)
+        self.btn_activity_copy.setAccessibleName("复制最近一次任务的脱敏错误信息")
+        self.btn_activity_copy.hide()
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 2, 0, 0)
+        action_row.setSpacing(6)
+        action_row.addWidget(self.btn_activity_allow)
+        action_row.addWidget(self.btn_activity_retry)
+        action_row.addWidget(self.btn_activity_copy)
+        action_row.addStretch(1)
+        al.addLayout(action_row)
+        self._last_activity_error_text = ""
+        pa.addWidget(activity_card)
         pa.addStretch(1)
         self.stack.addWidget(page_actions)
 
@@ -3884,6 +4087,8 @@ class DeepDiveHub(QWidget):
             b.call_state_changed.connect(self._on_call_state)
         if hasattr(b, "usage_stats"):
             b.usage_stats.connect(self._on_usage_stats)
+        if hasattr(b, "agent_activity"):
+            b.agent_activity.connect(self._on_agent_activity)
         if hasattr(b, "settings_changed"):
             b.settings_changed.connect(self._on_settings_changed)
         if hasattr(b, "memory_records"):
@@ -3905,6 +4110,9 @@ class DeepDiveHub(QWidget):
         self.btn_usage.clicked.connect(lambda: self._send_and_hide("usage"))
         self.btn_mem_clear.clicked.connect(lambda: self._send_and_hide("memory_reset"))
         self.btn_control.clicked.connect(self._act_model_config)
+        self.btn_activity_allow.clicked.connect(lambda: self.bridge.send_hub_action("allow_once"))
+        self.btn_activity_retry.clicked.connect(lambda: self.bridge.send_hub_action("retry_last"))
+        self.btn_activity_copy.clicked.connect(self._copy_last_activity_error)
         self.btn_quick_sleep.clicked.connect(self._act_awake)
         self.btn_quick_pause.clicked.connect(self._act_pause)
         self.btn_quick_stop.clicked.connect(self._act_stop)
@@ -4152,6 +4360,63 @@ class DeepDiveHub(QWidget):
         self._trend.set_data(stats.get("trend") or [], key, "bars")
         self._trend.setAccessibleName("近七日上传流量趋势" if key == "upload_bytes" else "近七日任务趋势")
 
+    _RETRYABLE_OUTCOMES = {
+        "completed_unverified", "action_failed", "verification_failed", "model_error",
+        "capture_error", "stale_observation", "max_steps", "timeout", "error", "cancelled",
+    }
+    _COPY_ERROR_OUTCOMES = {
+        "completed_unverified", "action_failed", "verification_failed", "model_error",
+        "capture_error", "permission_denied", "rejected_invalid", "stale_observation",
+        "max_steps", "timeout", "error", "crashed_incomplete",
+    }
+
+    def _copy_last_activity_error(self) -> None:
+        text = str(getattr(self, "_last_activity_error_text", "") or "")
+        if not text:
+            self.bridge.show_toast("当前没有可复制的错误", 1800)
+            return
+        try:
+            QApplication.clipboard().setText(text)
+            self.btn_activity_copy.setText("已复制")
+            QTimer.singleShot(1600, lambda: self.btn_activity_copy.setText("复制错误"))
+        except Exception:
+            pass
+
+    def _on_agent_activity(self, events: list[Any]) -> None:
+        rows = [e for e in (events or []) if isinstance(e, dict)]
+        lines = format_agent_activity(rows, limit=5)
+        finished = next((e for e in reversed(rows) if e.get("type") == "run_finished"), None)
+        outcome = str((finished or {}).get("outcome") or "")
+        self._last_activity_error_text = ""
+        if finished is not None and outcome in self._COPY_ERROR_OUTCOMES:
+            label, _tone = AGENT_OUTCOME_LABELS.get(outcome, (outcome, "muted"))
+            detail = str(finished.get("error") or "").strip()
+            self._last_activity_error_text = f"DeepDive task outcome: {outcome}\n" + (detail or label)
+        if hasattr(self, "btn_activity_allow"):
+            if finished is not None and outcome == "mode_blocked":
+                required = str(finished.get("required_mode") or "control")
+                self.btn_activity_allow.setText("允许本次看屏" if required == "view" else "允许本次操作")
+                self.btn_activity_allow.show()
+            else:
+                self.btn_activity_allow.hide()
+            self.btn_activity_retry.setVisible(finished is not None and outcome in self._RETRYABLE_OUTCOMES)
+            self.btn_activity_copy.setVisible(bool(self._last_activity_error_text))
+        if not lines:
+            self.activity_label.setText("尚无任务活动")
+            return
+        colors = {
+            "ok": "#30d158",
+            "warn": "#ff9f0a",
+            "err": "#ff453a",
+            "muted": "#8e8e93",
+            "running": _accent().name(),
+        }
+        html = "<br>".join(
+            f'<span style="color:{colors.get(tone, colors["muted"])}">●</span> {text}'
+            for text, tone in lines
+        )
+        self.activity_label.setText(html)
+
     def _on_usage_stats(self, stats: dict[str, Any]) -> None:
         self._latest_stats = dict(stats or {})
         try:
@@ -4199,8 +4464,12 @@ class DeepDiveHub(QWidget):
         mode = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
         label = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}.get(mode, "跟随系统")
         self.btn_appearance.setText(f"外观　{label}  ›")
-        theme = str(getattr(CONFIG, "theme_name", "graphite") or "graphite")
-        self.btn_theme.setText(f"主题配色　{THEME_LABELS.get(theme, '石墨')}  ›")
+        theme = str(getattr(CONFIG, "theme_name", "violet") or "violet")
+        self.btn_theme.setText(f"主题配色　{THEME_LABELS.get(theme, '暮光紫')}  ›")
+        mode_name = str(getattr(CONFIG, "interaction_mode", "chat") or "chat")
+        if hasattr(self, "activity_mode_hint"):
+            mode_hint = {"chat": "对话 · 不看屏", "view": "看屏 · 不操作", "control": "操作 · 可执行"}
+            self.activity_mode_hint.setText(mode_hint.get(mode_name, "对话 · 不看屏"))
         if hasattr(self, "mem_note"):
             if not bool(getattr(CONFIG, "memory_enabled", True)):
                 note = "情景记忆已停用 · 不会新增本地任务记录"
@@ -4209,7 +4478,6 @@ class DeepDiveHub(QWidget):
             else:
                 note = "本地情景记忆（SQLite），默认保留最近 7 天，不含截图与音频。"
             self.mem_note.setText(note)
-        mode_name = str(getattr(CONFIG, "interaction_mode", "chat") or "chat")
         mode_index = self.mode_combo.findData(mode_name)
         if mode_index >= 0 and self.mode_combo.currentIndex() != mode_index:
             self.mode_combo.blockSignals(True)
@@ -4361,9 +4629,11 @@ class DeepDiveHub(QWidget):
             + " QFrame#memoryRow { background: rgba(127,127,127,13); border: 1px solid rgba(127,127,127,20); border-radius: 8px; }"
             + f" QLabel#memoryMeta {{ background: transparent; border: none; color: {_palette().muted(_is_light())}; font-size: 8px; }}"
             + f" QLabel#memoryTitle {{ background: transparent; border: none; color: {_ink().name()}; font-size: 10px; font-weight: 500; }}"
+            + f" QLabel#agentActivity {{ background: transparent; border: none; color: {_ink().name()}; font-size: 10px; line-height: 1.4; }}"
             + f" QPushButton#memoryDelete {{ background: rgba(127,127,127,12); border: none; border-radius: 6px; color: {_palette().muted(_is_light())}; font-size: 9px; }}"
             + " QPushButton#memoryDelete:hover { background: rgba(255,69,58,24); color: #ff453a; }"
             + " QPushButton#memoryDelete:pressed { background: rgba(255,69,58,42); color: #ff453a; }"
+            + f" QPushButton#tab:focus, QPushButton#tile:focus, QPushButton#settingRow:focus, QPushButton#quickBtn:focus, QPushButton#hubPanelBtn:focus, QPushButton#groupbtn:focus, QPushButton#rowQuit:focus {{ border: 2px solid {accent.name()}; }}"
         )
         self._paint_status()
         for w in (getattr(self, "btn_voice", None), getattr(self, "btn_appearance", None), getattr(self, "btn_theme", None)):
@@ -4565,7 +4835,7 @@ class CommandDockWindow(QWidget):
         self.btn_listen.setObjectName("dockBtn")
         self.btn_listen.setFixedHeight(32)
         self.btn_listen.setCursor(Qt.PointingHandCursor)
-        self.btn_listen.setFocusPolicy(Qt.NoFocus)
+        self.btn_listen.setFocusPolicy(Qt.StrongFocus)
         self.btn_listen.setToolTip("唤醒 / 休眠 (⌥S)")
         self.btn_listen.clicked.connect(lambda: self.bridge.send_hub_action("awake"))
         lay.addWidget(self.btn_listen)
@@ -4574,7 +4844,7 @@ class CommandDockWindow(QWidget):
         self.btn_stop.setObjectName("dockStop")
         self.btn_stop.setFixedSize(36, 32)
         self.btn_stop.setCursor(Qt.PointingHandCursor)
-        self.btn_stop.setFocusPolicy(Qt.NoFocus)
+        self.btn_stop.setFocusPolicy(Qt.StrongFocus)
         self.btn_stop.setToolTip("停止当前任务 (Esc)")
         self.btn_stop.clicked.connect(lambda: self.bridge.send_hub_action("escape"))
         self.btn_stop.hide()

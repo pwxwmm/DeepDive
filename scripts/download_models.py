@@ -24,6 +24,37 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+EXPECTED_SHA256 = {
+    "silero_vad.onnx": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+    "3dspeaker_campplus.onnx": "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25",
+    "sense-voice-int8/model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+    "sense-voice-int8/tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+}
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def _verified(path: Path, min_size: int) -> bool:
+    if not path.is_file() or path.stat().st_size < min_size:
+        return False
+    rel = path.relative_to(CONFIG.models_dir).as_posix()
+    expected = EXPECTED_SHA256.get(rel)
+    if expected and _sha256_file(path) != expected:
+        print(f"[Mismatch] {rel}: checksum differs from pinned SHA-256; re-downloading", flush=True)
+        return False
+    return True
+
 from deepdive.config import CONFIG  # noqa: E402
 
 HF_MIRROR = os.environ.get("DEEPDIVE_HF_MIRROR", "https://hf-mirror.com").rstrip("/")
@@ -172,14 +203,14 @@ def main() -> None:
 
     # 1) Silero VAD
     silero_dst = models_dir / "silero_vad.onnx"
-    if silero_dst.exists() and silero_dst.stat().st_size > 100_000:
+    if _verified(silero_dst, 100_000):
         print(f"[Skip] {silero_dst}")
     else:
         _download_file_with_fallback(SILERO_URL, SILERO_GH_URL, silero_dst, connections=1)
 
     # 2) CAM++
     campplus_dst = models_dir / "3dspeaker_campplus.onnx"
-    if campplus_dst.exists() and campplus_dst.stat().st_size > 10_000_000:
+    if _verified(campplus_dst, 10_000_000):
         print(f"[Skip] {campplus_dst}")
     else:
         _download_file_with_fallback(CAMPPLUS_URL, CAMPPLUS_GH_URL, campplus_dst, connections=8)
@@ -187,9 +218,11 @@ def main() -> None:
     # 3) SenseVoice-Small int8
     sv_model = sv_dir / "model.int8.onnx"
     sv_tokens = sv_dir / "tokens.txt"
-    if sv_model.exists() and sv_tokens.exists() and sv_model.stat().st_size > 100_000_000 and sv_tokens.stat().st_size > 0:
+    if _verified(sv_model, 100_000_000) and _verified(sv_tokens, 1):
         print(f"[Skip] {sv_model}")
     else:
+        sv_model.unlink(missing_ok=True)
+        sv_tokens.unlink(missing_ok=True)
         try:
             _download_file(SV_TOKENS_URL, sv_tokens, connections=1)
             _download_file(SV_MODEL_URL, sv_model, connections=8)
@@ -198,6 +231,15 @@ def main() -> None:
             _download_sensevoice_github(sv_dir)
         if not all(p.is_file() and p.stat().st_size for p in (sv_model, sv_tokens)):
             raise RuntimeError(f"Missing SenseVoice model or tokens in {sv_dir}")
+
+    # Supply-chain gate: refuse to continue with corrupted/unexpected weights.
+    for rel, expected in EXPECTED_SHA256.items():
+        path = models_dir / rel
+        actual = _sha256_file(path)
+        if actual != expected:
+            path.unlink(missing_ok=True)
+            raise RuntimeError(f"SHA-256 verification failed for {rel}: got {actual[:16] or 'missing'}, expected {expected[:16]}")
+        print(f"[SHA256 OK] {rel}")
 
     print("\n[OK] DeepDive edge ONNX models are ready in:", models_dir)
 

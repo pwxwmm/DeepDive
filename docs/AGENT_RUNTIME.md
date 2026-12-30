@@ -43,8 +43,8 @@ DeepDive 不再只把“观察 → 规划 → 执行”写在桌面控制器的�
 
 - 将模型协议升级为原生流式 tool calling，同时保留结构化输出的兼容回退；
 - 把抓屏/AX/单纯点击/输入拆分独立工具，按工具粒度确认与重试；
-- 在 Hub 展示“看到什么 → 调用了什么工具 → 权限决定 → 验证结果”的会话时间线；
-- 将脱敏 `SessionLog` 持久化到本地 SQLite，支持跨重启恢复与失败重放；
+- 在时间线中展示更细的窗口/区域观察缩略图与完整重放（当前已展示脱敏事件和重试/复制错误操作）；
+- 在跨重启恢复基础上增加完整失败重放与诊断导出（当前脱敏 `SessionLog` 已持久化到本地 SQLite `agent_sessions.db`，崩溃残留的 running run 会恢复为 `crashed_incomplete`）；
 - 将可选的远端视觉分析/规划子 Agent 接入同一 `delegate()` 生命周期；
 - PermissionEngine 与 `safety.PendingAuth` 进一步合并为唯一授权事实源（当前仍由 PendingAuth 绑定窗口/控件指纹）。
 

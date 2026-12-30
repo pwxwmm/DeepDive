@@ -163,6 +163,7 @@ PREF_SPECS: dict[str, tuple[str, str, float | None, float | None]] = {
     "memory_thumbnails": ("DEEPDIVE_MEMORY_THUMBNAILS", "bool", None, None),
     "interaction_mode": ("DEEPDIVE_INTERACTION_MODE", "choice", None, None),
     "theme_name": ("DEEPDIVE_THEME", "choice", None, None),
+    "private_apps": ("DEEPDIVE_PRIVATE_APPS", "str", None, None),
     "show_status": ("DEEPDIVE_SHOW_STATUS", "bool", None, None),
     "show_control_bar": ("DEEPDIVE_SHOW_CONTROL_BAR", "bool", None, None),
     "appearance": ("DEEPDIVE_APPEARANCE", "choice", None, None),
@@ -197,6 +198,11 @@ def _coerce_pref(key: str, value: object) -> object | None:
         val = str(value or "").strip().lower()
         choices = PREF_CHOICES.get(key, ())
         return val if val in choices else None
+    if kind == "str":
+        val = str(value or "").strip()
+        # Comma-separated app names only; bounded and single-line.
+        val = " ".join(val.split())[:500] if "\n" not in val else val.replace("\n", ",")[:500]
+        return val
     if isinstance(value, bool):
         return None
     try:

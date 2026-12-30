@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import copy
+import json
+import sqlite3
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -29,9 +32,134 @@ class SessionLog:
     MAX_EVENTS = 600
     MAX_RUNS = 200
 
-    def __init__(self) -> None:
+    _PERSIST_KEYS = {
+        "ts", "type", "profile", "goal_chars", "tool", "effect", "confirmed", "ok",
+        "verified", "elapsed_ms", "role", "outcome", "subagent_run_id", "arg_keys",
+        "read_only", "destructive", "timeout_s", "active_jobs", "subagents",
+    }
+
+    def __init__(self, db_path: Path | None = None) -> None:
         self._lock = threading.RLock()
         self._runs: dict[str, RunRecord] = {}
+        # Optional sink for UI/diagnostics; receives a copy of each new event.
+        # Never raise from this callback into runtime execution.
+        self.on_event: Any = None
+        self._db_path: Path | None = None
+        self._conn: sqlite3.Connection | None = None
+        self.persistence_error = ""
+        if db_path is not None:
+            self.enable_persistence(db_path)
+
+    @staticmethod
+    def _safe_event(event: dict[str, Any]) -> dict[str, Any]:
+        """Allowlist persisted fields; never store reasons, prompts, frames or keys."""
+        return {k: copy.deepcopy(v) for k, v in (event or {}).items() if k in SessionLog._PERSIST_KEYS}
+
+    def _persist(self, run: RunRecord) -> None:
+        if self._conn is None:
+            return
+        try:
+            payload = json.dumps([self._safe_event(e) for e in run.events], ensure_ascii=False, separators=(",", ":"))
+            with self._lock:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO agent_sessions "
+                    "(run_id, profile, status, created_at, finished_at, events_json) VALUES (?, ?, ?, ?, ?, ?)",
+                    (run.run_id, run.profile, run.status, run.created_at, run.finished_at, payload),
+                )
+                self._conn.commit()
+        except Exception:
+            pass
+
+    def enable_persistence(self, path: Path | str) -> int:
+        """Attach a local SQLite store and recover recent sanitized run history.
+
+        Runs left in ``running`` state from a previous process crash are marked
+        finished with outcome ``crashed_incomplete`` so the UI never presents a
+        stale ghost task as active.
+        """
+        p = Path(path)
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(p), check_same_thread=False)
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS agent_sessions ("
+                    "run_id TEXT PRIMARY KEY, profile TEXT, status TEXT, "
+                    "created_at REAL, finished_at REAL, events_json TEXT, outcome TEXT)"
+                )
+                conn.commit()
+                self._conn = conn
+                self._db_path = p
+                try:
+                    p.chmod(0o600)
+                except Exception:
+                    pass
+            except Exception as exc:
+                self.persistence_error = f"{type(exc).__name__}"
+                return 0
+            loaded = 0
+            try:
+                rows = conn.execute(
+                    "SELECT run_id, profile, status, created_at, finished_at, events_json, outcome "
+                    "FROM agent_sessions ORDER BY created_at DESC LIMIT ?",
+                    (self.MAX_RUNS,),
+                ).fetchall()
+                for run_id, profile, status, created_at, finished_at, events_json, outcome in reversed(rows):
+                    try:
+                        events = json.loads(events_json or "[]")
+                        events = [self._safe_event(e) for e in events if isinstance(e, dict)]
+                    except Exception:
+                        events = []
+                    run = RunRecord(
+                        run_id=str(run_id),
+                        profile=str(profile or "chat"),
+                        status=str(status or "finished"),
+                        created_at=float(created_at or 0.0),
+                        finished_at=float(finished_at or 0.0),
+                        events=events,
+                    )
+                    if run.status == "running":
+                        run.status = "finished"
+                        run.finished_at = time.time()
+                        self._append(run, {"type": "run_finished", "outcome": "crashed_incomplete"})
+                    self._runs[run.run_id] = run
+                    loaded += 1
+                # Keep the database bounded like the in-memory history.
+                conn.execute(
+                    "DELETE FROM agent_sessions WHERE run_id NOT IN "
+                    "(SELECT run_id FROM agent_sessions ORDER BY created_at DESC LIMIT ?)",
+                    (self.MAX_RUNS,),
+                )
+                conn.commit()
+            except Exception:
+                pass
+            return loaded
+
+    def clear_history(self) -> None:
+        """Delete all in-memory and persisted session history (privacy wipe)."""
+        with self._lock:
+            self._runs.clear()
+            if self._conn is not None:
+                try:
+                    self._conn.execute("DELETE FROM agent_sessions")
+                    self._conn.commit()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     def begin(self, profile: str, goal_chars: int = 0) -> RunRecord:
         run = RunRecord(run_id="run_" + uuid.uuid4().hex[:16], profile=str(profile or "chat"))
@@ -42,6 +170,12 @@ class SessionLog:
                 if victim is None:
                     victim = next(iter(self._runs))
                 self._runs.pop(victim, None)
+                if self._conn is not None:
+                    try:
+                        self._conn.execute("DELETE FROM agent_sessions WHERE run_id = ?", (str(victim),))
+                        self._conn.commit()
+                    except Exception:
+                        pass
             self._runs[run.run_id] = run
             self._append(run, {"type": "run_started", "profile": run.profile, "goal_chars": int(goal_chars)})
         return run
@@ -57,6 +191,14 @@ class SessionLog:
         if len(run.events) > self.MAX_EVENTS:
             # Keep the start and the newest tail; checkpoints are stored separately.
             run.events = run.events[:1] + run.events[-(self.MAX_EVENTS - 1):]
+        callback = self.on_event
+        if callable(callback):
+            try:
+                callback(run.run_id, copy.deepcopy(payload))
+            except Exception:
+                pass
+        if self._conn is not None:
+            self._persist(run)
 
     def event(self, run_id: str, event_type: str, **fields: Any) -> None:
         with self._lock:

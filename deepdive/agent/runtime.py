@@ -35,6 +35,17 @@ class AgentRuntime:
         self.sessions = session_log if session_log is not None else SessionLog()
         self._lock = threading.RLock()
         self._threads: dict[str, list[threading.Thread]] = {}
+        # Controllers may attach a sanitized UI/event sink here.
+        self.on_event: Any = None
+        self.sessions.on_event = self._on_session_event
+
+    def _on_session_event(self, run_id: str, event: dict[str, Any]) -> None:
+        callback = self.on_event
+        if callable(callback):
+            try:
+                callback(run_id, event)
+            except Exception:
+                pass
 
     def profile(self, name_or_mode: str) -> AgentProfile:
         key = str(name_or_mode or "chat").strip().lower()

@@ -69,13 +69,14 @@ brew install --cask pwxwmm/tap/deepdive
 > ```
 > The prebuilt release is **Apple Silicon (arm64) only**. Intel support is tracked in the roadmap.
 
-1. Open **DeepDive** and grant **Screen Recording**, **Accessibility**, and **Microphone** when prompted.
-2. Open the menu-bar icon → **DeepDive Hub** → **Settings** and configure your model provider (`API base`, `model`, `API key`). The API key is stored in **macOS Keychain**; endpoint/model metadata stays in `~/.deepdive/model.json`.
-3. Press `⌥S` to wake, then try: *“Open Calculator and compute 12 × 34.”*
+1. Open **DeepDive**. The first launch shows a 3-step onboarding card and opens **Settings → Model** only when a provider is missing. Configure `API base`, `model`, `API key` (Keychain; metadata in `~/.deepdive/model.json`).
+2. Stay in the privacy-safe default **Chat** mode (no Screen Recording or Accessibility permission needed). Choose **View** or **Control** in the Hub only when you need it — permissions are requested **just-in-time** with a guide and System Settings deep links. For voice, microphone is requested when you first press `⌥S`.
+3. Press `⌥S` to wake and try a safe sample: `⌥D` draw a circle → say/type *“讲解这个按钮”*. For desktop actions, choose **Control** (or say *“切换到操作模式”*, or approve a blocked Chat request once with *“允许本次操作”* / the Hub timeline button), then try: *“Open Calculator and compute 12 × 34.”*
 
 **From source:** see [Build from source](#build-from-source) below.
 
-**Shortcuts:** `⌥S` wake/sleep · `⌥T` text command bar · `⌥D` red-pen screen selection · `Esc` clear/stop · double-`Esc` end session.
+**Shortcuts:** `⌥S` wake/sleep · `⌥T` text command bar · `⌥D` red-pen screen selection · `Esc` clear/stop · double-`Esc` end session.  
+**Modes:** Chat (no screen) / View (read-only vision) / Control (explicit actions) — switch in Hub or say “切换到操作模式”; desktop commands in Chat are blocked locally with guidance.
 
 ## Build from source
 
@@ -95,6 +96,8 @@ cp .env.example .env
 ## Highlights
 
 - **Agent Runtime** (`deepdive/agent/`): `chat / view / control / verify` capability profiles, ordered last-match permission engine (default `ask`), tool registry, redacted run events, checkpoint context compaction, awaited background sub-agents, and a read-only verification sub-agent.
+- **Visible task timeline & recovery**: Hub shows sanitized runtime progress (task started → confirmation needed → permission decision → tool call → verification sub-agent → verified/unverified outcome) without exposing instruction text or screenshots. A blocked Chat-mode desktop request shows a one-click **Allow once** action (also via “允许本次操作 / 允许本次看屏”) that never changes the saved privacy mode. Unverified/error runs expose **Retry last task** and **Copy error** (redacted).
+- **Persistent sanitized sessions**: run events are persisted to local SQLite (`~/.deepdive/agent_sessions.db`, allowlisted fields only); crash-interrupted runs are recovered as `crashed_incomplete` and shown in the timeline. Privacy wipe clears persisted sessions too.
 - **See & act on macOS**: fresh screenshot + Accessibility tree, 10-step closed-loop tasks, native clicks/typing/shortcuts/scroll/drag/app switching; a bounded continuous screen stream cache keeps observations fresh between steps.
 - **Interrupt & correct**: full-duplex voice session; say “stop” to abort, “wrong, click the left one” to steer, “then open TextEdit” to queue the next task; move the mouse to take over instantly.
 - **Draw & explain**: `draw` supports arrows, double-arrows, lines, circles, ellipses, rects, triangles, diamonds, stars, checks, crosses, badges, spotlight, polylines, freehand, text and highlights; callout cards support custom colors.
@@ -110,7 +113,9 @@ cp .env.example .env
 - `uncertain` / not-addressed speech, meetings/calls, password managers, wallets and private-browsing windows are blocked locally **before** capture or upload.
 - AX secure text fields are skipped; normal input values are never sent back as titles.
 - API keys live in macOS Keychain; `.env` and `~/.deepdive/` are git-ignored / outside the repo.
-- Telemetry is local-only (`metrics.jsonl`, timings/sizes/outcomes, never instruction text or screenshots).
+- Telemetry is local-only (`metrics.jsonl`, timings/sizes/outcomes, never instruction text or screenshots). Settings → Status includes a two-step **Clear all local data** action that wipes memory, thumbnails, telemetry, persisted sanitized sessions and voiceprint while keeping model credentials/config.
+- Settings → General includes an **Extra private apps** list (comma-separated app names, persisted in prefs) that is dynamically blocked from screenshots/AX in addition to built-in password managers, wallets and private-browsing windows.
+- Edge model downloads are pinned to SHA-256 checksums; GitHub Actions are pinned to full commit SHAs.
 
 ## Roadmap
 

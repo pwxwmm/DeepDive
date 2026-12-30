@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 from PySide6.QtCore import QBuffer, QIODevice, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .. import __version__
@@ -70,7 +70,7 @@ from .overlay import (
     StopButtonWindow,
     theme_is_light,
 )
-from . import brand
+from . import brand, permissions
 from .privacy import is_private_window
 from .settle import target_apps_from_actions, wait_for_app_settle
 from .stream import ScreenStream
@@ -108,6 +108,27 @@ def looks_like_command(text: str) -> bool:
 CALL_VISUAL_HINTS = (
     "这个界面", "这个窗口", "当前屏幕", "屏幕上", "屏幕内容", "当前界面", "这个报错",
 )
+
+
+def requires_control_mode(text: str) -> bool:
+    """Whether an explicit desktop command needs the control capability.
+
+    Pure visual/explain requests may be satisfied by one-shot view permission;
+    click/type/open-like actions require one-shot control permission.
+    """
+    raw = str(text or "").strip()
+    cleaned = re.sub(r"(不要|别|不用|不需要|禁止|先别|别去|不要再)[^，。,.!?！？;；\n]*", "", raw).strip()
+    if not cleaned:
+        return False
+    action = (
+        "打开|启动|关闭|切换|切到|点击|点一下|点开|双击|输入|填写|滚动|拖动|复制|粘贴|保存|"
+        "最小化|最大化|播放|暂停|截图|截屏|圈选|标注|圈出|删掉|移动"
+    )
+    if re.match(rf"^(?:请|帮我|麻烦|你)?\s*(?:帮我|给我)?\s*(?:{action})", cleaned):
+        return True
+    if re.search(rf"(?:帮我|给我|请|麻烦)\s*(?:{action})", cleaned):
+        return True
+    return bool(re.match(r"^(?:请|帮我|麻烦)?\s*把.+?(?:打开|关闭|点击|输入|切换|拖动|滚动|移动|删掉|保存)", cleaned))
 
 
 def call_needs_vision(text: str) -> bool:
@@ -152,6 +173,7 @@ def resolve_interaction_mode(
     *,
     call_active: bool = False,
     force_view: bool = False,
+    force_control: bool = False,
 ) -> str:
     """Resolve a task into chat / read-only vision / full control.
 
@@ -160,6 +182,8 @@ def resolve_interaction_mode(
     A pen/ring gesture can grant one read-only view task without changing the
     persisted default.
     """
+    if force_control:
+        return "annotate" if is_annotate_only(text) else "control"
     if force_view:
         return "annotate"
     mode = str(configured or "chat").strip().lower()
@@ -334,6 +358,47 @@ def voice_reply_command(text: str) -> bool | None:
     return None
 
 
+MODE_COMMAND_PHRASES = {
+    "对话模式": "chat",
+    "聊天模式": "chat",
+    "纯对话模式": "chat",
+    "看屏模式": "view",
+    "只读看屏模式": "view",
+    "操作模式": "control",
+    "控制模式": "control",
+}
+_MODE_SWITCH_PREFIXES = (
+    "", "请", "帮我", "请帮我", "切换", "切换到", "切换为", "切到", "换到", "进入", "开启", "打开", "启用",
+    "请切换", "请切换到", "请切换为", "帮我切换", "帮我切换到", "帮我切换为", "请帮我切换到",
+)
+
+
+ONESHOT_VIEW_WORDS = ("允许本次看屏", "本次允许看屏", "允许这次看屏", "确认本次看屏", "同意本次看屏")
+ONESHOT_CONTROL_WORDS = ("允许本次操作", "本次允许操作", "允许这次操作", "确认本次操作", "同意本次操作")
+
+
+def parse_oneshot_permission_command(text: str) -> str | None:
+    """Recognize one-task permission grants for a previously blocked request."""
+    s = _squash(text)
+    if s in ONESHOT_CONTROL_WORDS:
+        return "control"
+    if s in ONESHOT_VIEW_WORDS:
+        return "view"
+    return None
+
+
+def parse_mode_command(text: str) -> str | None:
+    """Recognize explicit voice/text commands that change capability mode."""
+    s = _squash(text)
+    if not s:
+        return None
+    for phrase, mode in MODE_COMMAND_PHRASES.items():
+        for prefix in _MODE_SWITCH_PREFIXES:
+            if s == prefix + phrase:
+                return mode
+    return None
+
+
 def is_usage_command(text: str) -> bool:
     return _squash(text) in USAGE_COMMANDS
 
@@ -416,10 +481,11 @@ def build_permission_guide(ax_ok: bool, screen_ok: bool | None) -> tuple[str, st
 
 def build_welcome_card() -> str:
     return (
-        "圈选讲解：按 ⌥D 画圈 → 说话或 ⌥T 输入「讲解这个按钮」\n"
-        "直接说话或按 ⌥T 输入指令；说「停」打断，「不对…」纠偏，「然后…」排队\n"
-        "命令：查看记忆 · 查找记忆 <关键词/昨天/最近3天> · 清除记忆 · 自检 · 帮助\n"
-        "敏感操作会先弹确认；执行中移动鼠标可随时接管。"
+        "3 步开始：\n"
+        "1) 在「设置 → 模型」选择服务、测试连接并保存（Key 存 Keychain）。\n"
+        "2) 默认是「对话」模式，不看屏也不需要权限；需要时在 Hub 切到「看屏 / 操作」，届时再按需授权。\n"
+        "3) 试一个安全示例：按 ⌥D 画圈 → 说话或 ⌥T 输入「讲解这个按钮」。\n"
+        "命令：查找记忆 <关键词/昨天> · 清除记忆 · 自检 · 帮助；说「停」可打断。"
     )
 
 
@@ -571,6 +637,8 @@ class DeepDiveController:
         # Product-native agent runtime: model output can only call registered
         # tools after the active profile and local permission policy allow it.
         self.agent_runtime = create_desktop_runtime(self.executor)
+        self.agent_runtime.on_event = self._on_agent_event
+        self._last_agent_activity: list[dict[str, Any]] = []
 
         self.event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.task_q: queue.Queue[tuple[str, str, Any]] = queue.Queue()
@@ -585,6 +653,12 @@ class DeepDiveController:
         self._task_gen = 0
         self._plan_token = 0
         self._active_run_id = ""
+        self._pending_mode_request: dict[str, Any] | None = None
+        self._last_mode_required = ""
+        self._last_task_request: dict[str, Any] | None = None
+        self._last_task_outcome = ""
+        self._last_task_error = ""
+        self._last_permission_prompt: tuple[str, float] = ("", 0.0)
         self._confirm_flag = threading.Event()
         self._reject_flag = threading.Event()
         self._pending_auth: PendingAuth | None = None
@@ -679,6 +753,8 @@ class DeepDiveController:
             self.bridge.memory_refresh_requested.connect(lambda: self.event_q.put(("memory_ui_refresh", None)))
         if hasattr(self.bridge, "memory_delete_requested"):
             self.bridge.memory_delete_requested.connect(lambda event_id: self.event_q.put(("memory_delete", int(event_id))))
+        if hasattr(self.bridge, "local_data_wipe_requested"):
+            self.bridge.local_data_wipe_requested.connect(lambda: self.event_q.put(("wipe_local_data", None)))
         if hasattr(self.bridge, "toggle_pen_requested"):
             self.bridge.toggle_pen_requested.connect(lambda: self.event_q.put(("pen", None)))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
@@ -714,6 +790,8 @@ class DeepDiveController:
             "call_hangup",
             "call_toggle",
             "call_mute_toggle",
+            "allow_once",
+            "retry_last",
         ):
             self.event_q.put((name, None))
 
@@ -746,7 +824,9 @@ class DeepDiveController:
                     pass
         if not self._resources_closed:
             self._resources_closed = True
-            for obj in (self.client, self.memory):
+            for obj in (self.client, self.memory, getattr(self.agent_runtime, "sessions", None)):
+                if obj is None:
+                    continue
                 close = getattr(obj, "close", None)
                 if close is not None:
                     try:
@@ -768,7 +848,7 @@ class DeepDiveController:
                         "x": 520,
                         "y": 360,
                         "title": "DeepDive 需要配置模型",
-                        "text": "请在控制面板 → 模型中选择服务地址、API Key 与模型名称（也可以继续配置 .env），保存后立即生效。",
+                        "text": "第 1 步：在「设置 → 模型」选择服务、填写 API Base / API Key 并测试连接，保存后立即生效（Key 存 macOS Keychain）。",
                         "circle": False,
                         "duration_ms": 16000,
                     }
@@ -790,7 +870,9 @@ class DeepDiveController:
                     "duration_ms": 16000,
                 }
             )
-        # model / permission hints
+        # model / permission hints. Permissions are requested on demand when
+        # the user first enters View/Control (Chat needs none); do not nag on
+        # startup or auto-open the system permission guide here.
         if not self.audio.engine.ready:
             self.bridge.set_status("缺少端侧语音模型：运行 scripts/download_models.py")
         ax_ok = False
@@ -799,29 +881,11 @@ class DeepDiveController:
         except Exception:
             ax_ok = False
         if not ax_ok:
-            log.warning("Accessibility permission not granted: AX tree + global hotkeys + input control may be limited")
+            log.warning("Accessibility permission not granted (will request when entering Control mode)")
         screen_ok = screen_capture_ok()
-        guide = build_permission_guide(ax_ok, screen_ok)
-        if guide is not None:
-            cb = self.on_permission_required
-            if callable(cb):
-                try:
-                    cb()
-                except Exception:
-                    log.exception("permission guide callback failed")
-            else:
-                title, text = guide
-                self.bridge.show_callout(
-                    {
-                        "x": 480,
-                        "y": 280,
-                        "title": title,
-                        "text": text[:480],
-                        "circle": False,
-                        "duration_ms": 22000,
-                    }
-                )
-        elif api_ready and gateway_ready and self._mark_first_run_welcome():
+        if screen_ok is False:
+            log.info("Screen Recording permission not granted (will request when entering View/Control mode)")
+        if api_ready and gateway_ready and self._mark_first_run_welcome():
             self.bridge.show_callout(
                 {
                     "x": 480,
@@ -829,7 +893,7 @@ class DeepDiveController:
                     "title": f"DeepDive 已就绪 · v{__version__}",
                     "text": build_welcome_card()[:480],
                     "circle": False,
-                    "duration_ms": 16000,
+                    "duration_ms": 18000,
                 }
             )
 
@@ -854,6 +918,50 @@ class DeepDiveController:
 
     def _on_draw(self, data: dict[str, Any]) -> None:
         self.bridge.show_drawing(data)
+
+    _ACTIVITY_FIELDS: dict[str, tuple[str, ...]] = {
+        "run_started": ("profile",),
+        "permission": ("tool", "effect", "confirmed"),
+        "tool_started": ("tool",),
+        "tool_finished": ("tool", "ok", "verified"),
+        "subagent_started": ("role",),
+        "subagent_finished": ("role", "outcome", "ok"),
+        "subagent_timeout": ("role",),
+        "verification": ("verified", "subagent_run_id"),
+        "run_timeout": (),
+        "run_cancelled": (),
+        "run_finished": ("outcome",),
+    }
+
+    def _on_agent_event(self, run_id: str, event: dict[str, Any]) -> None:
+        try:
+            current = self.agent_runtime.sessions.events(run_id)
+        except Exception:
+            current = [event]
+        safe: list[dict[str, Any]] = []
+        for raw in current[-16:]:
+            if not isinstance(raw, dict):
+                continue
+            typ = str(raw.get("type") or "")
+            if typ not in self._ACTIVITY_FIELDS:
+                continue
+            item: dict[str, Any] = {"type": typ, "ts": raw.get("ts")}
+            for key in self._ACTIVITY_FIELDS[typ]:
+                if key in raw:
+                    item[key] = raw[key]
+            if typ == "run_finished":
+                if raw.get("outcome") == "mode_blocked":
+                    item["required_mode"] = self._last_mode_required or "control"
+                if self._last_task_error:
+                    item["error"] = self._last_task_error[:160]
+            safe.append(item)
+        self._last_agent_activity = safe
+        notify = getattr(self.bridge, "notify_agent_activity", None)
+        if callable(notify):
+            try:
+                notify(safe)
+            except Exception:
+                pass
 
     @staticmethod
     def _agent_batch_tool(actions: list[dict[str, Any]]) -> str:
@@ -1086,6 +1194,12 @@ class DeepDiveController:
                     self._emit_memory_records()
                 elif kind == "memory_delete":
                     self._delete_memory_event(int(payload))
+                elif kind == "allow_once":
+                    self._approve_pending_mode_request()
+                elif kind == "retry_last":
+                    self._retry_last_task()
+                elif kind == "wipe_local_data":
+                    self._wipe_local_data()
                 elif kind == "voice_reply":
                     self._set_voice_reply(bool(payload))
                 elif kind == "settings":
@@ -1111,11 +1225,12 @@ class DeepDiveController:
         sleep = CONFIG.hotkey_sleep
         text_key = CONFIG.hotkey_text
         card = (
+            "模式：说「对话模式 / 看屏模式 / 操作模式」或点击 Hub 顶部分段选择；对话模式不截屏\n"
             f"圈选讲解：{pen} 画红圈 → 说话或 {text_key} 输入「讲解这个按钮」\n"
-            f"语音/文字：直接说话或 {text_key} 输入；说「停」打断，「不对…」纠偏，「然后…」排队\n"
+            "语音：说「停」打断 ·「不对…」纠偏 ·「然后…」排队；文字：文字键输入\n"
             f"会话：{sleep} 休眠/唤醒 · Esc 清除/停止 · 0.6 秒内双击 Esc 休眠\n"
-            "命令：查看记忆 · 查找记忆 <关键词/昨天/最近3天> · 清除记忆 · 用量 · 设置面板 · 重置声纹 · 语音回复 · 休眠 · 自检 · 帮助\n"
-            "安全：敏感操作先确认；执行中移动鼠标或点击可接管；拖动/点击可配置速度"
+            "命令：查看记忆 · 查找记忆 <关键词/昨天> · 清除记忆 · 用量 · 设置面板 · 重置声纹 · 自检 · 帮助\n"
+            "安全：敏感操作先确认；执行中移动鼠标或点击可接管"
         )
         self.bridge.show_callout(
             {
@@ -1673,6 +1788,14 @@ class DeepDiveController:
                 except Exception:
                     pass
             return
+        grant = parse_oneshot_permission_command(text)
+        if grant is not None:
+            self._approve_pending_mode_request(grant)
+            return
+        mode_cmd = parse_mode_command(text)
+        if mode_cmd is not None:
+            self._set_interaction_mode(mode_cmd)
+            return
         vr = voice_reply_command(text)
         if vr is not None:
             self._set_voice_reply(vr)
@@ -1802,11 +1925,56 @@ class DeepDiveController:
         elif state == "sleeping":
             self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
 
+    def _request_permissions_for_mode(self, mode: str) -> bool:
+        """Just-in-time permission guidance when entering View/Control.
+
+        Chat never reaches this method, so a user who only chats is never
+        asked for Screen Recording or Accessibility.
+        """
+        mode_key = str(mode or "chat")
+        if mode_key not in ("view", "control"):
+            return True
+        try:
+            snap = permissions.snapshot()
+        except Exception:
+            snap = {}
+        required = ["screen"] + (["accessibility"] if mode_key == "control" else [])
+        missing = [key for key in required if snap.get(key) != "granted"]
+        if not missing:
+            return True
+        now = time.monotonic()
+        last_mode, last_ts = self._last_permission_prompt
+        if last_mode == mode_key and (now - last_ts) < 2.0:
+            return False
+        self._last_permission_prompt = (mode_key, now)
+        names = {"screen": "屏幕录制", "accessibility": "辅助功能"}
+        missing_text = "、".join(names[k] for k in missing)
+        label = "看屏" if mode_key == "view" else "操作"
+        cb = self.on_permission_required
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                log.exception("permission guide callback failed")
+        else:
+            self.bridge.show_callout(
+                {
+                    "x": 500,
+                    "y": 300,
+                    "title": f"「{label}」模式按需授权",
+                    "text": f"该模式需要：{missing_text}。请在系统设置 → 隐私与安全性中授权 DeepDive 后重试；只使用「对话」模式无需这些权限。",
+                    "circle": False,
+                    "duration_ms": 12000,
+                }
+            )
+        return False
+
     def _handle_pen(self) -> None:
         # Pen mode must NOT open the microphone by itself (text input still works while asleep).
         self.pen_mode = not self.pen_mode
         self.bridge.set_pen_mode(self.pen_mode)
         if self.pen_mode:
+            self._request_permissions_for_mode("view")
             if not self.awake:
                 self.bridge.set_status("圈选模式（麦克风仍休眠；按唤醒键后可用语音提问）")
             else:
@@ -2266,6 +2434,59 @@ class DeepDiveController:
         except Exception:
             pass
 
+    def _wipe_local_data(self) -> None:
+        """Delete local memory, thumbnails, telemetry and voiceprint.
+
+        Model provider metadata and Keychain credentials are intentionally kept.
+        """
+        if self._has_pending_confirm():
+            self._reject_pending_confirm("已清除本地隐私数据")
+        self._pending_mode_request = None
+        self._memory_epoch += 1
+        self._voiceprint_epoch += 1
+        try:
+            self.memory.clear()
+        except Exception:
+            pass
+        clear_vp = getattr(self.audio, "clear_owner_profile", None)
+        if callable(clear_vp):
+            try:
+                clear_vp()
+            except Exception:
+                pass
+        clear_tel = getattr(self.telemetry, "clear", None)
+        if callable(clear_tel):
+            try:
+                clear_tel()
+            except Exception:
+                pass
+        clear_sessions = getattr(getattr(self.agent_runtime, "sessions", None), "clear_history", None)
+        if callable(clear_sessions):
+            try:
+                clear_sessions()
+            except Exception:
+                pass
+        notify_activity = getattr(self.bridge, "notify_agent_activity", None)
+        if callable(notify_activity):
+            try:
+                notify_activity([])
+            except Exception:
+                pass
+        self.history.clear()
+        self.call_chat_history.clear()
+        self._last_ai_ts = 0.0
+        self._last_ai_said = ""
+        self.bridge.clear_annotations()
+        self._emit_memory_records()
+        self._emit_usage_stats()
+        self.bridge.set_status("已清除全部本地隐私数据")
+        toast = getattr(self.bridge, "show_toast", None)
+        if toast is not None:
+            try:
+                toast("已清除本地记忆、缩略图、遥测与声纹", 3000)
+            except Exception:
+                pass
+
     def _delete_memory_event(self, event_id: int) -> bool:
         delete_fn = getattr(self.memory, "delete_event", None)
         if not callable(delete_fn):
@@ -2302,8 +2523,10 @@ class DeepDiveController:
             )
             self.bridge.set_status("任务未完成（步数上限）")
         run_id = str(state.get("agent_run_id") or "")
+        outcome_text = str(state.get("outcome") or "unknown")
+        self._last_task_outcome = outcome_text
+        self._last_task_error = str(state.get("last_error") or "")[:160]
         if run_id:
-            outcome_text = str(state.get("outcome") or "unknown")
             try:
                 if outcome_text == "cancelled":
                     self.agent_runtime.cancel_run(run_id)
@@ -2519,6 +2742,13 @@ class DeepDiveController:
     def _run_task(self, text: str, meta: dict[str, Any] | None = None) -> None:
         meta = dict(meta or {})
         voice_emb = meta.pop("_emb", None)
+        self._last_task_request = {
+            "text": text,
+            "meta": {"addressee_hint": "force", "voiceprint_zone": "text"},
+        }
+        self._last_task_outcome = ""
+        self._last_task_error = ""
+        self._pending_mode_request = None
         if self._has_pending_confirm():
             self._clear_pending_confirm(invalidate=False, run_outcome="cancelled")
         elif self._active_run_id:
@@ -2539,7 +2769,8 @@ class DeepDiveController:
             text,
             str(getattr(CONFIG, "interaction_mode", "chat")),
             call_active=self.call_active,
-            force_view=bool(meta.get("force_view")),
+            force_view=bool(meta.get("force_view")) or meta.get("one_shot_mode") == "view",
+            force_control=meta.get("one_shot_mode") == "control",
         )
         profile_name = "view" if task_mode == "annotate" else task_mode
         agent_run_id = self.agent_runtime.begin_run(profile_name, text)
@@ -2590,6 +2821,54 @@ class DeepDiveController:
                         "plan_token": token,
                         "step": 0,
                         "outcome": "not_addressed_local",
+                        "frame_id": 0,
+                        "frame_bytes": 0,
+                        "upload_bytes": 0,
+                        "capture_ms": 0.0,
+                        "context_ms": 0.0,
+                    }
+                )
+                self._finalize_task(state, gen, token)
+            elif state.get("mode") == "chat" and call_needs_vision(text):
+                # Product-level guard: don't waste a model turn pretending to
+                # act in chat mode. No capture/AX/model/executor has run.
+                required = "control" if requires_control_mode(text) else "view"
+                self._last_mode_required = required
+                self._pending_mode_request = {
+                    "text": text,
+                    "meta": dict(meta),
+                    "required": required,
+                }
+                state["outcome"] = "mode_blocked"
+                state["last_summary"] = "对话模式未执行桌面指令"
+                self.bridge.set_status("对话模式 · 未执行桌面操作")
+                if required == "control":
+                    callout_text = (
+                        "这次指令需要看屏并操作电脑，但当前处于对话模式：本次未截屏、未读取 AX、未调用模型。\n\n"
+                        "可点击 Hub 的「允许本次操作」，或直接说「允许本次操作」——仅授权这一次，不改变默认模式。"
+                    )
+                else:
+                    callout_text = (
+                        "这次请求需要看屏讲解，但当前处于对话模式：本次未截屏、未读取 AX、未调用模型。\n\n"
+                        "可点击 Hub 的「允许本次看屏」，或直接说「允许本次看屏」——仅授权这一次。"
+                    )
+                self.bridge.show_callout(
+                    {
+                        "x": 500,
+                        "y": 350,
+                        "title": "当前为对话模式（未看屏）",
+                        "text": callout_text,
+                        "circle": False,
+                        "duration_ms": 12000,
+                    }
+                )
+                self._telemetry_safe(
+                    {
+                        "event": "step",
+                        "task_id": gen,
+                        "plan_token": token,
+                        "step": 0,
+                        "outcome": "mode_blocked",
                         "frame_id": 0,
                         "frame_bytes": 0,
                         "upload_bytes": 0,
@@ -3598,6 +3877,12 @@ class DeepDiveController:
 
     def _apply_runtime_settings(self, changes: dict[str, Any]) -> None:
         """Apply settings-panel changes that need controller-side live updates."""
+        if "interaction_mode" in changes:
+            mode = str(changes.get("interaction_mode") or "chat")
+            if mode != "control" and self._has_pending_confirm():
+                self._reject_pending_confirm("已切换模式，待确认操作已取消")
+            if mode in ("view", "control"):
+                self._request_permissions_for_mode(mode)
         if "voice_reply" in changes:
             self._set_voice_reply(bool(changes.get("voice_reply")))
         if "stream_interval_ms" in changes:
@@ -3619,6 +3904,103 @@ class DeepDiveController:
         if "screen_stream_enabled" in changes and not bool(changes.get("screen_stream_enabled")):
             try:
                 self.stream.stop()
+            except Exception:
+                pass
+
+    def _retry_last_task(self) -> bool:
+        req = self._last_task_request
+        if not isinstance(req, dict) or not str(req.get("text") or "").strip():
+            self.bridge.set_status("还没有可重试的任务")
+            return False
+        if self.busy or self._has_pending_confirm():
+            self.bridge.set_status("当前任务正在运行，请先停止或完成后再重试")
+            return False
+        if self._last_task_outcome == "mode_blocked":
+            self._approve_pending_mode_request()
+            return True
+        text = str(req.get("text") or "")
+        meta = {"addressee_hint": "force", "voiceprint_zone": "text"}
+        self.task_q.put(("task", text, None, meta))
+        self.bridge.set_status("正在重试最近任务…")
+        toast = getattr(self.bridge, "show_toast", None)
+        if toast is not None:
+            try:
+                toast("正在重试最近任务…", 2200)
+            except Exception:
+                pass
+        return True
+
+    def enable_session_persistence(self, path: Any | None = None) -> int:
+        """Enable local SQLite Agent session history (production entry point)."""
+        target = Path(path) if path is not None else (CONFIG.data_dir / "agent_sessions.db")
+        loaded = self.agent_runtime.sessions.enable_persistence(target)
+        recent = self.agent_runtime.sessions.recent_runs(1)
+        if recent:
+            self._on_agent_event(recent[-1].run_id, {})
+        return loaded
+
+    def _approve_pending_mode_request(self, grant: str | None = None) -> bool:
+        req = self._pending_mode_request
+        self._pending_mode_request = None
+        if not isinstance(req, dict):
+            self.bridge.set_status("没有等待本次授权的请求")
+            return False
+        required = str(req.get("required") or "control")
+        if grant is not None and grant != required:
+            self._pending_mode_request = req
+            needed = "允许本次操作" if required == "control" else "允许本次看屏"
+            self.bridge.set_status(f"该请求需要更高权限：请说「{needed}」")
+            return False
+        chosen = grant or required
+        text = str(req.get("text") or "")
+        meta = dict(req.get("meta") or {})
+        meta["one_shot_mode"] = chosen
+        meta["addressee_hint"] = "force"
+        meta.pop("force_view", None)
+        meta.pop("_emb", None)
+        self._request_permissions_for_mode(chosen)
+        self.task_q.put(("task", text, None, meta))
+        msg = "已允许本次看屏（仅本次，不改变默认模式）" if chosen == "view" else "已允许本次操作（仅本次，不改变默认模式）"
+        self.bridge.set_status(msg)
+        toast = getattr(self.bridge, "show_toast", None)
+        if toast is not None:
+            try:
+                toast(msg, 2800)
+            except Exception:
+                pass
+        return True
+
+    def _set_interaction_mode(self, mode: str) -> None:
+        mode = str(mode or "chat").strip().lower()
+        if mode not in ("chat", "view", "control"):
+            mode = "chat"
+        self._pending_mode_request = None
+        if self._has_pending_confirm() and mode != "control":
+            self._reject_pending_confirm("已切换模式，待确认操作已取消")
+        if mode in ("view", "control"):
+            self._request_permissions_for_mode(mode)
+        CONFIG.interaction_mode = mode
+        try:
+            save_prefs({"interaction_mode": mode}, CONFIG.data_dir / "prefs.json")
+        except Exception:
+            pass
+        changes = {"interaction_mode": mode}
+        notify = getattr(self.bridge, "notify_settings_changed", None)
+        if notify is not None:
+            try:
+                notify(changes)
+            except Exception:
+                pass
+        msg = {
+            "chat": "已切换到对话模式：不看屏、不读 AX、不操作",
+            "view": "已切换到看屏模式：可以讲解，但不会执行桌面动作",
+            "control": "已切换到操作模式：明确指令可看屏并执行（从下一个任务生效）",
+        }[mode]
+        self.bridge.set_status(msg)
+        toast = getattr(self.bridge, "show_toast", None)
+        if toast is not None:
+            try:
+                toast(msg, 3200)
             except Exception:
                 pass
 
@@ -3785,9 +4167,19 @@ def main() -> int:
         dock.show()
 
     controller = DeepDiveController(bridge, ink_state)
+    try:
+        controller.enable_session_persistence()
+    except Exception:
+        log.exception("agent session persistence unavailable")
     controller.on_permission_required = lambda: bridge.send_hub_action("permissions")
     controller.on_model_config_required = lambda: bridge.request_model_config()
     bridge.quit_requested.connect(app.quit)
+    try:
+        pref_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Preferences), control_center)
+        pref_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        pref_shortcut.activated.connect(bridge.request_settings)
+    except Exception:
+        pass
 
     def _on_global_hub_action(name: str) -> None:
         if name == "permissions":
@@ -3849,7 +4241,7 @@ def main() -> int:
                             item_hub = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("打开 Hub", "showHub:", "")
                             item_hub.setTarget_(self)
                             menu.addItem_(item_hub)
-                            item_cp = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("控制面板", "openControlPanel:", "")
+                            item_cp = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("设置", "openControlPanel:", ",")
                             item_cp.setTarget_(self)
                             menu.addItem_(item_cp)
                             menu.addItem_(NSMenuItem.separatorItem())

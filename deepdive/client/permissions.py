@@ -39,7 +39,12 @@ def microphone_status() -> str:
         import objc
 
         ns = {}
-        objc.loadBundle("AVFoundation", ns, bundle_path="/System/Library/Frameworks/AVFoundation.framework")
+        objc.loadBundle(
+            "AVFoundation",
+            ns,
+            bundle_path="/System/Library/Frameworks/AVFoundation.framework",
+            scan_classes=False,
+        )
         cls = ns.get("AVCaptureDevice")
         if cls is None:
             return "unknown"

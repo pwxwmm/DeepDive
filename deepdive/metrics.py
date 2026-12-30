@@ -40,6 +40,15 @@ class Telemetry:
         except Exception:
             pass
 
+    def clear(self) -> None:
+        """Delete local telemetry and its rotated backup (privacy wipe)."""
+        try:
+            with self._lock:
+                self.path.unlink(missing_ok=True)
+                self.path.with_name(self.path.name + ".1").unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def recent(self, limit: int = 500) -> list[dict[str, Any]]:
         if not self.path.is_file():
             return []

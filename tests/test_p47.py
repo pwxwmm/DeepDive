@@ -200,10 +200,17 @@ def test_default_chat_mode_nevers_capture_ax_or_execute(monkeypatch):
     monkeypatch.setattr(app_mod, "capture_jpeg", lambda **kw: (_ for _ in ()).throw(AssertionError("capture")))
     monkeypatch.setattr(app_mod, "collect_context", lambda **kw: (_ for _ in ()).throw(AssertionError("AX")))
     ctrl.executor.execute_batch = lambda *a, **k: (_ for _ in ()).throw(AssertionError("executor"))
-    ctrl._run_task("打开计算器", {"addressee_hint": "force"})
+    # Conversational turn uses /api/chat with zero screen/AX access.
+    ctrl._run_task("你好", {"addressee_hint": "force"})
     assert gw.plans == [] and len(gw.chats) == 1
     tasks = [e for e in ctrl.telemetry.events if e.get("event") == "task"]
     assert tasks[-1]["outcome"] == "completed" and tasks[-1]["upload_bytes"] > 0
+    # A desktop command in chat mode is blocked locally with actionable guidance.
+    ctrl._run_task("打开计算器", {"addressee_hint": "force"})
+    assert gw.plans == [] and len(gw.chats) == 1
+    tasks = [e for e in ctrl.telemetry.events if e.get("event") == "task"]
+    assert tasks[-1]["outcome"] == "mode_blocked" and tasks[-1]["requests"] == 0
+    assert any("当前为对话模式" in str(c.get("title", "")) for c in _bridge.callouts)
 
 
 def test_sensitive_without_actions_drops_thumbnail_and_redacts_memory(monkeypatch, tmp_path):

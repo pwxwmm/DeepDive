@@ -62,4 +62,6 @@ bash scripts/package_dmg.sh dist/DeepDive.app /tmp/DeepDive.dmg
 - GitHub Actions 结束时会删除临时 `.p12` 与 signing keychain（包括失败路径）。
 - Ad-hoc 构建不启用 Hardened Runtime（没有同 Team ID 会让 Python framework 被库校验拒绝）。
 - 自包含产物不包含 `.env`、真实 API Key、用户数据或 Keychain 条目；模型凭据在用户机器上通过设置页写入 Keychain。
+- `scripts/download_models.py` 固定并校验四份端侧模型的 SHA-256；不匹配会重新下载并最终拒绝构建。GitHub Actions 引用固定到完整 commit SHA（注释保留版本 tag）。
+- 设置 → 状态提供两步确认的“清除全部本地数据”（记忆/缩略图/遥测/声纹），保留模型凭据与配置。
 - 尚未自动生成 Sparkle appcast / 自动更新签名；需要时在 Release 工作流后续增加。
