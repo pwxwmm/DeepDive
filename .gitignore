@@ -1,10 +1,11 @@
-.venv/
-.env
-models/
-__pycache__/
-*.pyc
-.pytest_cache/
 *.log
 *.part
+*.pyc
+.DS_Store
+.env
+.pytest_cache/
+.venv/
+__pycache__/
 certs/
 dist/
+models/
