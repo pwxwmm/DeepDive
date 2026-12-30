@@ -33,19 +33,24 @@ Unlike cloud-only agents, **your raw audio never leaves your Mac**. On-device VA
 
 ## Why DeepDive?
 
-| | ChatGPT Skydive | Closed-source desktop agents | **DeepDive** |
+> Comparison reflects publicly documented behavior as of Dec 2026; third-party features change often — check current vendor docs before citing.
+> “Not documented” means we could not verify a public claim, not that the capability is absent.
+
+| Capability | DeepDive | ChatGPT Skydive | Typical closed cloud desktop agents |
 |---|---|---|---|
-| Open source | ❌ | ❌ | ✅ **MIT, full source** |
-| Native macOS app | ❌ | ✅ | ✅ Apple Silicon `.app` |
-| Full-duplex voice, barge-in & live correction | ✅ | ⚠️ limited | ✅ say “stop” / “wrong, change to…” mid-task |
-| On-device voice + owner voiceprint lock | ❌ | ❌ | ✅ Silero VAD + SenseVoice + CAM++ |
-| Blocks uncertain / meeting speech locally before upload | ❌ | ❌ | ✅ intercepted **before** screenshot / AX / model call |
-| Privacy-window protection | ⚠️ | ⚠️ | ✅ password managers, wallets, private browsing skipped |
-| Sensitive-action confirmation | ✅ | ⚠️ | ✅ local policy + fail-closed; voiceprint missing ⇒ button/text only |
-| Screen annotation while acting | ⚠️ | ⚠️ | ✅ red pen, arrows, shapes, spotlight, explanation cards |
-| Local episodic memory + usage stats | ❌ | ⚠️ | ✅ SQLite, per-item delete, local telemetry only |
-| Model provider | GPT-6 (closed) | mostly closed | ✅ any OpenAI-compatible endpoint |
-| Themes / UX | — | — | ✅ 6 themes, Hub charts, Call bubble, menu-bar app |
+| Open source | ✅ **MIT, full source** | ❌ | ❌ |
+| Runs on macOS | ✅ native Apple Silicon `.app` | ⚠️ platform-dependent | ✅ varies |
+| Model provider | ✅ any OpenAI-compatible endpoint | ❌ closed (GPT-6 series) | ⚠️ mostly vendor-hosted |
+| Full-duplex voice, barge-in & live correction | ✅ say “stop” / “wrong, change to…” mid-task | ✅ | ⚠️ varies |
+| On-device voice + owner voiceprint lock | ✅ Silero VAD + SenseVoice + CAM++ | Not documented | ⚠️ usually cloud ASR |
+| Local pre-upload gating for uncertain / meeting speech | ✅ intercepted **before** screenshot / AX / model call | Not documented | ⚠️ vendor-dependent |
+| Privacy-window protection (password managers, wallets, private browsing) | ✅ skipped before capture | Not documented | ⚠️ vendor-dependent |
+| Sensitive-action confirmation | ✅ local policy + fail-closed; voiceprint missing ⇒ button/text only | ✅ | ⚠️ varies |
+| Screen annotation while acting | ✅ red pen, arrows, shapes, spotlight, explanation cards | ⚠️ varies | ⚠️ varies |
+| Local episodic memory + usage stats | ✅ SQLite, per-item delete, local telemetry only | Not documented | ⚠️ varies |
+| Customization | ✅ 6 themes, Hub charts, Call bubble, menu-bar app, configurable hotkeys | ⚠️ limited | ⚠️ varies |
+
+**What is objectively different in DeepDive:** MIT source, local audio pipeline + voiceprint lock, locally enforced pre-upload privacy gates, fail-closed confirmations, open OpenAI-compatible endpoints, and self-contained macOS packaging. Everything else above is intentionally marked conservatively.
 
 ## Install
 
