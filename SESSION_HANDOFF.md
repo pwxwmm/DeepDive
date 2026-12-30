@@ -1,24 +1,32 @@
 # DeepDive 会话交接总结（新会话从这里开始）
 
-> 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
+> 最后更新：2026-12-30 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
 > 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
-> 当前 HEAD：见 `git log -1` · 自动化测试：**179 passed, 1 warning**
+> 当前 HEAD：`fb411fd`（工作区有**未提交**改动，见 §0.2，务必先看）
+> 自动化测试：**179 passed, 1 warning**
+> 当前进程：客户端 PID 75668 / 网关 PID 75670 仍在运行（`scripts/app_entry.py` 路径），新会话可先决定是否保留。
 
 ---
 
 ## 0. 一分钟了解
 
-**DeepDive（深潜）** 是一个面向 macOS 的个人版 ChatGPT Skydive：全双工语音 + 视觉 + 桌面原生操作 + 屏幕圈画讲解，大脑使用 **DeepSeek-V4.1-Flash**（OpenAI 兼容 `/v1/chat/completions`，已实测支持图片 + `json_schema` + 流式）。
+**DeepDive（深潜）** 是一个面向 macOS 的个人版 ChatGPT Skydive：全双工语音 + 视觉 + 桌面原生操作 + 屏幕圈画讲解，大脑使用 **DeepSeek-V4.1-Flash**（OpenAI 兼容，已实测图片 + `json_schema` + 流式）。
 
-- 语音/文字指挥电脑（点击、输入、快捷键、滚动、拖拽、开关应用）
-- `⌥D` 红笔圈选 + 悬浮讲解卡片（支持自然语言定制颜色、draw 图形）
-- 执行中喊「停」急停、说「不对…」纠偏、说「然后…」排队
-- 移动鼠标/在其他应用键入可随时接管
-- 敏感操作独立本地风控 + 确认卡片/确认栏，绑定窗口/目标/有效期/一次性授权
-- 隐私窗口跳过、输入值不外传、声纹延迟学习、记忆脱敏
-- 本地遥测、任务终态、模型能力缓存、多显示器、连续屏幕流缓存、可移动控制条、`.app` 打包脚本
+### 0.1 重要提醒（勿丢）
+- `.env` 已在本地配置真实 endpoint + key，**被 `.gitignore` 忽略，绝不要提交/外传**；`models/`（ONNX ~268MB）、`.venv/`、`dist/`、`.DS_Store` 均未入库。
+- 测试/离线运行必须：`DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' DEEPDIVE_VOICE_REPLY=0`。
+- 用户的系统权限曾授权给 `Python.app`（辅助功能/屏幕录制）；**通过 `.app` 启动时 TCC 身份可能与 Python.app 不同**，Onboarding 窗口会显示当前实时状态并提供「去授权」跳转。macOS 26 还有独立的 **系统设置 → 菜单栏 → 允许在菜单栏显示** 权限。
 
-**重要提醒**：`.env` 已在本地配置好真实 endpoint + key，**被 `.gitignore` 忽略，绝不要提交/外传**；`models/`（ONNX ~268MB）与 `.venv/` 也均未入库。
+### 0.2 工作区未提交改动（疑似并行/后续工作，先核对再提交！）
+当前 `git status` 有：
+- `M README.md`、`M deepdive/client/app.py`、`M deepdive/client/brand.py`、`M design/logo/README.md`、`M scripts/build_app.sh`
+- `?? deepdive/client/assets/`（`DeepDive.png` / `DeepDiveTemplate.png` / `DeepDive.icns`，时间戳 14:23）
+- 这些改动把品牌资源从 Pillow 程序化绘制切换为 **静态资产**：
+  - `brand.py` 改为读取 `deepdive/client/assets/DeepDive.png`、`DeepDiveTemplate.png`、`DeepDive.icns`
+  - `_make_tray_icon()` 改用 `brand.template_png(44)`
+  - `build_app.sh` 改为直接复制预构建 `DeepDive.icns`（回退 `design/logo/DeepDive.icns`）
+  - README / `design/logo/README.md` 同步说明
+- 测试在本工作区下仍 179 passed，但**未提交也未重新构建 dist**。新会话应先审阅这些 diff、确认素材无误后提交，再 `./scripts/build_app.sh`。
 
 ---
 
@@ -32,218 +40,203 @@ QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
 # 期望：179 passed, 1 warning (StarletteDeprecationWarning)
 
-# 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
-./scripts/start.sh
-
-# 3) 打包 .app（dist/DeepDive.app；包装本地 checkout + .venv）
+# 2) 启动应用（推荐：构建好的 .app；先 ./scripts/build_app.sh）
 ./scripts/build_app.sh
 open dist/DeepDive.app
+# 或者终端直接跑（受终端 TCC 身份影响）：
+./scripts/start.sh
+.venv/bin/python scripts/app_entry.py
 
-# 4) 端侧语音离线冒烟（macOS say 合成语音，声纹隔离在临时目录）
+# 3) 端侧语音离线冒烟（macOS say 合成语音，声纹隔离在临时目录）
 .venv/bin/python scripts/smoke_audio.py
 .venv/bin/python scripts/smoke_audio.py --text "打开计算器" --expect "计算器" --route command
 
-# 5) 真实模型规划冒烟（消耗真实 API token；.env 已配置 endpoint）
+# 4) 真实模型规划冒烟（消耗真实 API token；.env 已配置 endpoint）
 .venv/bin/python scripts/smoke_planner.py --direct --text "打开计算器"
-.venv/bin/python scripts/smoke_planner.py --direct --text "用红色背景白色文字的卡片给我讲解一下这个界面"
 .venv/bin/python scripts/smoke_planner.py --gateway http://127.0.0.1:8151 --text "打开计算器"
 
-# 6) 查看本地遥测（时长 p50/p95、请求数、上传字节、早动作、任务终态）
+# 5) 遥测 / 调试辅助
 .venv/bin/python scripts/metrics_report.py
+# 调试用环境变量：DEEPDIVE_SHOW_HUB=1、DEEPDIVE_SHOW_PERMISSIONS=1、DEEPDIVE_APPEARANCE=dark、DEEPDIVE_STATUS_NAME=xxx
+
+# 6) 启动/停止（后台）
+pkill -f "scripts/app_entry.py" 2>/dev/null || true
+pkill -f "uvicorn deepdive.server.app:app" 2>/dev/null || true
 ```
 
-系统权限（给运行 DeepDive 的终端 / Python 或 `.app`）：**屏幕录制、辅助功能、麦克风**；授权后重启终端。应用内说/输入 **「诊断」** 或 **「帮助」** 可查看权限/网关/模型/声纹/遥测状态与快捷键。
+系统权限（给运行 DeepDive 的终端 / Python 或 `.app` 对应身份）：**屏幕录制、辅助功能、麦克风**；macOS 26 还要在 **系统设置 → 菜单栏** 中允许显示。应用内基说/输入「诊断」「帮助」可查看状态与快捷键；首次有权限缺失时会弹 **PermissionGuideWindow**。
 
 ---
 
-## 2. 目录与代码地图
+## 2. 当前架构与目录地图
 
 ```text
 deepdive/
 ├── deepdive/
-│   ├── config.py            # 全部环境变量配置（容错解析 + 范围夹紧）
-│   ├── protocol.py          # PlanRequest / StepResult（含 early_opened / validation_errors 等）
-│   ├── prompts.py           # JSON Schema + 系统提示词 + is_annotate_only 等
-│   ├── planner.py           # DeepSeek 同步/异步流式调用、能力缓存、动作校验、颜色/讲解兜底
-│   ├── safety.py            # 严格确认词、独立风险评估、PendingAuth（窗口/目标/指纹/TTL/单次）
-│   ├── metrics.py           # 本地遥测（无正文），超阈值轮转
-│   ├── server/app.py        # FastAPI 网关 /api/health /api/plan（脱敏日志）
+│   ├── __init__.py          # __version__ = 0.1.0
+│   ├── config.py            # env/.env + prefs.json（appearance/voice_reply/...）
+│   ├── protocol.py / prompts.py / planner.py / safety.py / metrics.py
+│   ├── server/app.py        # FastAPI 网关 :8151 /api/health /api/plan
 │   └── client/
-│       ├── app.py           # 主控制器：事件循环、工作线程、暂停、确认、记忆、遥测、热键、托盘
-│       ├── audio.py         # Silero VAD + SenseVoice + CAM++ 声纹 + 流式重采样 + 静音
-│       ├── capture.py       # screencapture（多显示器/权限预检）+ 红笔合成 + 宽度配置
-│       ├── stream.py        # 有界连续屏幕流缓存（最新帧 + 变化帧 + 隐私门控）
-│       ├── display.py       # 多显示器坐标换算（Cocoa -> top-left，负原点）
-│       ├── ax.py            # macOS Accessibility 控件树（脱敏/安全框跳过/原点归一化）
-│       ├── executor.py      # Quartz CGEvent 执行器（原子性/滑行点击/合成事件追踪/校验）
-│       ├── overlay.py       # PySide6 悬浮层：红笔/draw/Callout/Toast/停止按钮/确认栏/控制条/文字条
-│       ├── hotkeys.py       # 可配置全局热键 + 鼠标/键盘接管监听
-│       ├── memory.py        # SQLite 情景记忆（保留天数、脱敏、epoch 保护）
-│       ├── privacy.py       # 隐私应用/无痕窗口识别
-│       ├── settle.py        # 应用切换自适应等待
-│       ├── autostart.py     # 登录自启 LaunchAgent plist（设置面板开关）
-│       ├── windows_backend.py # 实验性 Windows 后端（未实机验证，无 UIA）
-│       └── (兼容入口) app.py / 其他
+│       ├── app.py           # DeepDiveController、GatewayClient、main()
+│       ├── overlay.py       # OverlayBridge、OverlayWindow、CommandDockWindow、
+│       │                    # DeepDiveHub、PermissionGuideWindow、SettingsWindow、
+│       │                    # ControlBarWindow / TextInputWindow（保留给旧测试）
+│       ├── brand.py         # 品牌资源（工作区改动：改读 deepdive/client/assets/）
+│       ├── assets/          # 【未跟踪】DeepDive.png / DeepDiveTemplate.png / DeepDive.icns
+│       ├── permissions.py   # 权限快照（AX/屏幕录制/AVFoundation 麦克风）+ 设置深链
+│       ├── autostart.py     # LaunchAgent 登录自启
+│       ├── audio.py / capture.py / stream.py / display.py / ax.py
+│       ├── executor.py / hotkeys.py / memory.py / privacy.py / settle.py
+│       └── windows_backend.py（实验性）
 ├── scripts/
-│   ├── start.sh             # 启动网关 + 客户端；lib_env.sh 安全解析 .env；退出回收网关
-│   ├── run_gateway.sh       # 前台运行网关（app_entry.py / .app 使用）
-│   ├── app_entry.py         # .app 入口：确保网关 + 同进程运行客户端 Qt/NSApplication
-│   ├── build_app.sh         # 生成 dist/DeepDive.app
-│   ├── download_models.py   # 并行分片 + 断点续传下载 VAD/SenseVoice/CAM++（默认 hf-mirror）
-│   ├── smoke_planner.py     # 真实模型规划冒烟（模拟界面 + 中文字体）
-│   ├── smoke_audio.py       # 端侧语音冒烟（隔离声纹临时目录 + 文本/路由断言）
-│   ├── metrics_report.py    # 遥测汇总
-│   └── lib_env.sh
-├── tests/                   # test_core.py + test_p0..p22.py
-├── models/                  # 本地 ONNX 模型（gitignored）
-├── .env                     # 真实 endpoint + key（gitignored，勿提交）
-├── README.md                # 产品说明/使用文档（对外定位：直接对标 ChatGPT Skydive）
-├── SKYDIVE_GAP_ANALYSIS.md  # 第三方差距分析（P0/P1/P2 与源码定位）
+│   ├── start.sh / run_gateway.sh / app_entry.py
+│   ├── build_app.sh         # 构建 dist/DeepDive.app（工作区改动：复制预构建 icns）
+│   └── download_models.py / smoke_planar.py / smoke_audio.py / metrics_report.py
+├── design/                  # 设计稿（见 §5）
+├── tests/                   # test_core + test_p0..p39（179 项）
+├── models/ .env .venv/ dist/ （gitignored）
 └── SESSION_HANDOFF.md       # 本文件
 ```
 
 ---
 
-## 3. 已实现功能清单
+## 3. 最近完成的关键修复与功能（按主题）
 
-### 全双工语音与指令
-- 端侧 Silero VAD v5 → SenseVoice-Small int8（中英 ASR/AED/SER）→ CAM++ 自适应 3 区间声纹锁
-- 声纹仅在对模型确认 `addressed=true` 且非会议/非朗读时更新；前两条真实命令自动校准并 Toast「主人声纹已自动校准」
-- 朗读回复时自动静音麦克风输入；支持命令/托盘运行时开关语音回复
-- 稳定半句低风险提前首步：仅已校准主人（或显式关闭声纹）连续两次「打开已知应用」→ 提前 `open_app`；纠偏/改口立即恢复原应用；接受后 `early_opened` 传给规划模型避免重复打开
-- 会话命令：休眠/唤醒、清除、查看/清除记忆、查找记忆（关键词/昨天/最近N天/本周）、今日用量、设置面板、重置声纹、开启/关闭语音回复、诊断、帮助
-- 流式字幕状态胶囊；说「停」语音打断（含半句）；「不对…」实时纠偏（立即取消旧修订并重规划，不等待旧请求）；「然后…」任务排队
-- 文本输入条 `⌥T`（Enter 发送/Esc 取消）；圈选 `⌥D` **不自动开麦**；`⌥S` 休眠/唤醒；0.6s 内双击 Esc 休眠
-- 快捷键可通过 `.env` 自定义：`DEEPDIVE_HOTKEY_PEN / _SLEEP / _TEXT`（如 `ctrl+shift+p`、`f6`，无效回退默认并提示）
+### 3.1 稳定性 / 真机崩溃修复（重要）
+- **空动作澄清循环**：模型 `done=false + actions=[]` 以前会空转到 max_steps（实测 10 次请求/13 秒）。现在立即结束为 `clarified`（speak 弹 9 秒卡片）或 `no_actions`；prompt 加第 17 条要求澄清时 `done=true + actions=[]`。
+- **PySide6 退出/运行崩溃**：
+  - 主题信号全部改绑定方法（去 lambda 循环引用）；退出 `_cleanup` 幂等隐藏窗口 + flush + `os._exit`，避免 QTimer 析构竞态。
+  - `OverlayBridge` 所有方法检测线程：非 GUI 线程调用只入队 + `QCoreApplication.postEvent(QEvent.User)` 唤醒主线程统一 emit（修复 SIGSEGV/SIGBUS）。
+  - `QTimer.singleShot(15/20, evt.set)` 临时回调被 PySide 弱引用导致崩溃且每次截屏等 300ms → 改 `threading.Timer` 唤醒，overlay 显隐约 20ms。
+  - `faulthandler.enable(all_threads=True)` 已开。
+- **pynput / Carbon TIS SIGTRAP（macOS 26）**：pynput listener 线程调 `TISGetInputSourceProperty` 触发 main-queue 断言；`hotkeys.prepare_darwin_keyboard_context()` 在主线程预计算并缓存 layout context，`controller._start_input_listeners` 延迟 300ms 后在主线程调用。
+- **`.app` 双击/重复点击无响应**：launcher 从 bash 包装改为内嵌绝对路径 + `exec` Python（`scripts/app_entry.py`），同一 PID 运行 Qt/NSApplication、拉起/复用网关，退出由 `DEEPDIVE_GATEWAY_PID` 清理。
+- **真实模型对话回复不可见**：`done=true + actions=[] + speak` 现在弹 9 秒「DeepDive 回复」卡片；`voice_reply` 已在本地 prefs 打开（用户偏好）。
 
-### 视觉与执行
-- 每步截图 + AX 控件树；`ScreenStream` 有界连续流缓存（约 0.55s，最新帧 + ≤4 变化帧，新鲜帧优先，红笔/超龄直接重截，隐私窗口门控清空缓存）
-- 执行前新鲜观察复核：窗口/title 或目标 AX 控件变化 → 旧坐标不执行并重规划；连续 3 次剧变暂停
-- 应用打开/切换后自适应等待（目标出现/新窗口/超时），本地验证失败判 `verification_failed`
-- 鼠标接管（精确合成事件位置/键码匹配，不再 250ms 一刀切）、键盘接管（文字输入条内键入不算）、Windows/其它应用键入也算
-- 点击光标滑行 + 悬停稳定（`DEEPDIVE_CURSOR_SPEED`、`DEEPDIVE_CLICK_ANIMATE`、`DEEPDIVE_CLICK_HOVER_MS`）；拖拽中断在最后有效位置释放
-- 多显示器：`DEEPDIVE_DISPLAY_INDEX`；本机 3 屏实测映射正确（DELL 2560×1440 / 内建 2940×1912 原生 / U27 5120×2880 原生）
+### 3.2 品牌 / 视觉（Phase 0 设计落地）
+- 设计最终选定 **C · 暮光紫晶** + macOS Liquid Glass 自适应：
+  - `design/phase0-liquid-glass-v4-iris.html/.png`
+  - 早期对照：`design/phase0-liquid-glass-v3.*`、`phase0-liquid-glass.*`、`phase0-mockup.*`、`palette-options.*`
+- **外观跟随系统**：`CONFIG.appearance`（`DEEPDIVE_APPEARANCE=auto|light|dark`，默认 auto），`overlay.theme_is_light()` 读取 `QStyleHints.colorScheme()` / `NSApp.effectiveAppearance`；主线程监听 `colorSchemeChanged` 广播 `bridge.theme_changed`；Hub 设置页「外观　跟随系统 ›」点击可循环 auto→light→dark 并写 `prefs.json`。旧的 `DEEPDIVE_LIGHT_THEME`/`CONFIG.light_theme` 仅保留兼容。
+- 配色：强调色 `#7C5CFF` / hover `#6A4AE6`，深色中性背景紫调 `rgba(30,28,42,...)`、浅色 `rgba(250,248,255,...)`；系统绿/橙/红保留。所有 QSS/绘制颜色已从蓝色全局替换为紫色系。
+- 新 Logo：深潜鲸尾 + 声纳气泡（蓝紫色/紫色渐变徽章），菜单栏用单色模板；**工作区未提交改动**正把 logo 切到 `deepdive/client/assets/` 里的静态设计稿资产（`design/logo/` 有设计源文件）。
+- 玻璃窗修复：
+  - 去掉了被窗口裁切的 `QGraphicsDropShadowEffect`（之前一圈硬黑边）；改 `_enable_native_shadow()` 调 AppKit `setHasShadow_(True)`（仅 cocoa 平台）。
+  - Hub / Dock / PermissionGuide 用渐变半透明 QSS + 圆角；**未做真正的 NSVisualEffectView 背景模糊**（曾试验在 Qt 窗口内注入 NSVisualEffectView，造成内容白屏/风险，已放弃；后续若追求真正液态玻璃可在原生壳实现）。
 
-### 安全 / 隐私 / 稳定性
-- 讲解模式客户端锁：`mode=annotate` 只允许 callout/annotate/draw（即便模型返回 click 也会被剥离）
-- 动作严格校验：必填参数、整数/坐标范围、严格布尔、按键配对、批次 ≤12 动作/≤16s、未知动作 → 整批拒绝；`1000` 映射屏幕最后有效像素
-- 敏感确认：模型 `sensitive` 或本地独立风控（发送/删除类控件、回车提交、终端回车、提交/删除快捷键、高风险请求词；计算器回车豁免）；确认方式为确认栏按钮或可信声纹的精确「确认」；`PendingAuth` 绑定任务版本、动作、前台窗口/标题、目标控件、AX 内容指纹（含输入值哈希 → 收件人变化可检出）、TTL 30s、一次性；确认等待期间冻结任务队列；取消/过期/换窗/换目标/换收件人/重复确认全部拒绝
-- 隐私窗口（1Password、Bitwarden、钥匙串、Passwords/密码、Wallet/钱包、InPrivate/无痕/隐私浏览）不截屏不读 AX 不调模型；连续流同样门控
-- 安全输入框（AXSecureTextField）完全跳过；AXValue 不再作为控件标题发给模型（只本地参与指纹哈希）
-- 旁白不进入历史；敏感任务记忆脱敏；记忆/上下文重置与声纹重置使用 epoch 防止在途任务回填或重新校准
-- 单实例文件锁 `~/.deepdive/client.lock`；配置数值非法自动回退/夹紧；优雅退出关闭 HTTP/SQLite；悬浮层 paint 异常隔离
-- 模型能力缓存：按 endpoint+model 持久化已验证 `json_schema/json_object` 组合；错误分类（仅 400/404/422 降级，401/403 认证失败直接报错，网络/坏 JSON/5xx 不重复上传）
-- 请求真正可取消（asyncio task cancel，停止/纠偏/休眠立即中断在途 `/api/plan`）
-- 跨线程 UI 安全：`OverlayBridge` 方法检测调用线程，非主线程写入 `SimpleQueue` 并 `QCoreApplication.postEvent(QEvent.User)` 唤醒主线程统一 emit；避免 PySide6 跨线程信号/GC 竞态（真机 SIGSEGV/SIGBUS 修复）；`faulthandler.enable(all_threads=True)`
+### 3.3 Phase 0 界面重构
+- **菜单栏 Hub**（`DeepDiveHub`，Magpie 风格）：
+  - 3 个 Tab：操作 / 记忆 / 设置；操作页 3 个行动卡（听/休、圈选、文字）+ 会话控制；记忆页 **今日任务/模型请求/上传 MB 统计卡**（`bridge.usage_stats` ← 控制器 `_today_usage_stats/_emit_usage_stats`）+ 查看/查找/用量/清除记忆；设置页 `_SwitchRow` 语音朗读、外观行、权限与设备、设置…、自检/状态、使用帮助、退出。
+  - 头部状态实时同步并着色，淡入下滑动画、WindowDeactivate/Esc 淡出、0.25s 防抖。
+- **统一 Command Dock**（`CommandDockWindow`，替代旧控制条+文字条+状态胶囊）：
+  - 底部居中、避让 Dock；品牌小图标 + 声波状态 + QLineEdit 输入（Enter 提交、Esc 取消、FocusIn/Out 发 `text_input_visibility`）+ 休眠/唤醒 + 忙碌时红色停止；`text_input_requested/prefill` 由控制器/Hub/托盘触发。
+  - 旧 `ControlBarWindow` / `TextInputWindow` 类保留兼容旧测试，main 不再实例化它们。
+- **权限引导**（`PermissionGuideWindow` + `permissions.py`）：
+  - 三步：辅助功能 / 屏幕录制 / 麦克风（AVFoundation `authorizationStatusForMediaType_("soun")` 经 `objc.loadBundle`），实时 ✓/✗/待确认，去授权打开精确 Privacy 设置深链，1.5s 自动刷新，重新检测 / 稍后再说 / 全部授权后「开始使用」。
+  - `controller.on_permission_required = lambda: bridge.send_hub_action("permissions")`（main 里连接 show_guide，主线程安全）。
+  - 提示：若列表没有 DeepDive/Python，点 `+` 添加当前终端/Python；macOS 26 菜单栏权限提示。
+- **设置面板**（`SettingsWindow`）：移除手动浅色外观勾选；保留语音回复、鼠标速度、点击动画/悬停、屏幕流开关与间隔、截图宽度、JPEG、记忆、Dock 状态/Dock 显示、登录自启；实时写 `CONFIG` + `prefs.json`，监听 `theme_changed` 换肤。
+- **透明/浅色面板状态**：`SettingsWindow`、`PermissionGuide`、`Dock`、`Hub` 均已连 `theme_changed`；`OverlayWindow(show_status=False, connect_status_toggle=False)`（main）避免与 Dock 状态重复。
 
-### 界面与产品化
-- 悬浮层：红笔、draw（arrow/line/circle/rect/text/highlight）、Callout（颜色可定制）、标注、Toast、状态胶囊
-- 可移动控制条 `ControlBarWindow`：听/休、文字、暂停/继续（状态同步）、停止、结束
-- 停止按钮（执行中顶部）、确认栏（确认执行/取消）、文字输入条；全部 `NSWindowSharingNone`，实测不出现在截图中
-- 托盘菜单：唤醒/休眠、圈选、文字、清除/停止、查看/恢复记忆、语音朗读开关、设置…、自检、帮助、退出
-- 图形化设置面板 `SettingsWindow`（PySide6，托盘 → 设置…）：语音回复、鼠标速度、点击动画/悬停、连续屏幕流开关与间隔、截图最大宽度、JPEG 质量、情景记忆开关、状态胶囊/控制条显示开关；即时写 `CONFIG` + `prefs.json` 并 emit `settings_changed`/`show_status_changed`/`show_control_bar_changed`，控制器 `_apply_runtime_settings` 同步语音状态与屏幕流间隔/停止；`OverlayWindow.set_status_enabled` / `ControlBarWindow.set_bar_visible` 实时显示隐藏；`voice_reply_changed` 反向同步勾选
-- 托盘「搜索记忆…」经 `OverlayBridge.request_text_input("查找记忆 ")` → `text_input_prefill` 信号打开文字输入条并预填光标到末尾
-- 反馈生命周期：任务结束不清空卡片，按自身时限过期；清除命令清空；确认取消只移除确认卡
-- 记忆/诊断/帮助/清除/声纹/朗读命令；自检卡片含版本、网关、权限、端侧语音、声纹、会话/确认、遥测规划 p50
-- `.app` 打包脚本 `scripts/build_app.sh`（bundle id `com.deepdive.client`、LSUIElement、权限描述）
-
-### 遥测与任务终态
-- 每步记录：capture/context/recheck/plan/gateway_ms/execute/settle + `settle_reason`、`verified`、`frame_source`、`frame_age_ms`、帧号/大小/分辨率、上传字节、progress、动作名、结果
-- 任务级：outcome、steps_executed、requests、upload_bytes、error；outcome 区分 `completed / action_failed / verification_failed / stale_observation / rejected_invalid / cancelled / max_steps / model_error / clarified / no_actions / capture_error / not_addressed / awaiting_confirm / private_window_blocked / rejected`
-- 遥测不记录正文/截图/音频；超过 `DEEPDIVE_METRICS_MAX_MB`（默认 5MB）轮转 `.1`
-- 示例真实冒烟结果：`打开计算器` 1.25s 返回 `open_app Calculator`；红底白字讲解 1.81s 自动补色，`validation_errors=[]`
-
----
-
-## 4. 配置速查（完整见 `.env.example` / README）
-
-核心：`DEEPDIVE_API_BASE`、`DEEPDIVE_API_KEY`、`DEEPDIVE_MODEL=deepseek-v4-flash`（用户 .env 实际填 `deepseek-v4.1-flash` 系列）、`DEEPDIVE_GATEWAY_URL`、`DEEPDIVE_GATEWAY_TOKEN`
-模型/链路：`DEEPDIVE_CONFIRM_TTL=30`、`DEEPDIVE_MAX_STEPS=10`、`DEEPDIVE_JPEG_QUALITY=72`、`DEEPDIVE_IMAGE_MAX_WIDTH=1920`
-界面/交互：`DEEPDIVE_SHOW_STATUS=1`、`DEEPDIVE_SHOW_CONTROL_BAR=1`、`DEEPDIVE_VOICE_REPLY=0`、`DEEPDIVE_TTS_VOICE`、`DEEPDIVE_CURSOR_SPEED=1.0`、`DEEPDIVE_CLICK_ANIMATE=1`、`DEEPDIVE_CLICK_HOVER_MS=20`、`DEEPDIVE_HOTKEY_PEN=alt+d`、`DEEPDIVE_HOTKEY_SLEEP=alt+s`、`DEEPDIVE_HOTKEY_TEXT=alt+t`
-隐私/记忆：`DEEPDIVE_MEMORY_ENABLED=1`、`DEEPDIVE_MEMORY_DAYS=7`、`DEEPDIVE_PRIVATE_APPS=`、`DEEPDIVE_METRICS=1`、`DEEPDIVE_METRICS_MAX_MB=5`、`DEEPDIVE_DATA_DIR=~/.deepdive`
-流/多屏：`DEEPDIVE_DISPLAY_INDEX=0`、`DEEPDIVE_STREAM_ENABLED=1`、`DEEPDIVE_STREAM_INTERVAL_MS=550`、`DEEPDIVE_STREAM_MAX_AGE_MS=700`
-其它：`DEEPDIVE_CLIENT_ONLY=1`（start.sh 在客户端进程设置，客户端不拿 API key）；`DEEPDIVE_HF_MIRROR=https://hf-mirror.com`
-
-运行期数据（默认 `~/.deepdive/`，可用 `DEEPDIVE_DATA_DIR` 覆盖）：
-`owner_voiceprint.npy`（声纹）、`memory.db`（情景记忆）、`metrics.jsonl(.1)`（遥测）、`planner_caps.json`（模型能力缓存）、`client.lock`（单实例锁）、`.onboarded`（首次欢迎卡标记）、`prefs.json`（设置面板偏好）
+### 3.4 菜单栏 NSStatusItem（仍在排查的体验点）
+- 使用原生 **NSStatusItem**（不再依赖 QSystemTrayIcon；无 context menu，点击/右键 → `hub.toggle_from_tray(btn.window().frame())`）。
+- 已做：
+  - 延迟到事件循环启动后创建（当前 `QTimer.singleShot(1500, _setup_menu_bar_item)`；曾尝试 250ms 与 1500ms）。
+  - 专用 `autosaveName`（`DEEPDIVE_STATUS_NAME`，默认 `DeepDiveMain`）+ 写 `NSStatusItem Visible/VisibleCC` 与 `Preferred Position/PositionCC`=330（未设过才写）到 `NSUserDefaults.standardUserDefaults()`（进程域实测 `org.python.python`）。
+  - 模板图标：`brand.template_png(44)`（当前 HEAD 版本是圆角方块+鲸尾镂空；工作区未提交改动切到 `assets/DeepDiveTemplate.png` 静态稿）；`setTemplate_(True)` / 22pt。
+  - `_log_status_item` 启动 1s 后写日志：bundle/proc/visible/frame。
+- **真实现象（必须知道）**：
+  - 通过终端直接跑 `.venv/bin/python scripts/app_entry.py` 时，截图对比确认顶栏多出鲸尾图标（可见）。
+  - 通过 `open dist/DeepDive.app` 启动时，app 进程（`app_entry.py`）日志显示 NSStatusItem `visible=True`，但顶栏看不到（CGWindowList 只看到 Dock/Overlay/主窗口，没有其 status 窗口）。
+  - 极可能原因：**macOS 26 新增「菜单栏」隐私权限按 responsible app 生效**；从终端启动继承终端权限可显示，通过 LaunchServices 启动的 `.app` 需要在 **系统设置 → 菜单栏** 中允许 DeepDive/Python 显示（参考外部 issue：Stats/TokenEater 的 macOS 26 Menu Bar 权限与 Item-0 身份污染）。另外可用 `defaults read org.python.python | grep NSStatusItem` 查看键；尝试过新 autosaveName 仍被 .app 隐藏。
+  - 下一步建议：① 在 Onboarding / Hub 增加「打开菜单栏设置」按钮（URL 可用 `x-apple.systempreferences:com.apple.ControlCenter-Settings.extension?MenuBar`，本机已验证可打开「菜单栏」面板）；② 启动后 2s 检测 `status_item.button().window().frame()` 是否在屏幕内/命中 `CGWindowList`，若离屏或被隐藏则弹指引卡片；③ 或改由原生 Swift/AppKit helper 常驻 NSStatusItem（彻底脱离 Python/Qt 进程身份）。
+- 相关环境变量：`DEEPDIVE_STATUS_NAME` 可自定义 autosaveName（调试用）。
 
 ---
 
-## 5. 测试体系（179 项）
+## 4. 配置与运行期数据
 
-- `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
-- `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
-- `tests/test_p1.py`：反馈生命周期（真实 Qt 信号 offscreen）、重采样精度、声纹学习门控、TTS 静音
-- `tests/test_p2.py`：规划能力缓存/错误分类、遥测字段、任务终态、记忆保留、metrics 报告
-- `tests/test_p3.py`：stale observation、自适应 settle、应用动作本地校验
-- `tests/test_p4.py`：稳定半句提前打开 + 撤销 + early_opened 提示
-- `tests/test_p5.py`：隐私窗口阻断、AX 安全字段/无值标题、记忆查看/清除、敏感任务脱敏、start.sh env 解析
-- `tests/test_p6.py`：休眠/唤醒命令、自检卡片、托盘事件
-- `tests/test_p7.py`：声纹重置、运行时语音回复开关、依赖校验
-- `tests/test_p8.py`：点击滑行/速度/中断、每任务请求/上传统计
-- `tests/test_p9.py`：权限预检、声纹校准 Toast、同位置 hover
-- `tests/test_p10.py`：paint 异常隔离、优雅退出资源关闭
-- `tests/test_p11.py`：可配置热键、圈选不开麦、进度显示
-- `tests/test_p12.py`：帮助/版本化自检
-- `tests/test_p13.py`：配置容错夹紧、单实例锁
-- `tests/test_p14.py`：遥测轮转、诊断延迟摘要
-- `tests/test_p15.py`：截图宽度配置、mock 字体/JPEG
-- `tests/test_p16.py`：记忆/声纹 epoch 隔离在途任务
-- `tests/test_p17.py`：ScreenStream、控制条、暂停阻断/恢复、结束会话
-- `tests/test_p18.py`：`.app` 构建产物/plist/launcher
-- `tests/test_p19.py`：多屏坐标换算/执行器原点/AX 归一化/`-D`
-- `tests/test_p20.py`：Windows 后端纯函数
-- `tests/test_p21.py`：连续流隐私门控、隐私窗口不启动流、HTTP 取消
-- `tests/test_p22.py`：暂停状态与控制条同步
-- `tests/test_p23.py`：情景记忆按关键词/时间段深度回溯（`查找记忆` 命令、LIKE 转义、保留期、禁用、不调用模型）
-- `tests/test_p24.py`：首次权限分步引导、一次性欢迎卡片（`.onboarded` 标记）
-- `tests/test_p25.py`：今日用量卡片（`用量` 命令、遥测汇总与估算回退）
-- `tests/test_p26.py`：预持久化 prefs（校验/夹紧/优先级）+ 图形化设置面板（即时生效/持久化/托盘/外部同步）+ 控制器运行期应用设置
-- `tests/test_p27.py`：状态胶囊/控制条实时显示隐藏（含截图隐藏周期不复活已关闭控制条）、设置面板显示开关信号持久化、文字输入条预填（托盘「搜索记忆…」）
-- `tests/test_p28.py`：登录自启 LaunchAgent（plist 字段、优先 .app/回退 start.sh、launchctl bootstrap/bootout、不可写路径失败）+ 设置面板开关（成功 Toast / 失败回滚与提示）
-- `tests/test_p29.py`：设置面板语音命令（不误触系统设置/不调用模型）、文字输入条历史 ↑↓ 回溯与草稿恢复
-- `tests/test_p30.py`：浅色外观主题（`_surface/_ink` 调色、设置面板开关持久化 + `theme_changed` 广播、设置面板/文字输入条样式实时切换）
-- `tests/test_p31.py`：真机观测到的空动作澄清循环修复（`done=false + actions=[]` 立即结束 `clarified`/`no_actions`，不空转 max_steps）+ prompt 第 17 条
-- `tests/test_p32.py`：后台线程调用 `OverlayBridge` 信号必须经主线程队列 + `postEvent` 派发（不在工作线程直接 emit）
-- `tests/test_p33.py`：工作线程 `hide_overlay/show_overlay` 往返 <0.2s（不再等 300ms 超时），且窗口显隐在 GUI 线程完成
-- `tests/test_p34.py`：纯对话回复（`done=true + actions=[] + speak`）弹出 9s「DeepDive 回复」卡片（不只是 3.5s Toast）
-- `tests/test_p35.py`：`.app` 入口脚本 `scripts/app_entry.py` 的 env/健康检查辅助函数 + 输入监听器延迟启动/停止保护
-- `tests/test_p36.py`：悬浮 UI 避开 Dock/菜单栏（`_screen_insets`、控制条可用区域放置、Toast/状态胶囊绘制坐标）
-- `tests/test_p37.py`：DeepDive Hub（动作信号、状态同步/暂停文案/忙碌禁用、外观 auto/light/dark 循环写 prefs、菜单栏下方定位与屏幕边缘夹紧）
-- `tests/test_p38.py`：品牌 PNG（新鲸尾 Logo）、统一 Command Dock（提交/预填/Esc/忙碌停止/避让 Dock）、权限模块与权限引导窗口（去授权/已授权/开始使用）、Hub 权限按钮
-- `tests/test_p39.py`：Hub 记忆页今日用量统计卡（任务/请求/上传 MB）+ 控制器 `_today_usage_stats/_emit_usage_stats`
+核心：`DEEPDIVE_API_BASE`、`DEEPDIVE_API_KEY`、`DEEPDIVE_MODEL`、`DEEPDIVE_GATEWAY_URL`、`DEEPDIVE_GATEWAY_TOKEN`
+新增/相关：`DEEPDIVE_APPEARANCE=auto|light|dark`、`DEEPDIVE_VOICE_REPLY`、`DEEPDIVE_SHOW_STATUS`（Dock 状态）、`DEEPDIVE_SHOW_CONTROL_BAR`（底部 Dock 显示）、`DEEPDIVE_CONFIRM_TTL`、`DEEPDIVE_MAX_STEPS`、`DEEPDIVE_CURSOR_SPEED`、`DEEPDIVE_CLICK_ANIMATE`、`DEEPDIVE_CLICK_HOVER_MS`、`DEEPDIVE_STREAM_*`、`DEEPDIVE_MEMORY_*`、`DEEPDIVE_PRIVATE_APPS`、`DEEPDIVE_HOTKEY_*`。
 
-测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
+优先级：**进程环境变量 > `~/.deepdive/prefs.json` 面板偏好 > `.env`（`_DOTENV_KEYS` 仅跟踪来自 .env 的键）> 默认值**。
+运行期数据（默认 `~/.deepdive/`，`DEEPDIVE_DATA_DIR` 可覆盖）：
+`owner_voiceprint.npy`、`memory.db`、`metrics.jsonl(.1)`、`planner_caps.json`、`client.lock`、`.onboarded`、`prefs.json`（含 `voice_reply`、`cursor_speed`、`appearance`、`show_status`、`show_control_bar` 等）。
+
+当前本地 `prefs.json` 里 `voice_reply` 已被打开；用户 `.env` 有真实 key，`DEEPDIVE_JPEG_QUALITY`、`DEEPDIVE_VOICE_REPLY` 等。
 
 ---
 
-## 6. 尚未完成 / 已知限制（新会话优先看这里）
+## 5. 设计稿与素材索引
 
-1. **真实桌面端到端验收未做**：真实麦克风多人场景、真实 TCC 权限流程、真实多步点击/输入成功率、真实模型视觉定位准确率与 p50/p95 延迟，需要用户实际运行 `./scripts/start.sh` 或 `.app`，看 `~/.deepdive/metrics.jsonl` + `scripts/metrics_report.py`（可用「诊断」卡片）。
-2. **不是连续视频 token 通路**：当前是每步最新帧 + 连续帧缓存 + AX + 执行前复核；首步提前仅限「打开已知应用」。真正实时音视频模型接入需要支持视频/音频 token 流的上游模型与协议。
-3. **Windows**：`windows_backend.py` 只是实验性（PIL ImageGrab、ctypes 键鼠/剪贴板/窗口、无 UIA 控件树，未在真实 Windows 跑过）；`requirements` 针对 macOS。
-4. **`.app`**：`build_app.sh` 生成的是包装本地 checkout + `.venv` 的 launcher bundle（固定 bundle id），移动仓库需重建；独立分发级冻结打包（PyInstaller/py2app）未做。
-5. **未与 ChatGPT Skydive 同机定量对比**；模型实际表现依赖 DeepSeek-V4.1-Flash 的视觉定位能力和提示词。
-6. **无独立会话历史 UI**：已有图形化设置面板（托盘 → 设置…，`SettingsWindow`）与深/浅外观主题；尚未做单独的会话历史浏览器。
-7. **未做**：记忆截图缩略图、多屏幕同时覆盖（当前选择单个 display index）、Windows 安装包。
-8. **近期补齐（五轮）**：① 连续流隐私门控读取时立即生效（修时序 flake）；② `查找记忆 <关键词/昨天/最近3天/本周>` 深度回溯；③ `用量` 今日遥测卡片；④ 启动权限分步引导 + 一次性欢迎卡片；⑤ 图形化设置面板（语音回复/鼠标速度/点击动画/悬停/连续流开关与间隔/截图宽度/JPEG/记忆开关；即时生效并持久化 `prefs.json`；菜单项“设置…”）；⑥ prefs 优先级 **进程环境变量 > 面板偏好 > `.env` > 默认值**（`_DOTENV_KEYS` 跟踪 .env 来源，面板改动不会被 .env 默认值压掉）；⑦ 设置面板新增状态胶囊/控制条实时显示开关；⑧ 托盘新增「搜索记忆…」预填文字输入条；⑨ 设置面板新增「登录时自动启动」（`autostart.py` 写 `~/Library/LaunchAgents/com.deepdive.client.autostart.plist`，优先 `open -a dist/DeepDive.app` 否则 `scripts/start.sh`，`launchctl bootstrap/bootout` 尽力而为，失败回滚勾选并 Toast）；⑩ `build_app.sh` 自动同步版本号 + 生成 `AppIcon.icns` + 效率分类；⑪ 「设置面板/显示设置」语音命令打开设置面板；⑫ 文字输入条 ↑/↓ 历史回溯（最近 50 条、去重、保留草稿）；⑬ 深色/浅色外观主题（`CONFIG.light_theme` / `DEEPDIVE_LIGHT_THEME` / prefs；`overlay._surface/_ink/_border` 调色，覆盖卡片/标注/Toast/状态胶囊/停止/确认/控制条/设置面板/文字输入条；`bridge.theme_changed` 实时重绘；模型显式 `bg_color/fg_color` 仍优先）；⑭ 真机运行发现模型澄清回复 `done=false, actions=[]` 会空转到 max_steps（10 次重复上传 + 13s）：现在客户端立即结束为 `clarified`（speak 显示 9s 卡片）或 `no_actions`，并在系统 prompt 加第 17 条要求澄清时 `done=true, actions=[]`；⑮ 修复真机退出/运行中段错误（SIGSEGV/SIGBUS）：`OverlayBridge` 所有方法在非主线程调用时改为入队 + `QCoreApplication.postEvent(QEvent.User)` 唤醒主线程统一 emit，绝不在后台线程直接 emit PySide 信号；主题信号改绑定方法；退出时 `_cleanup` 幂等隐藏窗口 + flush + `os._exit` 跳过 Qt 包装器析构竞态；`faulthandler.enable(all_threads=True)` 便于后续抓线程栈；⑯ faulthandler 定位到 `QTimer.singleShot(15/20, evt.set)` 的临时绑定方法被 PySide 弱引用/跨线程析构导致 SIGSEGV，且连接失效后每次直接截屏都要等满 `hide_overlay/show_overlay` 的 0.3s 超时（`capture_ms≈250–310ms`）——改为 `threading.Timer(...).start()` 纯 Python 唤醒，往返实测约 20ms（省 ~0.25s/步），并移除 `OverlayBridge` 的 `_flush_timer`（只靠 `postEvent` 唤醒）；⑰ `.app` 双击修复（后接 ⑱）：启动器从 bash 包装改为内嵌绝对路径 + `exec` 进 Python（`scripts/app_entry.py`），由同一 PID 运行 Qt/NSApplication 并拉起/复用网关子进程、退出时 `DEEPDIVE_GATEWAY_PID` 清理网关；pynput 热键/鼠标监听延迟 300ms 到 NSApplication 启动后启动（避免首次由 Finder 启动时 pynput Carbon TIS 调用与 AppKit 菜单栏初始化竞态 SIGABRT）；`dist/DeepDive.app` 重建后验证首次 `open` 与重复 `open` 均单实例稳定运行、可拖到 /Applications（ROOT 绝对路径）；⑱ 菜单栏 **DeepDive Hub**（`overlay.DeepDiveHub`）：设计稿 `design/phase0-liquid-glass-v4-iris.*`；执行「Phase 0」：① 暮光紫晶配色（强调色 `#7C5CFF` / `#6A4AE6`，深色文字提亮），新「深潜鲸尾+声纳气泡」Logo（`client/brand.py`，`build_app.sh` 图标同步）；② 外观跟随系统：`CONFIG.appearance`（`DEEPDIVE_APPEARANCE=auto/light/dark`，prefs 持久化），`overlay.theme_is_light()` 读 `QStyleHints.colorScheme()` / `NSApp.effectiveAppearance`，主线程监听 `colorSchemeChanged` 广播 `theme_changed`，设置页「外观　跟随系统 ›」循环切换；③ 统一底部 **CommandDockWindow**（状态声波/输入框/⌥T/休眠/红色停止/避让 Dock），替代旧控制条+文字条+状态胶囊；④ **PermissionGuideWindow** 三步权限引导（实时快照、去授权深链、重新检测、开始使用，`client/permissions.py` + AVFoundation 麦克风状态）；⑤ Hub 重做 Magpie 风格三 Tab（操作/记忆/设置）+ 开关行 + `_SwitchRow` 绘制；⑥ 修复 pynput 在 macOS 26 后台线程调 Carbon TIS 触发 SIGTRAP：`prepare_darwin_keyboard_context()` 主线程预计算缓存 layout context；⑦ 菜单栏状态项专用 `autosaveName="DeepDive"` + 可见位 330（macOS 26 Menu Bar 身份机制）。
+| 文件 | 说明 |
+|---|---|
+| `design/phase0-liquid-glass-v4-iris.html/.png` | **当前选定主设计稿**：C·暮光紫晶 + 浅/深色 Liquid Glass 对照（Hub 三 Tab、Command Dock 三态、权限引导） |
+| `design/phase0-liquid-glass-v3.html/.png` | 质感强化版（蓝色系，用于对比） |
+| `design/phase0-liquid-glass.html/.png` | 早期 Liquid Glass 浅/深对照 |
+| `design/phase0-mockup.html/.png` | 第一版深色 mockup（已废弃） |
+| `design/palette-options.html/.png` | A 松石青玉 / B 曜石暖金 / C 暮光紫晶 三色板对照 |
+| `design/logo/` | 【部分被并行工作新增/修改，见 git status】Logo SVG/PNG/ICNS（DeepDive.png、DeepDiveTemplate.png、DeepDive.icns、SVG 源文件、README） |
+| `deepdive/client/assets/` | 【未跟踪】运行时用的 DeepDive.png / DeepDiveTemplate.png / DeepDive.icns（brand.py 将被改为读取它们） |
+
+设计语言要点：中性玻璃底（不整体染紫）+ 暮光紫强调色 `#7C5CFF/#6A4AE6`、系统绿/橙/红；PingFang SC/SF；12–20px 字阶；圆角 10–18；Liquid Glass 高光边、渐变和原生窗口阴影；外观自动跟随 macOS。
 
 ---
 
-## 7. 新会话建议工作顺序
+## 6. 测试体系（179 项）
 
-1. 先读本文件 + `README.md` + `SKYDIVE_GAP_ANALYSIS.md`；跑基准 pytest 确认 135 passed。
-2. 需要真实推进时，先让用户在真机跑 `./scripts/start.sh`，执行 `诊断`、真实任务并查看 `scripts/metrics_report.py`；据真实失败样本修复。
-3. 工程化候选：PyInstaller 独立 `.app`；Windows UIA 控件树/实机验证；真正可用的流式音视频模型接入；控制条/设置面板优化；真实模型延迟优化（命中 telemetry p50/p95 后再改）。
-4. 改代码后保持：`pytest` 全绿、只增不删既有安全护栏、离线/离屏测试不触碰真实桌面/密钥/付费接口。
+- 既有 `test_core.py`、`test_p0..p29`（见 git 历史 / 旧版本文档）：核心/安全/反馈/规划/记忆/多屏/设置面板/登录自启/语音命令/输入历史等。
+- 新增：
+  - `test_p30.py`：外观跟随系统（`_system_is_light`/`theme_is_light`/`appearance` auto/light/dark、prefs 校验、`theme_changed` 重刷 Settings/TextInput 样式）。
+  - `test_p31.py`：无进展空动作循环修复（`done=false+actions=[]` → clarified/no_actions）+ prompt 第 17 条。
+  - `test_p32.py`：后台线程调用 `OverlayBridge` 必须经主线程队列 + postEvent 派发。
+  - `test_p33.py`：工作线程 hide/show overlay <0.2s。
+  - `test_p34.py`：纯对话回复显示 9s 回复卡片。
+  - `test_p35.py`：`app_entry.py` 环境/健康检查 + 输入监听器延迟启动/停止保护。
+  - `test_p36.py`：悬浮 UI 避让 Dock/菜单栏（`_screen_insets`、控制条可用区域、Toast/状态胶囊绘制）。
+  - `test_p37.py`：Hub 动作信号、状态同步/暂停文案/忙碌禁用、外观 auto→light→dark 写 prefs、菜单栏下方定位夹紧。
+  - `test_p38.py`：品牌 PNG、统一 Dock（提交/预填/Esc/忙碌停止/避让 Dock）、权限模块/引导窗口、Hub 权限按钮。
+  - `test_p39.py`：Hub 今日用量统计卡 + 控制器 `_today_usage_stats/_emit_usage_stats`。
+- 测试约定：`QT_QPA_PLATFORM=offscreen`；`FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream` 注入 `_make_controller`；不触碰真实桌面/麦克风/密钥/付费接口（除手动 smoke）。`_enable_native_shadow` 在非 cocoa 平台直接 return，避免 offscreen 崩。
+
+---
+
+## 7. 已知限制 / 新会话优先看
+
+1. **工作区未提交的品牌静态资产改动**（§0.2）——先审阅、重构建 `.app`、提交。
+2. **菜单栏图标在 `.app` 启动下不可见**（§3.4）——优先处理 macOS 26 Menu Bar 权限引导/检测；这是用户当前最在意的体验缺口之一。
+3. **权限身份**：用户已给 `Python.app` 授过 AX/屏幕录制，但通过 `.app` 启动时 Onboarding 仍显示未授权；需要引导用户按当前进程身份（Python/DeepDive）重新授权，或未来做独立签名原生 App 固定身份。
+4. **真正 Liquid Glass 模糊未实现**：目前是半透明 QSS 渐变 + 原生窗口阴影；`NSGlassEffectView`/`NSVisualEffectView` 注入 Qt 窗口试验失败（空白）；如需真正毛玻璃，考虑原生 Swift 壳或正确包一层容器视图。
+5. **旧组件残留**：`ControlBarWindow`、`TextInputWindow`、`OverlayWindow` 状态胶囊仍保留在 overlay.py 供旧测试/兼容；main 已使用 `CommandDockWindow` + `OverlayWindow(show_status=False)`。Settings 中 `show_status`/`show_control_bar` 语义已改为 Dock 状态 / 底部 Dock 显示。
+6. **Hub 外观切换是手动循环覆盖**（auto/light/dark），默认 auto 会读系统；切换后写 prefs，重启/系统变化由 `colorSchemeChanged` 广播；深色模式下部分强调文字（紫色）需确保对比度（用 `#B4A7E8` 一类浅紫）。
+7. **模型/语音体验**：语音 ASR 偶有误识别；现在 `clarified` 卡片 + prompt 收敛，但还缺真正「候选按钮」交互（设计稿中的 chips 未实现点击回调，仅设计）；P0 已修停/纠偏/授权大部分逻辑。
+8. **未做**：独立分发给第三方冻结 `.app`（PyInstaller/py2app）、Windows UIA/实机、持续视频 token 流、多屏同时覆盖、记忆截图缩略图、完整 GUI 会话历史。
+9. **推送**：`b1b9749`、`fb411fd` 已推送；此后工作区改动未提交；GitHub 网络偶发 `SSL_ERROR_SYSCALL`，失败可重试。`design/logo/` 已入 HEAD（commit b1b9749/后续）；`.DS_Store` 已加入 `.gitignore`（commit fb411fd）。
 
 ---
 
 ## 8. 重要约定与坑
 
-- 不要把 `.env`、`models/`、`.venv/`、真实 key 提交到 Git。
-- 在测试里 `DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE=''` 屏蔽真实模型；真实 smoke 会消耗 `.env` 中的 token。
-- 真实模型 smoke 曾确认：`deepseek-v4.1-flash` 需要 `reasoning_effort: "none"` + `chat_template_kwargs: {"enable_thinking": false}` 才不输出 reasoning_content；规划器已默认携带并按能力缓存降级。
-- 本机有 3 台显示器（DELL / 内建视网膜 / U27U3XD）；`screencapture -D` 1/2/3 与 NSScreen/Qt 顺序一致，已实测。
-- 截图前 `CGPreflightScreenCaptureAccess()` 预检；悬浮窗口依赖 `NSWindowSharingNone` 不入镜（已实测洋红窗口像素为 0）。
-- 新会话若继续用 `git`：仓库是私有 `pwxwmm/DeepDive`，`master` 分支；提交前跑测试并 `git push`。
+- 不要把 `.env`、`models/`、`.venv/`、`dist/`、真实 key 提交到 Git；`.DS_Store` 已 ignore。
+- 在测试里 `DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE=''` 屏蔽真实模型；真实 smoke 会消耗 `.env` token。
+- `deepseek-v4.1-flash` 需 `reasoning_effort: "none"` + `chat_template_kwargs: {"enable_thinking": false}` 才不输出 reasoning_content（planner 默认携带 + 能力缓存）。
+- 本机多屏：有时主屏是内建 1710×1112（retina 3420×2224），有时是外接 2560×1440；`screencapture` 默认抓当前主屏；设计/定位使用 `QScreen.availableGeometry()` 避让 Dock/菜单栏。
+- 截图/悬浮层 `NSWindowSharingNone` 会隐藏于 screencapture；Hub/Dock 等新的半透明窗是否能被截到取决于 `setSharingType_` 调用——实测 Hub/Dock 会出现在截图中，OverlayWindow 不会。
+- 调试状态项可看：`~/.deepdive/client.lock`、`defaults read org.python.python | grep NSStatusItem`、`~/Library/Logs/DiagnosticReports/Python-*.ips`（flauthtrace 日志若从终端启动写到 stderr）。
+- 原生 `NSStatusItem` 的 `setTarget_/setAction_` 需要 `_HubTarget(NSObject)` 持有强引用；`NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)` 当前在 `_setup_menu_bar_item` 里创建。
+- **设计资源/未提交改动不要覆盖**：先 `git diff` 确认保存好再合并到自己的改动里。
+
+---
+
+## 9. 新会话建议工作顺序
+
+1. 读本文件顶部 §0.2；跑基准 `179 passed`；检查 `git status` 与 `dist/DeepDive.app` 是否需重建。
+2. 先审阅未提交的品牌资产变更（`brand.py`/`app.py`/`build_app.sh`/assets），跑测试 + `./scripts/build_app.sh`，然后提交推送。
+3. 解决 **菜单栏图标在 `.app` 启动下的可见性**：
+   - 打开系统设置 → 菜单栏，检查「允许在菜单栏显示」里 DeepDive/Python 开关；
+   - 给 Onboarding/Hub 添加「打开菜单栏设置」按钮 + 启动后检测 NSStatusItem 是否被系统隐藏/离屏（`button().window().frame()` / CGWindowList）并提示；
+   - 必要时考虑原生 Swift helper 常驻菜单栏。
+4. 继续按设计稿 v4-iris 打磨：给 Hub 记忆页/权限引导做视觉验收，修正深色紫色文字对比度；可选实现真正的 `NSGlassEffectView`/vibrancy。
+5. 再推进体验层：澄清 chips 点击、任务进度/停止按钮在 Dock 的细化、真实桌面端到端验收（用户真机跑 `open dist/DeepDive.app` 说「诊断」「用量」「打开计算器」等并查看 metrics）。
+6. 任何改代码后保持：`pytest` 全绿、只增不减既有安全护栏、离线/离屏测试不触碰真实桌面/密钥/付费接口。
