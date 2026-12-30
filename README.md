@@ -1,3 +1,105 @@
+<p align="center">
+  <img src="docs/assets/social-preview.png" alt="DeepDive — Open-source macOS desktop copilot" width="100%">
+</p>
+
+<h1 align="center">DeepDive 深潜</h1>
+
+<p align="center">
+  <strong>Open-source macOS desktop copilot — talk to it, it sees your screen and acts.</strong><br/>
+  Fully local voice · Private by default · MIT licensed
+</p>
+
+<p align="center">
+  <a href="https://github.com/pwxwmm/DeepDive/blob/master/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-7c5cff"></a>
+  <img alt="Platform: macOS arm64" src="https://img.shields.io/badge/platform-macOS%20arm64-7c5cff">
+  <img alt="Privacy: local voice" src="https://img.shields.io/badge/voice-local%20on--device-7c5cff">
+  <a href="https://github.com/pwxwmm/DeepDive/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/pwxwmm/DeepDive?color=7c5cff"></a>
+</p>
+
+**DeepDive** is a native macOS desktop copilot that you can talk to or type to. It continuously watches your screen, clicks, types, switches apps, and draws circles, arrows, callouts and explanation cards directly on your display — and you can interrupt, correct or take over at any moment.
+
+Unlike cloud-only agents, **your raw audio never leaves your Mac**. On-device VAD + SenseVoice ASR + CAM++ voiceprint lock decide whether you are actually talking to it, and uncertain speech, meeting chatter and privacy windows are blocked locally *before* any screenshot, accessibility read or model request is made.
+
+## Demo
+
+> 🎬 **30-second demo**: speak → it circles/clicks/types → say “stop” or “wrong, change to…” and it corrects immediately.
+>
+> Drop a screen recording at `docs/assets/demo.gif` and uncomment the embed below to show it right here:
+> `<!-- ![DeepDive 30s demo](docs/assets/demo.gif) -->`
+
+## Why DeepDive?
+
+| | ChatGPT Skydive | Closed-source desktop agents | **DeepDive** |
+|---|---|---|---|
+| Open source | ❌ | ❌ | ✅ **MIT, full source** |
+| Native macOS app | ❌ | ✅ | ✅ Apple Silicon `.app` |
+| Full-duplex voice, barge-in & live correction | ✅ | ⚠️ limited | ✅ say “stop” / “wrong, change to…” mid-task |
+| On-device voice + owner voiceprint lock | ❌ | ❌ | ✅ Silero VAD + SenseVoice + CAM++ |
+| Blocks uncertain / meeting speech locally before upload | ❌ | ❌ | ✅ intercepted **before** screenshot / AX / model call |
+| Privacy-window protection | ⚠️ | ⚠️ | ✅ password managers, wallets, private browsing skipped |
+| Sensitive-action confirmation | ✅ | ⚠️ | ✅ local policy + fail-closed; voiceprint missing ⇒ button/text only |
+| Screen annotation while acting | ⚠️ | ⚠️ | ✅ red pen, arrows, shapes, spotlight, explanation cards |
+| Local episodic memory + usage stats | ❌ | ⚠️ | ✅ SQLite, per-item delete, local telemetry only |
+| Model provider | GPT-6 (closed) | mostly closed | ✅ any OpenAI-compatible endpoint |
+| Themes / UX | — | — | ✅ 6 themes, Hub charts, Call bubble, menu-bar app |
+
+## Install
+
+**Prebuilt app (recommended):** download the latest DMG from [Releases](https://github.com/pwxwmm/DeepDive/releases/latest).
+
+```bash
+# Apple Silicon (arm64) macOS
+# Or with Homebrew:
+brew install --cask pwxwmm/tap/deepdive
+```
+
+> **Note:** current builds are ad-hoc signed (not notarized yet). On first launch, right-click `DeepDive.app` → **Open**, or run:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/DeepDive.app
+> ```
+> The prebuilt release is **Apple Silicon (arm64) only**. Intel support is tracked in the roadmap.
+
+1. Open **DeepDive** and grant **Screen Recording**, **Accessibility**, and **Microphone** when prompted.
+2. Open the menu-bar icon → **DeepDive Hub** → **Settings** and configure your model provider (`API base`, `model`, `API key`). The API key is stored in **macOS Keychain**; endpoint/model metadata stays in `~/.deepdive/model.json`.
+3. Press `⌥S` to wake, then try: *“Open Calculator and compute 12 × 34.”*
+
+**From source:** see [快速开始](#快速开始) below (Python 3.10–3.13, `requirements.txt`, `scripts/download_models.py`).
+
+**Shortcuts:** `⌥S` wake/sleep · `⌥T` text command bar · `⌥D` red-pen screen selection · `Esc` clear/stop · double-`Esc` end session.
+
+## Highlights
+
+- **Agent Runtime** (`deepdive/agent/`): `chat / view / control / verify` capability profiles, ordered last-match permission engine (default `ask`), tool registry, redacted run events, checkpoint context compaction, awaited background sub-agents, and a read-only verification sub-agent.
+- **See & act on macOS**: fresh screenshot + Accessibility tree, 10-step closed-loop tasks, native clicks/typing/shortcuts/scroll/drag/app switching; a bounded continuous screen stream cache keeps observations fresh between steps.
+- **Interrupt & correct**: full-duplex voice session; say “stop” to abort, “wrong, click the left one” to steer, “then open TextEdit” to queue the next task; move the mouse to take over instantly.
+- **Draw & explain**: `draw` supports arrows, double-arrows, lines, circles, ellipses, rects, triangles, diamonds, stars, checks, crosses, badges, spotlight, polylines, freehand, text and highlights; callout cards support custom colors.
+- **Safety first**: high-risk actions require native confirmation bound to task/window/target/fingerprint/TTL, one-time use and re-verified before execution; missing/disabled voiceprint is **fail-closed** (button/text only); terminal-state runs cannot be re-authorized.
+- **Verification**: fresh local baseline frame before control actions, ROI-level before/after comparison by the `verify` sub-agent, `completed_unverified` instead of claiming fake success.
+- **Memory**: local SQLite episodic memory with time/keyword recall, per-item deletion, optional local thumbnails (off by default, never saved for sensitive tasks), and usage dashboard with charts.
+- **Themes**: Graphite / Twilight Purple / Sage / Deep Ocean / Warm Sand / Rouge, plus auto light/dark.
+- **Packaging**: PyInstaller frozen `.app` with bundled Python, PySide6, PyObjC, sherpa-onnx, PortAudio and edge models; GitHub Actions CI and signed/notarized release pipeline.
+
+## Privacy & security
+
+- Raw audio stays on-device. Only transcripts, screenshots and AX summaries are sent to the model endpoint **you configure**.
+- `uncertain` / not-addressed speech, meetings/calls, password managers, wallets and private-browsing windows are blocked locally **before** capture or upload.
+- AX secure text fields are skipped; normal input values are never sent back as titles.
+- API keys live in macOS Keychain; `.env` and `~/.deepdive/` are git-ignored / outside the repo.
+- Telemetry is local-only (`metrics.jsonl`, timings/sizes/outcomes, never instruction text or screenshots).
+
+## Roadmap
+
+- [ ] True real-time streaming video model protocol (see roadmap discussion in Chinese section)
+- [ ] Windows backend verification (experimental backend exists, untested on real Windows)
+- [ ] Developer ID notarized releases, Sparkle auto-updates, Intel/universal build
+- [x] Agent Runtime, Keychain model credentials, themes, Hub charts, local memory thumbnails, PyInstaller release pipeline
+
+See the full Chinese documentation below for configuration, architecture, testing and packaging details.
+
+---
+
+# 中文文档
+
 # DeepDive（深潜）
 
 > macOS 全双工语音 + 视觉桌面副驾驶，**直接对标 ChatGPT Skydive**。

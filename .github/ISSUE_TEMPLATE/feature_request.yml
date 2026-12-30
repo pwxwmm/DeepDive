@@ -1,0 +1,47 @@
+name: ✨ Feature request
+description: Suggest an idea or improvement for DeepDive.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! For big changes, please describe the user scenario first (what you want to get done), then the proposed behavior.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or scenario are you trying to solve?
+      placeholder: "When I ... I want DeepDive to ..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / behavior
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Voice / ASR / voiceprint
+        - Screen capture / vision
+        - Agent runtime / planning
+        - Overlay / drawing / UI
+        - Safety / privacy / confirmation
+        - Memory / telemetry
+        - Packaging / release / docs
+        - Other
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
