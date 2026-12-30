@@ -12,8 +12,44 @@ pynput 1.8.2 on macOS).
 """
 from __future__ import annotations
 
+import contextlib
 import sys
+import threading
 from typing import Any, Callable
+
+
+def prepare_darwin_keyboard_context() -> bool:
+    """Compute pynput's Carbon keyboard-layout context on the main thread.
+
+    On macOS 26, TISGetInputSourceProperty asserts it is called on the main
+    dispatch queue; pynput normally evaluates it inside the listener thread,
+    which can abort with SIGTRAP. Cache it once on the main thread and make the
+    listener reuse it.
+    """
+    if sys.platform != "darwin":
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    try:
+        from pynput.keyboard import _darwin as pkd
+        from pynput._util import darwin as pd
+
+        if getattr(pkd, "_dd_cached_context", None) is not None:
+            return True
+        with pd.keycode_context() as ctx:
+            cached = (ctx[0], ctx[1])
+        if cached[1] is None:
+            return False
+
+        @contextlib.contextmanager
+        def _cached_keycode_context():
+            yield cached
+
+        pkd._dd_cached_context = cached
+        pkd.keycode_context = _cached_keycode_context
+        return True
+    except Exception:
+        return False
 
 
 def _platform_keycodes() -> dict[str, int]:

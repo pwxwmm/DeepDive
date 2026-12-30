@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  :root{
+    --bg:#101114; --panel:#1b1c21; --panel-2:#22232a; --panel-3:#2a2c34;
+    --stroke:rgba(255,255,255,.08); --stroke-2:rgba(255,255,255,.12);
+    --text:#f2f3f7; --text-2:#c9cdd8; --muted:#858b9c; --muted-2:#6f7484;
+    --accent:#3a7cff; --accent-soft:rgba(58,124,255,.16); --accent-line:rgba(110,160,255,.5);
+    --green:#34c77b; --amber:#ffa00a; --red:#ff6b5e;
+    --r-panel:20px; --r-card:14px; --r-btn:11px;
+  }
+  *{box-sizing:border-box; -webkit-font-smoothing:antialiased;}
+  body{margin:0; background:#0c0d10; font-family:"SF Pro Text","PingFang SC",-apple-system,sans-serif; color:var(--text);}
+  .canvas{width:1520px; padding:36px; background:
+     radial-gradient(900px 500px at 20% 0%, #1c2740 0%, transparent 60%),
+     radial-gradient(900px 600px at 90% 30%, #1a1d2b 0%, transparent 60%),
+     #0f1014;}
+  .row{display:flex; gap:36px; align-items:flex-start; margin-bottom:36px;}
+  .label{font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#6d7385; margin:0 0 12px 4px;}
+  /* -------- menu bar -------- */
+  .menubar{height:38px; display:flex; align-items:center; justify-content:space-between; padding:0 18px;
+    background:linear-gradient(180deg,rgba(56,86,140,.85),rgba(46,73,120,.85)); border-radius:12px; margin-bottom:14px;
+    font-size:12px; color:#f2f5fb;}
+  .menubar .left,.menubar .right{display:flex; align-items:center; gap:14px;}
+  .menubar .app{font-weight:600;}
+  .glyph{display:inline-flex; width:22px; height:22px; align-items:center; justify-content:center;}
+  .glyph svg{width:20px;height:20px;}
+  .glyph.active{background:rgba(255,255,255,.16); border-radius:6px;}
+  /* -------- hub -------- */
+  .hub-wrap{position:relative; padding-top:10px;}
+  .hub{width:380px; background:rgba(28,29,34,.97); border:1px solid var(--stroke); border-radius:var(--r-panel);
+    box-shadow:0 24px 60px rgba(0,0,0,.55), 0 2px 0 rgba(255,255,255,.04) inset; padding:14px 14px 12px;}
+  .hub-head{display:flex; align-items:center; gap:10px;}
+  .appicon{width:36px; height:36px; border-radius:10px; overflow:hidden; flex:none;
+    box-shadow:0 4px 12px rgba(37,99,235,.35);}
+  .appicon svg{display:block;width:36px;height:36px;}
+  .hub-title{font-size:18px; font-weight:650; letter-spacing:-.01em; line-height:1.15;}
+  .hub-sub{font-size:11px; color:var(--muted); margin-top:2px;}
+  .pill{margin-left:auto; display:inline-flex; align-items:center; gap:6px; padding:5px 11px; border-radius:999px;
+    background:rgba(255,255,255,.07); font-size:12px; color:#e4e6ee; font-weight:500;}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--green); box-shadow:0 0 8px rgba(52,199,123,.6);}
+  .tabs{display:flex; background:rgba(255,255,255,.06); border-radius:12px; padding:3px; margin:14px 0 12px; gap:2px;}
+  .tab{flex:1; text-align:center; padding:8px 0; font-size:13px; font-weight:500; color:#8b91a2; border-radius:9px; cursor:pointer;}
+  .tab.active{background:#2f3138; color:#f3f4f8; border:1px solid rgba(255,255,255,.08); box-shadow:0 2px 6px rgba(0,0,0,.25);}
+  .cards{display:flex; gap:8px;}
+  .card{flex:1; height:74px; border-radius:13px; background:linear-gradient(180deg,#282a32,#23242b);
+    border:1px solid rgba(255,255,255,.075); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px;}
+  .card .ic{width:22px;height:22px; color:#a9c3ff; opacity:.95;}
+  .card .ic svg{width:22px;height:22px;}
+  .card .t{font-size:13px; font-weight:550; color:#eceef4;}
+  .card .k{font-size:10px; color:var(--muted); letter-spacing:.02em;}
+  .card:hover{border-color:rgba(110,160,255,.35);}
+  .card.on{background:linear-gradient(180deg,rgba(58,124,255,.25),rgba(58,124,255,.12)); border-color:var(--accent-line);}
+  .section{font-size:11px; font-weight:550; color:var(--muted); margin:14px 2px 7px;}
+  .seg{display:flex; background:#22232a; border:1px solid rgba(255,255,255,.06); border-radius:12px; padding:4px; gap:2px;}
+  .seg .btn{flex:1; text-align:center; padding:8px 0; font-size:13px; font-weight:500; color:#c9cdd8; border-radius:8px;}
+  .seg .btn:hover{background:rgba(255,255,255,.06);}
+  .seg .btn.stop{color:#ff8a80;}
+  .seg .btn.dis{color:#555b69;}
+  .switchrow{height:44px; border-radius:12px; background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.07);
+    display:flex; align-items:center; justify-content:space-between; padding:0 12px 0 14px; font-size:13px; font-weight:500; color:#dfe2ea; margin-bottom:8px;}
+  .switch{width:36px;height:20px;border-radius:999px;background:#404452; position:relative;}
+  .switch:after{content:""; position:absolute; width:16px;height:16px;border-radius:50%;background:#fff; top:2px; left:2px; box-shadow:0 1px 3px rgba(0,0,0,.4);}
+  .switch.on{background:var(--accent);} .switch.on:after{left:18px;}
+  .rows{display:grid; grid-template-columns:1fr 1fr; gap:2px 4px; margin-top:4px;}
+  .rowbtn{padding:9px 12px; border-radius:9px; font-size:13px; color:#d9dce5; font-weight:450;}
+  .rowbtn:hover{background:rgba(255,255,255,.06); color:#fff;}
+  .rowbtn.danger{color:#e5675f;}
+  .note{font-size:11px; color:#7f8698; line-height:1.6; padding:2px 2px 6px;}
+  .listbtn{display:flex; align-items:center; justify-content:space-between; padding:10px 12px; border-radius:10px; font-size:13px; color:#d9dce5;}
+  .listbtn:hover{background:rgba(255,255,255,.06); color:#fff;}
+  .listbtn .hint{font-size:11px; color:var(--muted);}
+  .stats{display:flex; gap:8px; margin:2px 0 8px;}
+  .stat{flex:1; background:#23242b; border:1px solid rgba(255,255,255,.07); border-radius:12px; padding:10px 12px;}
+  .stat .l{font-size:10px; color:var(--muted); margin-bottom:4px;}
+  .stat .v{font-size:20px; font-weight:650; letter-spacing:-.02em;}
+  .stat .v small{font-size:11px; font-weight:500; color:var(--muted); margin-left:2px;}
+  .foot{text-align:center; font-size:10px; color:#6f7484; margin-top:12px; letter-spacing:.02em;}
+  /* -------- dock -------- */
+  .dockcol{display:flex; flex-direction:column; gap:24px; width:620px;}
+  .desktop{fake background:linear-gradient(135deg,#20263a,#141823 70%); border:1px solid var(--stroke); border-radius:18px; padding:26px 24px 24px; position:relative; overflow:hidden;}
+  .desktop:before{content:""; position:absolute; inset:0; background:
+     radial-gradient(500px 220px at 15% 10%,rgba(58,124,255,.14),transparent 60%),
+     radial-gradient(400px 260px at 90% 80%,rgba(52,199,123,.08),transparent 60%); pointer-events:none;}
+  .desktop .caption{font-size:11px; color:#777e91; margin-bottom:40px;}
+  .dock{width:572px; margin:0 auto; background:rgba(28,29,34,.96); border:1px solid var(--stroke-2); border-radius:17px;
+    box-shadow:0 18px 40px rgba(0,0,0,.5); display:flex; align-items:center; gap:9px; padding:7px 8px 7px 10px; position:relative; z-index:1;}
+  .dock .status{display:flex; align-items:center; gap:6px; font-size:11px; color:#d3d6df; min-width:56px; font-weight:500;}
+  .dock .input{flex:1; font-size:13px; color:#858b9c; padding:0 4px;}
+  .dock .input.filled{color:#eef0f5;}
+  .dock .kbd{font-size:10px; color:#6f7484; border:1px solid rgba(255,255,255,.12); border-radius:5px; padding:2px 5px; margin-right:2px;}
+  .dbtn{height:34px; padding:0 12px; display:flex; align-items:center; border-radius:10px; font-size:12px; font-weight:500;
+    background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.1); color:#cfd3dd;}
+  .dstop{width:38px; height:34px; display:flex; align-items:center; justify-content:center; border-radius:10px; background:#e5484d; color:#fff; font-size:12px; font-weight:650;}
+  .progressbar{position:absolute; left:14px; right:14px; bottom:-9px; height:2px; border-radius:2px; background:rgba(255,255,255,.08); overflow:hidden;}
+  .progressbar i{display:block; width:44%; height:100%; background:var(--accent); border-radius:2px;}
+  .bubble{width:572px; margin:0 auto 10px; background:rgba(31,32,39,.96); border:1px solid var(--stroke); border-radius:14px; padding:13px 15px; position:relative; z-index:1;}
+  .bubble .bt{font-size:12px; font-weight:600; color:#dfe2ea; margin-bottom:5px; display:flex; align-items:center; gap:7px;}
+  .bubble .bd{font-size:12.5px; line-height:1.65; color:#b9bec9;}
+  .bubble .bd b{color:#eef0f5; font-weight:600;}
+  .chips{display:flex; gap:8px; margin-top:10px;}
+  .chip{font-size:12px; padding:5px 11px; border-radius:999px; background:var(--accent-soft); border:1px solid var(--accent-line); color:#cfe0ff; font-weight:500;}
+  .chip.ghost{background:rgba(255,255,255,.05); border-color:rgba(255,255,255,.1); color:#c9cdd8;}
+  /* -------- onboarding -------- */
+  .onboard{width:480px; background:rgba(28,29,34,.98); border:1px solid var(--stroke); border-radius:22px; padding:20px 18px 16px;
+    box-shadow:0 28px 70px rgba(0,0,0,.55);}
+  .ob-head{display:flex; gap:12px; align-items:center; margin-bottom:14px;}
+  .ob-head .appicon{width:44px;height:44px;border-radius:12px;} .ob-head .appicon svg{width:44px;height:44px;}
+  .ob-title{font-size:20px; font-weight:650; letter-spacing:-.01em;}
+  .ob-sub{font-size:12px; color:var(--muted); margin-top:3px;}
+  .perm{display:flex; align-items:center; gap:12px; background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.07); border-radius:13px; padding:12px 12px 12px 14px; margin-bottom:8px;}
+  .perm .pic{width:34px;height:34px;border-radius:10px;background:rgba(58,124,255,.14); border:1px solid rgba(58,124,255,.25); display:flex;align-items:center;justify-content:center; color:#a9c3ff;}
+  .perm .pic svg{width:18px;height:18px;}
+  .perm .pt{font-size:13px; font-weight:600; color:#eceef4;}
+  .perm .pd{font-size:11px; color:#858b9c; margin-top:2px;}
+  .perm .state{margin-left:auto; display:flex; align-items:center; gap:8px;}
+  .ok{font-size:11px; font-weight:600; color:var(--green); display:flex; align-items:center; gap:4px;}
+  .go{font-size:11px; font-weight:600; color:#cfe0ff; background:rgba(58,124,255,.18); border:1px solid var(--accent-line); padding:6px 10px; border-radius:9px;}
+  .ob-note{font-size:10.5px; color:#777d8f; line-height:1.6; padding:4px 2px 0;}
+  .ob-foot{display:flex; justify-content:flex-end; gap:8px; margin-top:14px;}
+  .btn-ghost{font-size:12px; color:#b6bbc8; border:1px solid rgba(255,255,255,.14); border-radius:10px; padding:7px 14px;}
+  .btn-primary{font-size:12px; font-weight:600; color:#fff; background:var(--accent); border-radius:10px; padding:7px 16px; box-shadow:0 4px 14px rgba(58,124,255,.3);}
+  .two{display:flex;gap:24px;align-items:flex-start;}
+  .mini-note{font-size:12px;color:#6d7385;margin-top:10px;max-width:380px;line-height:1.6;}
+</style>
+</head>
+<body>
+<div class="canvas">
+
+  <div class="row">
+    <div style="flex:1; max-width:430px;">
+      <div class="label">01 · Menu Bar Hub</div>
+      <div class="menubar">
+        <div class="left"><span>◉</span><span class="app">DeepDive</span><span style="opacity:.65">文件 编辑 视图 窗口 帮助</span></div>
+        <div class="right">
+          <span style="opacity:.6">9:41</span>
+          <span class="glyph active"><svg viewBox="0 0 100 100"><use href="#mark"/></svg></span>
+          <span class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg></span>
+          <span class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7"><path d="M5 13a7 7 0 0 1 14 0v5H5z"/><path d="M9 18v-5a3 3 0 0 1 6 0v5"/></svg></span>
+        </div>
+      </div>
+      <div class="hub-wrap">
+        <div class="hub">
+          <div class="hub-head">
+            <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+            <div>
+              <div class="hub-title">DeepDive</div>
+              <div class="hub-sub">桌面副驾驶 · v0.1.0</div>
+            </div>
+            <div class="pill"><span class="dot"></span> 聆听</div>
+          </div>
+          <div class="tabs">
+            <div class="tab active">操作</div><div class="tab">记忆</div><div class="tab">设置</div>
+          </div>
+          <div class="cards">
+            <div class="card">
+              <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div>
+              <div class="t">聆听中</div><div class="k">⌥S 休眠</div>
+            </div>
+            <div class="card">
+              <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 20l4.5-1.2L19 8.3l-3.3-3.3L5.2 15.5z"/><path d="M13.5 7l3.5 3.5"/></svg></div>
+              <div class="t">圈选讲解</div><div class="k">⌥D</div>
+            </div>
+            <div class="card">
+              <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg></div>
+              <div class="t">文字指令</div><div class="k">⌥T</div>
+            </div>
+          </div>
+          <div class="section">会话控制</div>
+          <div class="seg">
+            <div class="btn dis">暂停</div><div class="btn dis">停止</div><div class="btn">结束会话</div>
+          </div>
+          <div class="foot">⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除</div>
+        </div>
+        <div class="mini-note">Hub 是控制中心：状态、模式、会话与设置集中在这里，不再到处散落浮窗。</div>
+      </div>
+    </div>
+
+    <div style="flex:1;">
+      <div class="label">02 · Hub · 记忆 / 设置 / 用量（Tab 切换）</div>
+      <div class="two">
+        <div class="hub" style="width:340px;">
+          <div class="hub-head">
+            <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+            <div><div class="hub-title" style="font-size:16px;">DeepDive</div><div class="hub-sub">桌面副驾驶 · v0.1.0</div></div>
+            <div class="pill"><span class="dot"></span> 聆听</div>
+          </div>
+          <div class="tabs" style="margin-top:12px;">
+            <div class="tab">操作</div><div class="tab active">记忆</div><div class="tab">设置</div>
+          </div>
+          <div class="stats">
+            <div class="stat"><div class="l">今日任务</div><div class="v">12</div></div>
+            <div class="stat"><div class="l">请求</div><div class="v">34</div></div>
+            <div class="stat"><div class="l">上传</div><div class="v">8.2<small>MB</small></div></div>
+          </div>
+          <div class="listbtn">查看近期记忆 <span class="hint">›</span></div>
+          <div class="listbtn">查找记忆… <span class="hint">⌘F</span></div>
+          <div class="listbtn">清除记忆与上下文</div>
+          <div class="note">本地情景记忆（SQLite），默认保留最近 7 天，不含截图与音频。</div>
+        </div>
+
+        <div class="hub" style="width:340px;">
+          <div class="hub-head">
+            <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+            <div><div class="hub-title" style="font-size:16px;">DeepDive</div><div class="hub-sub">桌面副驾驶 · v0.1.0</div></div>
+            <div class="pill"><span class="dot"></span> 聆听</div>
+          </div>
+          <div class="tabs" style="margin-top:12px;">
+            <div class="tab">操作</div><div class="tab">记忆</div><div class="tab active">设置</div>
+          </div>
+          <div class="switchrow">语音朗读回复 <span class="switch on"></span></div>
+          <div class="switchrow">浅色外观 <span class="switch"></span></div>
+          <div class="rows">
+            <div class="rowbtn">权限与设备</div><div class="rowbtn">自检 / 状态</div>
+            <div class="rowbtn">设置…</div><div class="rowbtn">使用帮助</div>
+            <div class="rowbtn">退出 DeepDive</div>
+          </div>
+          <div class="foot">⌥D 圈选 · ⌥T 文字 · ⌥S 休眠</div>
+        </div>
+      </div>
+      <div class="mini-note">桌面版设计审美参考 Magpie：内容优先、卡片层级、克制的强调色，少边框噪音。</div>
+    </div>
+  </div>
+
+  <div class="row">
+    <div class="dockcol">
+      <div class="label">03 · Unified Command Dock（唯一下方入口）</div>
+      <div class="desktop">
+        <div class="caption">静止 · 聆听</div>
+        <div class="dock">
+          <div class="glyph" style="width:28px;height:28px;"><svg viewBox="0 0 100 100" style="width:28px;height:28px;"><use href="#badge"/></svg></div>
+          <div class="status"><span class="dot"></span> 聆听</div>
+          <div class="input">说或输入指令…</div>
+          <span class="kbd">⌥T</span>
+          <div class="dbtn">休眠</div>
+        </div>
+      </div>
+
+      <div class="desktop">
+        <div class="caption">执行中 · 进度 + 可停止</div>
+        <div class="dock">
+          <div class="glyph" style="width:28px;height:28px;"><svg viewBox="0 0 100 100" style="width:28px;height:28px;"><use href="#badge"/></svg></div>
+          <div class="status"><span class="dot" style="background:var(--accent);box-shadow:0 0 8px rgba(58,124,255,.7)"></span> 执行中</div>
+          <div class="input filled">打开计算器，算 128 × 37　<span style="color:#6f7484">· 2/5</span></div>
+          <div class="dstop">■</div>
+          <div class="progressbar"><i></i></div>
+        </div>
+      </div>
+
+      <div class="desktop" style="padding-bottom:32px;">
+        <div class="caption">澄清 / 回答 · 不静默失败</div>
+        <div class="bubble">
+          <div class="bt"><span class="dot" style="background:var(--amber);box-shadow:none"></span> 需要确认你的意思</div>
+          <div class="bd">我没太听清，你是指 <b>打开备忘录</b> 吗？</div>
+          <div class="chips"><span class="chip">是的，打开备忘录</span><span class="chip ghost">打开计算器</span><span class="chip ghost">再说一遍</span></div>
+        </div>
+        <div class="dock">
+          <div class="glyph" style="width:28px;height:28px;"><svg viewBox="0 0 100 100" style="width:28px;height:28px;"><use href="#badge"/></svg></div>
+          <div class="status"><span class="dot"></span> 聆听</div>
+          <div class="input">说或输入指令…</div>
+          <span class="kbd">⌥T</span>
+          <div class="dbtn">休眠</div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="label">04 · Permission Onboarding（首次启动）</div>
+      <div class="onboard">
+        <div class="ob-head">
+          <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+          <div>
+            <div class="ob-title">欢迎使用 DeepDive</div>
+            <div class="ob-sub">完成以下授权，解锁完整的桌面协作体验</div>
+          </div>
+        </div>
+        <div class="perm">
+          <div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
+          <div><div class="pt">辅助功能</div><div class="pd">读取屏幕控件、全局快捷键与键鼠控制</div></div>
+          <div class="state"><span class="ok">✓ 已授权</span></div>
+        </div>
+        <div class="perm">
+          <div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg></div>
+          <div><div class="pt">屏幕录制</div><div class="pd">看见你正在使用的界面并理解内容</div></div>
+          <div class="state"><span class="go">去授权</span></div>
+        </div>
+        <div class="perm">
+          <div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div>
+          <div><div class="pt">麦克风</div><div class="pd">语音指令（未授权时仍可使用文字指令）</div></div>
+          <div class="state"><span class="go">去授权</span></div>
+        </div>
+        <div class="ob-note">授权状态会自动刷新；若系统设置未立即生效，可重新检测或重启 DeepDive。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。</div>
+        <div class="ob-foot">
+          <div class="btn-ghost">重新检测</div>
+          <div class="btn-primary">即将完成…</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- shared brand mark: minimalist diving whale tail + bubble -->
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/><stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <symbol id="badge" viewBox="0 0 100 100">
+      <rect width="100" height="100" rx="23" fill="url(#bgGrad)"/>
+      <rect width="100" height="100" rx="23" fill="url(#sheen)"/>
+      <use href="#mark" x="14" y="14" width="72" height="72" fill="#fff"/>
+    </symbol>
+    <!-- graceful diving tail: two curved flukes + sonar bubble -->
+    <symbol id="mark" viewBox="0 0 100 100">
+      <path d="M49 86 C47 68 43 59 34 50 C26 42 17 37 7 36 C15 46 18 55 17 63 C23 60 29 60 34 65 C39 74 44 81 49 86 Z" fill="currentColor"/>
+      <path d="M51 86 C53 68 57 59 66 50 C74 42 83 37 93 36 C85 46 82 55 83 63 C77 60 71 60 66 65 C61 74 56 81 51 86 Z" fill="currentColor"/>
+      <circle cx="50" cy="24" r="4.6" fill="currentColor" opacity=".92"/>
+      <circle cx="62" cy="14" r="2.6" fill="currentColor" opacity=".55"/>
+    </symbol>
+  </defs>
+</svg>
+</body>
+</html>

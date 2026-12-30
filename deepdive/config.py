@@ -108,6 +108,7 @@ class Config:
     stream_max_age_ms: int = field(default_factory=lambda: _env_int("DEEPDIVE_STREAM_MAX_AGE_MS", 700, 100, 3000))
     show_status: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_STATUS", True))
     show_control_bar: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_CONTROL_BAR", True))
+    appearance: str = field(default_factory=lambda: (os.environ.get("DEEPDIVE_APPEARANCE", "auto") or "auto").strip().lower())
     light_theme: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_LIGHT_THEME", False))
     max_steps: int = field(default_factory=lambda: _env_int("DEEPDIVE_MAX_STEPS", 10, 1, 50))
     tts_voice: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_TTS_VOICE", ""))
@@ -152,8 +153,11 @@ PREF_SPECS: dict[str, tuple[str, str, float | None, float | None]] = {
     "memory_enabled": ("DEEPDIVE_MEMORY_ENABLED", "bool", None, None),
     "show_status": ("DEEPDIVE_SHOW_STATUS", "bool", None, None),
     "show_control_bar": ("DEEPDIVE_SHOW_CONTROL_BAR", "bool", None, None),
+    "appearance": ("DEEPDIVE_APPEARANCE", "choice", None, None),
     "light_theme": ("DEEPDIVE_LIGHT_THEME", "bool", None, None),
 }
+
+PREF_CHOICES: dict[str, tuple[str, ...]] = {"appearance": ("auto", "light", "dark")}
 
 
 def _parse_bool(value: object) -> bool:
@@ -173,6 +177,10 @@ def _coerce_pref(key: str, value: object) -> object | None:
     _env_name, kind, lo, hi = spec
     if kind == "bool":
         return _parse_bool(value)
+    if kind == "choice":
+        val = str(value or "").strip().lower()
+        choices = PREF_CHOICES.get(key, ())
+        return val if val in choices else None
     if isinstance(value, bool):
         return None
     try:
@@ -244,6 +252,13 @@ def apply_prefs(
         if key not in prefs:
             continue
         if environ.get(env_name) not in (None, "") and env_name not in dotenv:
+            continue
+        if key == "appearance":
+            val = str(prefs[key] or "").strip().lower()
+            if val not in PREF_CHOICES["appearance"]:
+                continue
+            target.appearance = val
+            applied.append(key)
             continue
         coerced = _coerce_pref(key, prefs[key])
         if coerced is None:

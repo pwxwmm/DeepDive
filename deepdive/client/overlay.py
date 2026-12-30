@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 from PySide6.QtWidgets import (
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
+    QButtonGroup,
     QFrame,
     QGraphicsDropShadowEffect,
     QGridLayout,
@@ -44,34 +46,80 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import __version__
 from ..config import CONFIG, save_prefs
-from . import autostart
+from . import autostart, brand, permissions
+
+
+def _brand_pixmap(size: int) -> QPixmap:
+    pm = QPixmap()
+    try:
+        pm.loadFromData(brand.logo_png(max(64, int(size) * 2)), "PNG")
+        return pm.scaled(int(size), int(size), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    except Exception:
+        out = QPixmap(int(size), int(size))
+        out.fill(QColor(58, 124, 255))
+        return out
+
+
+def _system_is_light() -> bool:
+    """Current macOS appearance (True = light), independent of our overrides."""
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        scheme = QGuiApplication.styleHints().colorScheme()
+        if scheme == Qt.ColorScheme.Dark:
+            return False
+        if scheme == Qt.ColorScheme.Light:
+            return True
+    except Exception:
+        pass
+    try:
+        from AppKit import NSApp
+
+        app = NSApp()
+        if app is not None:
+            name = str(app.effectiveAppearance().name())
+            if "Dark" in name:
+                return False
+            if "Light" in name:
+                return True
+    except Exception:
+        pass
+    return True
+
+
+def theme_is_light() -> bool:
+    """User override (CONFIG.appearance) or live system appearance (auto)."""
+    mode = str(getattr(CONFIG, "appearance", "auto") or "auto").strip().lower()
+    if mode == "light":
+        return True
+    if mode == "dark":
+        return False
+    return _system_is_light()
 
 
 def _is_light() -> bool:
-    try:
-        return bool(getattr(CONFIG, "light_theme", False))
-    except Exception:
-        return False
+    return theme_is_light()
 
 
 def _surface(alpha: int = 236) -> QColor:
-    return QColor(248, 249, 252, int(alpha)) if _is_light() else QColor(24, 25, 32, int(alpha))
+    return QColor(250, 248, 255, int(alpha)) if _is_light() else QColor(30, 28, 42, int(alpha))
 
 
 def _ink(alpha: int = 255) -> QColor:
-    return QColor(24, 26, 34, int(alpha)) if _is_light() else QColor(255, 255, 255, int(alpha))
+    return QColor(28, 26, 38, int(alpha)) if _is_light() else QColor(245, 243, 255, int(alpha))
 
 
 def _border(alpha: int = 46) -> QColor:
     if _is_light():
-        return QColor(30, 36, 50, min(255, int(alpha) + 20))
-    return QColor(255, 255, 255, int(alpha))
+        return QColor(40, 30, 70, min(255, int(alpha) + 20))
+    return QColor(255, 245, 255, int(alpha))
 
 
 def _target_screen_geometry() -> Any:
@@ -313,10 +361,10 @@ class OverlayBridge(QObject):
 
 
 STATUS_COLORS = {
-    "listening": QColor(52, 199, 123),
+    "listening": QColor(48, 209, 88),
     "speech": QColor(255, 159, 10),
     "thinking": QColor(255, 159, 10),
-    "executing": QColor(94, 132, 255),
+    "executing": QColor(140, 109, 255),
     "steering": QColor(255, 159, 10),
     "sleeping": QColor(140, 140, 150),
     "error": QColor(255, 69, 58),
@@ -324,7 +372,14 @@ STATUS_COLORS = {
 
 
 class OverlayWindow(QWidget):
-    def __init__(self, ink_state: InkState, bridge: OverlayBridge, show_status: bool = True) -> None:
+    def __init__(
+        self,
+        ink_state: InkState,
+        bridge: OverlayBridge,
+        show_status: bool = True,
+        *,
+        connect_status_toggle: bool = True,
+    ) -> None:
         super().__init__()
         self.ink_state = ink_state
         self.bridge = bridge
@@ -366,7 +421,7 @@ class OverlayWindow(QWidget):
         bridge.pen_mode_changed.connect(self._on_pen_mode)
         bridge.hide_requested.connect(self._on_hide)
         bridge.show_requested.connect(self._on_show)
-        if hasattr(bridge, "show_status_changed"):
+        if connect_status_toggle and hasattr(bridge, "show_status_changed"):
             bridge.show_status_changed.connect(self.set_status_enabled)
         if hasattr(bridge, "theme_changed"):
             bridge.theme_changed.connect(self._on_theme_changed)
@@ -675,7 +730,7 @@ class OverlayWindow(QWidget):
         card_rect = QRectF(cx, cy, card_w, card_h)
 
         # arrow from card edge to target
-        arrow_pen = QPen(QColor(84, 160, 255, 230), 2.6)
+        arrow_pen = QPen(QColor(150, 124, 255, 235), 2.6)
         painter.setPen(arrow_pen)
         path = QPainterPath()
         start_y = max(cy + 20.0, min(cy + card_h - 20.0, ty))
@@ -690,7 +745,7 @@ class OverlayWindow(QWidget):
         size = 9.0
         p1 = QPointF(tx - size * math.cos(ang - 0.45), ty - size * math.sin(ang - 0.45))
         p2 = QPointF(tx - size * math.cos(ang + 0.45), ty - size * math.sin(ang + 0.45))
-        painter.setBrush(QBrush(QColor(84, 160, 255, 230)))
+        painter.setBrush(QBrush(QColor(150, 124, 255, 235)))
         painter.setPen(Qt.NoPen)
         painter.drawPolygon(QPolygonF([QPointF(tx, ty), p1, p2]))
 
@@ -1248,11 +1303,10 @@ class SettingsWindow(QWidget):
         self.jpeg_quality = QSpinBox()
         self.jpeg_quality.setRange(20, 95)
         self.memory = QCheckBox("启用情景记忆（SQLite）")
-        self.show_status = QCheckBox("显示状态胶囊")
-        self.show_control_bar = QCheckBox("显示可移动控制条")
+        self.show_status = QCheckBox("在底部 Dock 显示状态")
+        self.show_control_bar = QCheckBox("显示底部 Dock")
         self.autostart = QCheckBox("登录时自动启动 DeepDive")
         self.autostart.setToolTip("登录后后台启动本地网关与客户端（写入 ~/Library/LaunchAgents）")
-        self.light_theme = QCheckBox("浅色外观（卡片与面板）")
 
         form.addRow("语音回复", self.voice)
         form.addRow("鼠标速度", self.cursor_speed)
@@ -1263,10 +1317,9 @@ class SettingsWindow(QWidget):
         form.addRow("截图最大宽度", self.image_width)
         form.addRow("JPEG 质量", self.jpeg_quality)
         form.addRow("情景记忆", self.memory)
-        form.addRow("状态胶囊", self.show_status)
-        form.addRow("控制条", self.show_control_bar)
+        form.addRow("Dock 状态", self.show_status)
+        form.addRow("底部 Dock", self.show_control_bar)
         form.addRow("登录自启", self.autostart)
-        form.addRow("外观主题", self.light_theme)
         outer.addLayout(form)
 
         hint = QLabel("修改立即生效并保存到 ~/.deepdive/prefs.json（进程环境变量优先于面板，面板优先于 .env）。")
@@ -1289,10 +1342,11 @@ class SettingsWindow(QWidget):
         self.memory.toggled.connect(self._on_change)
         self.show_status.toggled.connect(self._on_change)
         self.show_control_bar.toggled.connect(self._on_change)
-        self.light_theme.toggled.connect(self._on_change)
         self.autostart.toggled.connect(self._on_autostart_toggled)
         bridge.settings_requested.connect(self.show_settings)
         bridge.voice_reply_changed.connect(self._sync_voice_reply)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(self._on_theme_changed)
         self.hide()
 
     def _load_values(self) -> None:
@@ -1309,7 +1363,6 @@ class SettingsWindow(QWidget):
             self.memory.setChecked(bool(CONFIG.memory_enabled))
             self.show_status.setChecked(bool(CONFIG.show_status))
             self.show_control_bar.setChecked(bool(CONFIG.show_control_bar))
-            self.light_theme.setChecked(bool(getattr(CONFIG, "light_theme", False)))
             try:
                 self.autostart.setChecked(bool(autostart.is_enabled()))
             except Exception:
@@ -1330,7 +1383,6 @@ class SettingsWindow(QWidget):
             "memory_enabled": bool(self.memory.isChecked()),
             "show_status": bool(self.show_status.isChecked()),
             "show_control_bar": bool(self.show_control_bar.isChecked()),
-            "light_theme": bool(self.light_theme.isChecked()),
         }
 
     def _on_change(self, *_args: Any) -> None:
@@ -1355,37 +1407,33 @@ class SettingsWindow(QWidget):
             self.bridge.show_control_bar_changed.emit(bool(changes["show_control_bar"]))
         except Exception:
             pass
-        if "light_theme" in changes:
-            self._apply_theme()
-            try:
-                self.bridge.theme_changed.emit(bool(changes["light_theme"]))
-            except Exception:
-                pass
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self._apply_theme()
 
     def _apply_theme(self) -> None:
         if _is_light():
             self.setStyleSheet(
-                "QWidget { background: #f7f8fb; color: #1a1c24; font-size: 13px; }"
+                "QWidget { background: #f7f4fc; color: #1a1c24; font-size: 13px; }"
                 "QLabel#title { font-size: 17px; font-weight: 600; }"
                 "QLabel#hint { color: #5f667d; font-size: 11px; }"
                 "QCheckBox { spacing: 8px; }"
                 "QSpinBox, QDoubleSpinBox { background: #ffffff; color: #1a1c24; "
                 "border: 1px solid #c6ccda; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
-                "QPushButton { background: #3a7cff; color: #ffffff; border: none; "
+                "QPushButton { background: #7c5cff; color: #ffffff; border: none; "
                 "border-radius: 8px; padding: 6px 18px; }"
-                "QPushButton:hover { background: #2f6ef0; }"
+                "QPushButton:hover { background: #6a4ae6; }"
             )
         else:
             self.setStyleSheet(
-                "QWidget { background: #171922; color: #eef0f6; font-size: 13px; }"
+                "QWidget { background: #1c1828; color: #eef0f6; font-size: 13px; }"
                 "QLabel#title { font-size: 17px; font-weight: 600; }"
                 "QLabel#hint { color: #9aa0b4; font-size: 11px; }"
                 "QCheckBox { spacing: 8px; }"
-                "QSpinBox, QDoubleSpinBox { background: #232634; color: #ffffff; "
-                "border: 1px solid #3a3f52; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
-                "QPushButton { background: #3a7cff; color: #ffffff; border: none; "
+                "QSpinBox, QDoubleSpinBox { background: #2c283c; color: #ffffff; "
+                "border: 1px solid #4a4266; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
+                "QPushButton { background: #7c5cff; color: #ffffff; border: none; "
                 "border-radius: 8px; padding: 6px 18px; }"
-                "QPushButton:hover { background: #4d8bff; }"
+                "QPushButton:hover { background: #8f73ff; }"
             )
 
     def _on_autostart_toggled(self, checked: bool) -> None:
@@ -1446,10 +1494,68 @@ class SettingsWindow(QWidget):
         super().keyPressEvent(event)
 
 
-class DeepDiveHub(QWidget):
-    """Refined frameless menu-bar hub panel (left/right click the tray icon)."""
+class _SwitchRow(QPushButton):
+    """Checkable settings row with a custom painted iOS-style switch."""
 
-    WIDTH = 372
+    def __init__(self, label: str) -> None:
+        super().__init__("")
+        self._label = label
+        self._hover = False
+        self.setCheckable(True)
+        self.setFixedHeight(42)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def enterEvent(self, event: Any) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            bg = QColor(242, 244, 249) if light else QColor(255, 255, 255, 10)
+            if self._hover:
+                bg = QColor(235, 240, 250) if light else QColor(255, 255, 255, 18)
+            border = QColor(222, 228, 240) if light else QColor(255, 255, 255, 18)
+            p.setPen(QPen(border, 1.0))
+            p.setBrush(QBrush(bg))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 11.0, 11.0)
+            fg = QColor(28, 30, 38) if light else QColor(223, 226, 234)
+            font = QFont("PingFang SC", 12)
+            font.setWeight(QFont.Weight.Medium)
+            p.setFont(font)
+            p.setPen(fg)
+            p.drawText(QRectF(14.0, 0.0, w - 70.0, h), Qt.AlignVCenter | Qt.AlignLeft, self._label)
+            # switch track
+            tw, th = 36.0, 20.0
+            tx = w - tw - 14.0
+            ty = (h - th) / 2.0
+            checked = self.isChecked()
+            track = QColor(58, 124, 255) if checked else (QColor(198, 204, 218) if light else QColor(64, 68, 82))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(track))
+            p.drawRoundedRect(QRectF(tx, ty, tw, th), th / 2.0, th / 2.0)
+            knob_x = tx + tw - 10.0 if checked else tx + 10.0
+            p.setBrush(QBrush(QColor(255, 255, 255)))
+            p.drawEllipse(QPointF(knob_x, h / 2.0), 8.0, 8.0)
+        finally:
+            p.end()
+
+
+class DeepDiveHub(QWidget):
+    """Magpie-style compact menu-bar hub: tabs + action tiles + switches."""
+
+    WIDTH = 380
 
     def __init__(self, bridge: OverlayBridge) -> None:
         super().__init__()
@@ -1495,26 +1601,27 @@ class DeepDiveHub(QWidget):
         card.setObjectName("card")
         try:
             shadow = QGraphicsDropShadowEffect(card)
-            shadow.setBlurRadius(40)
-            shadow.setOffset(0, 12)
-            shadow.setColor(QColor(0, 0, 0, 130))
+            shadow.setBlurRadius(42)
+            shadow.setOffset(0, 14)
+            shadow.setColor(QColor(0, 0, 0, 140))
             card.setGraphicsEffect(shadow)
         except Exception:
             pass
         root.addWidget(card)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 14, 14, 12)
-        lay.setSpacing(10)
+        lay.setSpacing(12)
 
         head = QHBoxLayout()
-        head.setSpacing(9)
-        logo = QLabel("D")
+        head.setSpacing(10)
+        logo = QLabel()
         logo.setObjectName("logo")
-        logo.setFixedSize(30, 30)
+        logo.setFixedSize(36, 36)
         logo.setAlignment(Qt.AlignCenter)
+        logo.setPixmap(_brand_pixmap(36))
         head.addWidget(logo)
         tv = QVBoxLayout()
-        tv.setSpacing(0)
+        tv.setSpacing(1)
         title = QLabel("DeepDive")
         title.setObjectName("title")
         subtitle = QLabel(f"桌面副驾驶 · v{__version__}")
@@ -1530,6 +1637,37 @@ class DeepDiveHub(QWidget):
         head.addWidget(self.status_label, 0, Qt.AlignVCenter)
         lay.addLayout(head)
 
+        # segmented tabs (Magpie style)
+        tabbar = QFrame()
+        tabbar.setObjectName("tabBar")
+        tl = QHBoxLayout(tabbar)
+        tl.setContentsMargins(3, 3, 3, 3)
+        tl.setSpacing(2)
+        self._tab_group = QButtonGroup(self)
+        self._tab_group.setExclusive(True)
+        self.btn_tab_actions = QPushButton("操作")
+        self.btn_tab_memory = QPushButton("记忆")
+        self.btn_tab_settings = QPushButton("设置")
+        for i, b in enumerate((self.btn_tab_actions, self.btn_tab_memory, self.btn_tab_settings)):
+            b.setObjectName("tab")
+            b.setCheckable(True)
+            b.setFixedHeight(32)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(lambda _c=False, idx=i: self._switch_tab(idx))
+            self._tab_group.addButton(b, i)
+            tl.addWidget(b, 1)
+        self.btn_tab_actions.setChecked(True)
+        lay.addWidget(tabbar)
+
+        self.stack = QStackedWidget()
+        lay.addWidget(self.stack)
+
+        # -- page 0: actions ------------------------------------------------
+        page_actions = QWidget()
+        pa = QVBoxLayout(page_actions)
+        pa.setContentsMargins(0, 0, 0, 0)
+        pa.setSpacing(10)
         quick = QHBoxLayout()
         quick.setSpacing(8)
         self.btn_awake = self._tile("聆听中\n⌥S")
@@ -1537,31 +1675,13 @@ class DeepDiveHub(QWidget):
         self.btn_text = self._tile("文字指令\n⌥T")
         for b in (self.btn_awake, self.btn_pen, self.btn_text):
             quick.addWidget(b, 1)
-        lay.addLayout(quick)
+        pa.addLayout(quick)
 
-        toggles = QHBoxLayout()
-        toggles.setSpacing(8)
-        self.btn_voice = QPushButton("语音朗读 · 关")
-        self.btn_voice.setObjectName("toggle")
-        self.btn_voice.setCheckable(True)
-        self.btn_voice.setFixedHeight(30)
-        self.btn_voice.setCursor(Qt.PointingHandCursor)
-        self.btn_voice.setFocusPolicy(Qt.NoFocus)
-        self.btn_theme = QPushButton("浅色外观 · 关")
-        self.btn_theme.setObjectName("toggle")
-        self.btn_theme.setCheckable(True)
-        self.btn_theme.setFixedHeight(30)
-        self.btn_theme.setCursor(Qt.PointingHandCursor)
-        self.btn_theme.setFocusPolicy(Qt.NoFocus)
-        toggles.addWidget(self.btn_voice, 1)
-        toggles.addWidget(self.btn_theme, 1)
-        lay.addLayout(toggles)
-
-        lay.addWidget(self._section("会话控制"))
+        pa.addWidget(self._section("会话控制"))
         group = QFrame()
         group.setObjectName("group")
         gl = QHBoxLayout(group)
-        gl.setContentsMargins(4, 3, 4, 3)
+        gl.setContentsMargins(4, 4, 4, 4)
         gl.setSpacing(2)
         self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止")
@@ -1570,46 +1690,86 @@ class DeepDiveHub(QWidget):
             b.setObjectName("groupbtn")
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
-            b.setFixedHeight(30)
+            b.setFixedHeight(36)
             gl.addWidget(b, 1)
-        lay.addWidget(group)
+        pa.addWidget(group)
+        pa.addStretch(1)
+        self.stack.addWidget(page_actions)
 
-        lay.addWidget(self._section("记忆与工具"))
+        # -- page 1: memory -------------------------------------------------
+        page_mem = QWidget()
+        pm = QVBoxLayout(page_mem)
+        pm.setContentsMargins(0, 0, 0, 0)
+        pm.setSpacing(2)
+        mem_note = QLabel("本地情景记忆（SQLite），默认保留最近 7 天，不含截图与音频。")
+        mem_note.setObjectName("note")
+        mem_note.setWordWrap(True)
+        pm.addWidget(mem_note)
+        self.btn_mem_show = QPushButton("查看近期记忆")
+        self.btn_mem_search = QPushButton("查找记忆…")
+        self.btn_usage = QPushButton("今日用量")
+        self.btn_mem_clear = QPushButton("清除记忆与上下文")
+        for b in (self.btn_mem_show, self.btn_mem_search, self.btn_usage, self.btn_mem_clear):
+            b.setObjectName("row")
+            b.setFixedHeight(38)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            pm.addWidget(b)
+        pm.addStretch(1)
+        self.stack.addWidget(page_mem)
+
+        # -- page 2: settings ----------------------------------------------
+        page_set = QWidget()
+        ps = QVBoxLayout(page_set)
+        ps.setContentsMargins(0, 0, 0, 0)
+        ps.setSpacing(7)
+        self.btn_voice = _SwitchRow("语音朗读回复")
+        self.btn_appearance = QPushButton("外观　跟随系统")
+        self.btn_appearance.setObjectName("settingRow")
+        self.btn_appearance.setFixedHeight(42)
+        self.btn_appearance.setCursor(Qt.PointingHandCursor)
+        self.btn_appearance.setFocusPolicy(Qt.NoFocus)
+        ps.addWidget(self.btn_voice)
+        ps.addWidget(self.btn_appearance)
+        ps.addWidget(self._section("工具"))
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(2)
         grid.setVerticalSpacing(1)
-        self.btn_mem_show = QPushButton("查看记忆")
-        self.btn_mem_search = QPushButton("查找记忆…")
-        self.btn_mem_clear = QPushButton("清除记忆")
+        self.btn_permissions = QPushButton("权限与设备")
         self.btn_settings = QPushButton("设置…")
         self.btn_diag = QPushButton("自检 / 状态")
         self.btn_help = QPushButton("使用帮助")
-        self.btn_clear = QPushButton("清除 / 停止")
         self.btn_quit = QPushButton("退出 DeepDive")
         buttons = (
-            self.btn_mem_show,
-            self.btn_mem_search,
-            self.btn_mem_clear,
+            self.btn_permissions,
             self.btn_settings,
             self.btn_diag,
             self.btn_help,
-            self.btn_clear,
             self.btn_quit,
         )
         for i, b in enumerate(buttons):
             b.setObjectName("row")
-            b.setFixedHeight(30)
+            b.setFixedHeight(36)
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
             grid.addWidget(b, i // 2, i % 2)
         self.btn_quit.setObjectName("rowQuit")
-        lay.addLayout(grid)
+        ps.addLayout(grid)
+        ps.addStretch(1)
+        self.stack.addWidget(page_set)
+        self.stack.setCurrentIndex(0)
 
         hint = QLabel("⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除")
         hint.setObjectName("hint")
         hint.setAlignment(Qt.AlignCenter)
         lay.addWidget(hint)
+
+    def _switch_tab(self, idx: int) -> None:
+        idx = max(0, min(int(idx), self.stack.count() - 1))
+        self.stack.setCurrentIndex(idx)
+        for i, b in enumerate((self.btn_tab_actions, self.btn_tab_memory, self.btn_tab_settings)):
+            b.setChecked(i == idx)
 
     def _bind_bridge(self) -> None:
         b = self.bridge
@@ -1623,17 +1783,18 @@ class DeepDiveHub(QWidget):
         self.btn_pen.clicked.connect(self._act_pen)
         self.btn_text.clicked.connect(self._act_text)
         self.btn_voice.clicked.connect(self._act_voice)
-        self.btn_theme.clicked.connect(self._act_theme)
+        self.btn_appearance.clicked.connect(self._act_appearance)
         self.btn_pause.clicked.connect(self._act_pause)
         self.btn_stop.clicked.connect(self._act_stop)
         self.btn_end.clicked.connect(self._act_end)
         self.btn_mem_show.clicked.connect(lambda: self._send_and_hide("memory_show"))
         self.btn_mem_search.clicked.connect(lambda: self._send_and_hide("memory_search"))
+        self.btn_usage.clicked.connect(lambda: self._send_and_hide("usage"))
         self.btn_mem_clear.clicked.connect(lambda: self._send_and_hide("memory_reset"))
         self.btn_settings.clicked.connect(self._act_settings)
+        self.btn_permissions.clicked.connect(lambda: self._send_and_hide("permissions"))
         self.btn_diag.clicked.connect(lambda: self._send_and_hide("diagnose"))
         self.btn_help.clicked.connect(lambda: self._send_and_hide("help"))
-        self.btn_clear.clicked.connect(lambda: self._send_and_hide("escape"))
         self.btn_quit.clicked.connect(self._act_quit)
 
     # -- actions -----------------------------------------------------------
@@ -1651,18 +1812,25 @@ class DeepDiveHub(QWidget):
     def _act_voice(self) -> None:
         self.bridge.send_hub_action("voice_reply_toggle")
 
-    def _act_theme(self) -> None:
-        new = not bool(getattr(CONFIG, "light_theme", False))
+    def _act_appearance(self) -> None:
+        cur = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
+        order = ["auto", "light", "dark"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
         try:
-            CONFIG.light_theme = new
+            CONFIG.appearance = nxt
         except Exception:
             pass
         try:
-            save_prefs({"light_theme": new}, CONFIG.data_dir / "prefs.json")
+            save_prefs({"appearance": nxt}, CONFIG.data_dir / "prefs.json")
         except Exception:
             pass
+        if hasattr(CONFIG, "light_theme"):
+            try:
+                CONFIG.light_theme = nxt == "light" if nxt != "auto" else _system_is_light()
+            except Exception:
+                pass
         try:
-            self.bridge.theme_changed.emit(new)
+            self.bridge.theme_changed.emit(_is_light())
         except Exception:
             pass
         self._apply_theme()
@@ -1716,7 +1884,8 @@ class DeepDiveHub(QWidget):
 
     def _on_status(self, text: str) -> None:
         self._status_text = text or "DeepDive"
-        self._awake = not ("休眠" in text or "sleep" in text.lower())
+        main = self._status_text.split("(")[0].split("（")[0]
+        self._awake = not ("休眠" in main or "sleep" in main.lower())
         self._paint_status()
 
     def _paint_status(self) -> None:
@@ -1754,11 +1923,10 @@ class DeepDiveHub(QWidget):
 
     def _refresh_toggles(self) -> None:
         voice = bool(getattr(CONFIG, "voice_reply", False))
-        light = bool(getattr(CONFIG, "light_theme", False))
         self.btn_voice.setChecked(voice)
-        self.btn_voice.setText(f"语音朗读 · {'开' if voice else '关'}")
-        self.btn_theme.setChecked(light)
-        self.btn_theme.setText(f"浅色外观 · {'开' if light else '关'}")
+        mode = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
+        label = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}.get(mode, "跟随系统")
+        self.btn_appearance.setText(f"外观　{label}  ›")
 
     def _refresh_state(self) -> None:
         self._refresh_awake()
@@ -1774,55 +1942,71 @@ class DeepDiveHub(QWidget):
     def _apply_theme(self) -> None:
         if _is_light():
             self.setStyleSheet(
-                "QFrame#card { background: rgba(248,249,252,250); border: 1px solid rgba(30,36,50,30); border-radius: 18px; }"
-                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 8px; font-size: 15px; font-weight: 700; }"
-                "QLabel#title { font-size: 15px; font-weight: 600; color: #1c1e26; background: transparent; }"
-                "QLabel#subtitle { font-size: 10px; color: #7a8196; background: transparent; }"
-                "QLabel#status { font-size: 11px; font-weight: 500; color: #333746; background: rgba(20,26,40,14); border-radius: 10px; padding: 4px 10px; }"
-                "QLabel#section { font-size: 10px; font-weight: 600; color: #868da2; padding-left: 2px; background: transparent; }"
-                "QLabel#hint { font-size: 10px; color: #8a90a3; background: transparent; }"
-                "QPushButton { outline: none; border: none; color: #1c1e26; }"
-                "QPushButton#tile { background: rgba(20,26,40,8); border: 1px solid rgba(20,26,40,20); border-radius: 10px; padding: 4px 6px; font-size: 12px; font-weight: 500; }"
-                "QPushButton#tile:hover { background: rgba(58,124,255,24); border-color: rgba(58,124,255,80); }"
-                "QPushButton#tile:checked { background: rgba(58,124,255,34); border-color: rgba(58,124,255,120); color: #1f5fd6; }"
-                "QPushButton#toggle { background: transparent; border: 1px solid rgba(20,26,40,24); border-radius: 10px; padding: 4px 10px; font-size: 11px; font-weight: 500; color: #5b6276; }"
-                "QPushButton#toggle:hover { background: rgba(20,26,40,10); color: #1c1e26; }"
-                "QPushButton#toggle:checked { background: rgba(58,124,255,30); border-color: rgba(58,124,255,110); color: #1f5fd6; }"
-                "QFrame#group { background: rgba(20,26,40,8); border: 1px solid rgba(20,26,40,16); border-radius: 11px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 500; color: #363b4a; }"
-                "QPushButton#groupbtn:hover { background: rgba(20,26,40,14); color: #11131a; }"
+                "QWidget { font-family: \"PingFang SC\"; }"
+                "QFrame#card { background: rgba(250,248,255,224); border: 1px solid rgba(40,30,70,28); border-radius: 18px; }"
+                "QLabel#logo { background: transparent; }"
+                "QLabel#title { font-size: 19px; font-weight: 600; color: #1c1e26; background: transparent; }"
+                "QLabel#subtitle { font-size: 11px; color: #7a8196; background: transparent; }"
+                "QLabel#status { font-size: 12px; font-weight: 500; color: #2f3442; background: rgba(30,20,52,10); border-radius: 12px; padding: 5px 11px; }"
+                "QLabel#section { font-size: 11px; font-weight: 500; color: #868da2; padding-left: 2px; background: transparent; }"
+                "QLabel#note { font-size: 11px; color: #7f869c; background: transparent; padding: 2px 2px 6px 2px; }"
+                "QLabel#hint { font-size: 10px; color: #9399ab; background: transparent; }"
+                "QFrame#tabBar { background: rgba(30,20,52,8); border-radius: 12px; }"
+                "QPushButton { outline: none; border: none; color: #1c1e26; font-family: \"PingFang SC\"; }"
+                "QPushButton#tab { background: transparent; border-radius: 9px; font-size: 13px; font-weight: 500; color: #7e859a; }"
+                "QPushButton#tab:hover { color: #3a3f4f; }"
+                "QPushButton#tab:checked { background: #ffffff; color: #1c1e26; border: 1px solid rgba(30,20,52,16); }"
+                "QPushButton#settingRow { background: rgba(250,248,255,170); border: 1px solid rgba(255,255,255,220); border-radius: 12px; padding: 4px 14px; font-size: 13px; font-weight: 500; color: #1c1e26; text-align: left; }"
+                "QPushButton#settingRow:hover { background: rgba(255,255,255,225); border-color: rgba(124,92,255,120); }"
+                "QPushButton#tile { background: rgba(255,255,255,215); border: 1px solid #e0e5ef; border-radius: 12px; padding: 6px; font-size: 13px; font-weight: 500; color: #242735; }"
+                "QPushButton#tile:hover { background: #f1edff; border-color: #b6a0ff; }"
+                "QPushButton#tile:checked { background: #eee8ff; border-color: #a892ff; color: #6a4ae6; }"
+                "QFrame#group { background: rgba(30,20,52,8); border: 1px solid rgba(30,20,52,14); border-radius: 12px; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 4px 10px; font-size: 13px; font-weight: 500; color: #363b4a; }"
+                "QPushButton#groupbtn:hover { background: rgba(30,20,52,12); color: #11131a; }"
                 "QPushButton#groupbtn:disabled { color: #b3b8c7; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #2b2f3c; }"
-                "QPushButton#row:hover { background: rgba(20,26,40,14); color: #11131a; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #d2453b; }"
-                "QPushButton#rowQuit:hover { background: rgba(210,69,59,26); }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #2b2f3c; }"
+                "QPushButton#row:hover { background: rgba(30,20,52,12); color: #11131a; }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #d2453b; }"
+                "QPushButton#rowQuit:hover { background: rgba(210,69,59,24); }"
             )
         else:
             self.setStyleSheet(
-                "QFrame#card { background: rgba(27,28,33,250); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }"
-                "QLabel#logo { background: #3a7cff; color: #ffffff; border-radius: 8px; font-size: 15px; font-weight: 700; }"
-                "QLabel#title { font-size: 15px; font-weight: 600; color: #f1f2f6; background: transparent; }"
-                "QLabel#subtitle { font-size: 10px; color: #868c9c; background: transparent; }"
-                "QLabel#status { font-size: 11px; font-weight: 500; color: #d3d6df; background: rgba(255,255,255,12); border-radius: 10px; padding: 4px 10px; }"
-                "QLabel#section { font-size: 10px; font-weight: 600; color: #7c8190; padding-left: 2px; background: transparent; }"
-                "QLabel#hint { font-size: 10px; color: #6c7080; background: transparent; }"
-                "QPushButton { outline: none; border: none; color: #dfe2ea; }"
-                "QPushButton#tile { background: rgba(255,255,255,8); border: 1px solid rgba(255,255,255,18); border-radius: 10px; padding: 4px 6px; font-size: 12px; font-weight: 500; color: #dfe2ea; }"
-                "QPushButton#tile:hover { background: rgba(255,255,255,16); border-color: rgba(255,255,255,30); color: #ffffff; }"
-                "QPushButton#tile:checked { background: rgba(58,124,255,40); border-color: rgba(110,160,255,140); color: #dbe8ff; }"
-                "QPushButton#toggle { background: transparent; border: 1px solid rgba(255,255,255,20); border-radius: 10px; padding: 4px 10px; font-size: 11px; font-weight: 500; color: #a9afbd; }"
-                "QPushButton#toggle:hover { background: rgba(255,255,255,10); color: #eef0f5; }"
-                "QPushButton#toggle:checked { background: rgba(58,124,255,34); border-color: rgba(110,160,255,130); color: #cfe0ff; }"
-                "QFrame#group { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,12); border-radius: 11px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 500; color: #c5c9d4; }"
+                "QWidget { font-family: \"PingFang SC\"; }"
+                "QFrame#card { background: rgba(30,28,42,214); border: 1px solid rgba(255,255,255,20); border-radius: 18px; }"
+                "QLabel#logo { background: transparent; }"
+                "QLabel#title { font-size: 19px; font-weight: 600; color: #f2f3f7; background: transparent; }"
+                "QLabel#subtitle { font-size: 11px; color: #8b91a2; background: transparent; }"
+                "QLabel#status { font-size: 12px; font-weight: 500; color: #e4e6ee; background: rgba(255,255,255,14); border-radius: 12px; padding: 5px 11px; }"
+                "QLabel#section { font-size: 11px; font-weight: 500; color: #858b9c; padding-left: 2px; background: transparent; }"
+                "QLabel#note { font-size: 11px; color: #7f8698; background: transparent; padding: 2px 2px 6px 2px; }"
+                "QLabel#hint { font-size: 10px; color: #6f7484; background: transparent; }"
+                "QFrame#tabBar { background: rgba(255,255,255,8); border-radius: 12px; }"
+                "QPushButton { outline: none; border: none; color: #dfe2ea; font-family: \"PingFang SC\"; }"
+                "QPushButton#tab { background: transparent; border-radius: 9px; font-size: 13px; font-weight: 500; color: #8b91a2; }"
+                "QPushButton#tab:hover { color: #c9cdd8; }"
+                "QPushButton#tab:checked { background: #2f3138; color: #f3f4f8; border: 1px solid rgba(255,255,255,16); }"
+                "QPushButton#settingRow { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 12px; padding: 4px 14px; font-size: 13px; font-weight: 500; color: #e4e6ee; text-align: left; }"
+                "QPushButton#settingRow:hover { background: rgba(255,255,255,30); border-color: rgba(200,184,255,90); color: #ffffff; }"
+                "QPushButton#tile { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 12px; padding: 6px; font-size: 13px; font-weight: 500; color: #e8eaf1; }"
+                "QPushButton#tile:hover { background: rgba(255,255,255,32); border-color: rgba(255,255,255,46); color: #ffffff; }"
+                "QPushButton#tile:checked { background: rgba(124,92,255,40); border-color: rgba(166,144,255,140); color: #dbe8ff; }"
+                "QFrame#group { background: #22232a; border: 1px solid rgba(255,255,255,12); border-radius: 12px; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 4px 10px; font-size: 13px; font-weight: 500; color: #c9cdd8; }"
                 "QPushButton#groupbtn:hover { background: rgba(255,255,255,14); color: #ffffff; }"
-                "QPushButton#groupbtn:disabled { color: #505664; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #d5d8e1; }"
+                "QPushButton#groupbtn:disabled { color: #555b69; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #d9dce5; }"
                 "QPushButton#row:hover { background: rgba(255,255,255,12); color: #ffffff; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: #e56b63; }"
-                "QPushButton#rowQuit:hover { background: rgba(255,90,80,24); }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #e5675f; }"
+                "QPushButton#rowQuit:hover { background: rgba(255,90,80,26); }"
             )
         self._paint_status()
+        for w in (getattr(self, "btn_voice", None), getattr(self, "btn_appearance", None)):
+            if w is not None:
+                try:
+                    w.update()
+                except Exception:
+                    pass
 
     # -- show / hide animation --------------------------------------------
     def _place_near(self, anchor: QRect | None) -> None:
@@ -1959,6 +2143,464 @@ class DeepDiveHub(QWidget):
         super().keyPressEvent(event)
 
 
+class CommandDockWindow(QWidget):
+    """Unified bottom command dock: status + voice/text input + stop, above the Dock."""
+
+    WIDTH = 560
+    HEIGHT = 50
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._busy = False
+        self._paused = False
+        self._awake = bool(getattr(CONFIG, "start_awake", True))
+        self._visible_pref = bool(getattr(CONFIG, "show_control_bar", True))
+        self._show_status = bool(getattr(CONFIG, "show_status", True))
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("DeepDive Dock")
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        card = QFrame(self)
+        card.setObjectName("dockCard")
+        try:
+            shadow = QGraphicsDropShadowEffect(card)
+            shadow.setBlurRadius(28)
+            shadow.setOffset(0, 8)
+            shadow.setColor(QColor(0, 0, 0, 110))
+            card.setGraphicsEffect(shadow)
+        except Exception:
+            pass
+        root.addWidget(card)
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(10, 7, 8, 7)
+        lay.setSpacing(8)
+
+        self.logo = QLabel()
+        self.logo.setObjectName("dockLogo")
+        self.logo.setFixedSize(28, 28)
+        self.logo.setPixmap(_brand_pixmap(28))
+        lay.addWidget(self.logo)
+
+        self.status_label = QLabel("● 聆听")
+        self.status_label.setObjectName("dockStatus")
+        self.status_label.setTextFormat(Qt.RichText)
+        self.status_label.setFixedWidth(58)
+        lay.addWidget(self.status_label)
+
+        self.edit = QLineEdit()
+        self.edit.setObjectName("dockEdit")
+        self.edit.setPlaceholderText("说或输入指令…  ⌥T 唤起")
+        self.edit.setFixedHeight(34)
+        self.edit.setClearButtonEnabled(False)
+        self.edit.installEventFilter(self)
+        lay.addWidget(self.edit, 1)
+
+        self.btn_listen = QPushButton("休眠")
+        self.btn_listen.setObjectName("dockBtn")
+        self.btn_listen.setFixedHeight(32)
+        self.btn_listen.setCursor(Qt.PointingHandCursor)
+        self.btn_listen.setFocusPolicy(Qt.NoFocus)
+        self.btn_listen.setToolTip("唤醒 / 休眠 (⌥S)")
+        self.btn_listen.clicked.connect(lambda: self.bridge.send_hub_action("awake"))
+        lay.addWidget(self.btn_listen)
+
+        self.btn_stop = QPushButton("停")
+        self.btn_stop.setObjectName("dockStop")
+        self.btn_stop.setFixedSize(36, 32)
+        self.btn_stop.setCursor(Qt.PointingHandCursor)
+        self.btn_stop.setFocusPolicy(Qt.NoFocus)
+        self.btn_stop.setToolTip("停止当前任务 (Esc)")
+        self.btn_stop.clicked.connect(lambda: self.bridge.send_hub_action("escape"))
+        self.btn_stop.hide()
+        lay.addWidget(self.btn_stop)
+
+        self._bind()
+        self._apply_theme()
+        self._refresh()
+        self._place()
+
+    def _bind(self) -> None:
+        b = self.bridge
+        b.status_changed.connect(self._on_status)
+        b.busy_changed.connect(self._on_busy)
+        b.paused_changed.connect(self._on_paused)
+        b.theme_changed.connect(self._on_theme)
+        if hasattr(b, "show_status_changed"):
+            b.show_status_changed.connect(self.set_status_enabled)
+        if hasattr(b, "show_control_bar_changed"):
+            b.show_control_bar_changed.connect(self.set_bar_visible)
+        b.text_input_requested.connect(self.show_input)
+        if hasattr(b, "text_input_prefill"):
+            b.text_input_prefill.connect(self.show_input_with_prefill)
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if obj is self.edit:
+            if event.type() == QEvent.Type.KeyPress:
+                if event.key() == Qt.Key_Escape:
+                    self.edit.clear()
+                    self.edit.clearFocus()
+                    self.clearFocus()
+                    self.bridge.text_input_visibility.emit(False)
+                    return True
+                if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                    self._submit()
+                    return True
+            elif event.type() == QEvent.Type.FocusIn:
+                self.bridge.text_input_visibility.emit(True)
+            elif event.type() == QEvent.Type.FocusOut:
+                self.bridge.text_input_visibility.emit(False)
+        return super().eventFilter(obj, event)
+
+    def _submit(self) -> None:
+        text = self.edit.text().strip()
+        if not text:
+            return
+        self.edit.clear()
+        self.edit.clearFocus()
+        try:
+            self.bridge.text_input_visibility.emit(False)
+        except Exception:
+            pass
+        self.bridge.emit_text(text)
+
+    def show_input(self) -> None:
+        if not self._visible_pref:
+            return
+        self.show()
+        self._place()
+        self.raise_()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+        self.activateWindow()
+        self.edit.setFocus(Qt.OtherFocusReason)
+        self.edit.selectAll()
+        try:
+            self.bridge.text_input_visibility.emit(True)
+        except Exception:
+            pass
+
+    def show_input_with_prefill(self, prefill: str) -> None:
+        self.show_input()
+        text = str(prefill or "")
+        self.edit.setText(text)
+        self.edit.setCursorPosition(len(text))
+
+    def submit_text(self, text: str) -> None:
+        self.edit.setText(str(text or ""))
+        self._submit()
+
+    def _on_status(self, text: str) -> None:
+        self._status_text = text or ""
+        main = self._status_text.split("(")[0].split("（")[0]
+        self._awake = not ("休眠" in main or "sleep" in main.lower())
+        self._paint_status()
+        self.btn_listen.setText("休眠" if self._awake else "唤醒")
+
+    def _paint_status(self) -> None:
+        text = getattr(self, "_status_text", "") or "DeepDive 聆听中"
+        key = DeepDiveHub._status_key(text)
+        col = STATUS_COLORS.get(key, STATUS_COLORS["listening"]).name()
+        short = text.strip().split("(")[0].split("（")[0].split("·")[0].strip()
+        if short.startswith("DeepDive"):
+            short = short[len("DeepDive"):].strip()
+        short = short.replace("聆听中", "聆听")[:7] or "就绪"
+        self.status_label.setText(f'<span style="color:{col}">●</span> {short}')
+
+    def _on_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        self._refresh()
+
+    def _on_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+        self._refresh()
+
+    def _on_theme(self, *_args: Any) -> None:
+        self._apply_theme()
+
+    def _refresh(self) -> None:
+        self.btn_stop.setVisible(self._busy)
+        self.btn_listen.setText("休眠" if self._awake else "唤醒")
+        self.status_label.setVisible(self._show_status)
+        self._paint_status()
+
+    def set_status_enabled(self, enabled: bool) -> None:
+        self._show_status = bool(enabled)
+        self.status_label.setVisible(self._show_status)
+
+    def set_bar_visible(self, visible: bool) -> None:
+        self._visible_pref = bool(visible)
+        if self._visible_pref:
+            self.show()
+            self._place()
+        else:
+            self.hide()
+
+    def _place(self) -> None:
+        geo = _target_screen_available_geometry()
+        if geo is None:
+            return
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + geo.height() - self.height() - 14
+        self.move(int(x), int(y))
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._place()
+
+    def _apply_theme(self) -> None:
+        if _is_light():
+            self.setStyleSheet(
+                "QFrame#dockCard { background: rgba(250,248,255,224); border: 1px solid rgba(40,30,70,34); border-radius: 16px; }"
+                "QLabel#dockLogo { background: transparent; }"
+                "QLabel#dockStatus { font-size: 11px; font-weight: 500; color: #333746; background: transparent; }"
+                "QLineEdit#dockEdit { background: transparent; border: none; color: #1c1e26; font-size: 14px; padding: 0 4px; }"
+                "QPushButton#dockBtn { background: rgba(30,20,52,10); color: #363b4a; border: 1px solid rgba(30,20,52,20); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+                "QPushButton#dockBtn:hover { background: rgba(30,20,52,18); color: #11131a; }"
+                "QPushButton#dockStop { background: #e5484d; color: #ffffff; border: none; border-radius: 9px; font-size: 13px; font-weight: 600; }"
+                "QPushButton#dockStop:hover { background: #d93a40; }"
+            )
+            ph = QColor(120, 128, 148)
+        else:
+            self.setStyleSheet(
+                "QFrame#dockCard { background: rgba(30,28,42,214); border: 1px solid rgba(255,255,255,22); border-radius: 16px; }"
+                "QLabel#dockLogo { background: transparent; }"
+                "QLabel#dockStatus { font-size: 11px; font-weight: 500; color: #d3d6df; background: transparent; }"
+                "QLineEdit#dockEdit { background: transparent; border: none; color: #eef0f5; font-size: 14px; padding: 0 4px; }"
+                "QPushButton#dockBtn { background: rgba(255,255,255,8); color: #cfd3dd; border: 1px solid rgba(255,255,255,18); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+                "QPushButton#dockBtn:hover { background: rgba(255,255,255,16); color: #ffffff; }"
+                "QPushButton#dockStop { background: #e5484d; color: #ffffff; border: none; border-radius: 9px; font-size: 13px; font-weight: 600; }"
+                "QPushButton#dockStop:hover { background: #f25b60; }"
+            )
+            ph = QColor(122, 128, 148)
+        try:
+            pal = self.edit.palette()
+            pal.setColor(pal.ColorRole.PlaceholderText, ph)
+            self.edit.setPalette(pal)
+        except Exception:
+            pass
+
+
+class PermissionGuideWindow(QWidget):
+    """Polished onboarding window: 3-step permissions with live status + deep links."""
+
+    ROWS = (
+        ("accessibility", "辅助功能", "读取屏幕控件、全局快捷键与键鼠控制", "accessibility"),
+        ("screen", "屏幕录制", "看见你正在使用的界面并理解内容", "screen"),
+        ("microphone", "麦克风", "语音指令（未授权时仍可使用文字指令）", "microphone"),
+    )
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._row_status: dict[str, QLabel] = {}
+        self._row_btn: dict[str, QPushButton] = {}
+        self._snap: dict[str, str] = {}
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("DeepDive 权限引导")
+        self.setFixedWidth(470)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        card = QFrame(self)
+        card.setObjectName("permCard")
+        try:
+            sh = QGraphicsDropShadowEffect(card)
+            sh.setBlurRadius(36)
+            sh.setOffset(0, 10)
+            sh.setColor(QColor(0, 0, 0, 110))
+            card.setGraphicsEffect(sh)
+        except Exception:
+            pass
+        root.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 18, 18, 14)
+        lay.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        logo = QLabel()
+        logo.setObjectName("permLogo")
+        logo.setFixedSize(40, 40)
+        logo.setPixmap(_brand_pixmap(40))
+        head.addWidget(logo)
+        tv = QVBoxLayout()
+        tv.setSpacing(1)
+        t = QLabel("欢迎使用 DeepDive")
+        t.setObjectName("permTitle")
+        s = QLabel("完成以下授权，解锁完整的桌面协作体验")
+        s.setObjectName("permSub")
+        tv.addWidget(t)
+        tv.addWidget(s)
+        head.addLayout(tv)
+        head.addStretch(1)
+        lay.addLayout(head)
+
+        for key, title, desc, pane in self.ROWS:
+            row = QFrame()
+            row.setObjectName("permRow")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 10, 10, 10)
+            rl.setSpacing(10)
+            rv = QVBoxLayout()
+            rv.setSpacing(2)
+            tl = QLabel(title)
+            tl.setObjectName("permRowTitle")
+            dl = QLabel(desc)
+            dl.setObjectName("permRowDesc")
+            dl.setWordWrap(True)
+            rv.addWidget(tl)
+            rv.addWidget(dl)
+            rl.addLayout(rv, 1)
+            st = QLabel("… 检测中")
+            st.setObjectName("permStatus")
+            st.setAlignment(Qt.AlignCenter)
+            st.setMinimumWidth(66)
+            rl.addWidget(st)
+            btn = QPushButton("去授权")
+            btn.setObjectName("permBtn")
+            btn.setFixedHeight(30)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda *_a, p=pane: permissions.open_pane(p))
+            rl.addWidget(btn)
+            self._row_status[key] = st
+            self._row_btn[key] = btn
+            lay.addWidget(row)
+
+        note = QLabel("授权状态会自动刷新；若系统设置未立即生效，可点击「重新检测」或重启 DeepDive。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
+        note.setObjectName("permNote")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.btn_refresh = QPushButton("重新检测")
+        self.btn_refresh.setObjectName("permGhost")
+        self.btn_refresh.setFixedHeight(32)
+        self.btn_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh.clicked.connect(self.refresh)
+        foot.addWidget(self.btn_refresh)
+        self.btn_done = QPushButton("稍后再说")
+        self.btn_done.setObjectName("permPrimary")
+        self.btn_done.setFixedHeight(32)
+        self.btn_done.setCursor(Qt.PointingHandCursor)
+        self.btn_done.clicked.connect(self.hide)
+        foot.addWidget(self.btn_done)
+        lay.addLayout(foot)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1500)
+        self._timer.timeout.connect(self.refresh)
+        if hasattr(bridge, "theme_changed"):
+            bridge.theme_changed.connect(self._on_theme_changed)
+        self._apply_theme()
+        self.refresh()
+        self.hide()
+
+    def _on_theme_changed(self, *_args: Any) -> None:
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        if _is_light():
+            self.setStyleSheet(
+                "QFrame#permCard { background: rgba(250,248,255,224); border: 1px solid rgba(40,30,70,32); border-radius: 18px; }"
+                "QLabel#permLogo { background: transparent; }"
+                "QLabel#permTitle { font-size: 17px; font-weight: 600; color: #1c1e26; background: transparent; }"
+                "QLabel#permSub { font-size: 11px; color: #6f768c; background: transparent; }"
+                "QFrame#permRow { background: rgba(30,20,52,7); border: 1px solid rgba(30,20,52,16); border-radius: 12px; }"
+                "QLabel#permRowTitle { font-size: 13px; font-weight: 600; color: #1f2230; background: transparent; }"
+                "QLabel#permRowDesc { font-size: 11px; color: #707790; background: transparent; }"
+                "QLabel#permStatus { font-size: 11px; font-weight: 600; background: transparent; }"
+                "QLabel#permNote { font-size: 10px; color: #858ca0; background: transparent; }"
+                "QPushButton#permBtn { background: rgba(124,92,255,26); color: #6a4ae6; border: 1px solid rgba(124,92,255,90); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+                "QPushButton#permBtn:hover { background: rgba(124,92,255,40); }"
+                "QPushButton#permBtn:disabled { background: transparent; border-color: rgba(30,20,52,14); color: #9aa1b5; }"
+                "QPushButton#permGhost { background: transparent; color: #4a5167; border: 1px solid rgba(30,20,52,24); border-radius: 9px; padding: 4px 12px; font-size: 12px; }"
+                "QPushButton#permGhost:hover { background: rgba(30,20,52,12); }"
+                "QPushButton#permPrimary { background: #7c5cff; color: #ffffff; border: none; border-radius: 9px; padding: 4px 14px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#permPrimary:hover { background: #6a4ae6; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#permCard { background: rgba(30,28,42,214); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }"
+                "QLabel#permLogo { background: transparent; }"
+                "QLabel#permTitle { font-size: 17px; font-weight: 600; color: #f1f2f6; background: transparent; }"
+                "QLabel#permSub { font-size: 11px; color: #8b91a2; background: transparent; }"
+                "QFrame#permRow { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,12); border-radius: 12px; }"
+                "QLabel#permRowTitle { font-size: 13px; font-weight: 600; color: #e6e8ef; background: transparent; }"
+                "QLabel#permRowDesc { font-size: 11px; color: #868c9c; background: transparent; }"
+                "QLabel#permStatus { font-size: 11px; font-weight: 600; background: transparent; }"
+                "QLabel#permNote { font-size: 10px; color: #6c7080; background: transparent; }"
+                "QPushButton#permBtn { background: rgba(124,92,255,36); color: #cfe0ff; border: 1px solid rgba(166,144,255,120); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+                "QPushButton#permBtn:hover { background: rgba(124,92,255,54); color: #ffffff; }"
+                "QPushButton#permBtn:disabled { background: transparent; border-color: rgba(255,255,255,14); color: #6b7182; }"
+                "QPushButton#permGhost { background: transparent; color: #b6bbc8; border: 1px solid rgba(255,255,255,20); border-radius: 9px; padding: 4px 12px; font-size: 12px; }"
+                "QPushButton#permGhost:hover { background: rgba(255,255,255,10); color: #ffffff; }"
+                "QPushButton#permPrimary { background: #7c5cff; color: #ffffff; border: none; border-radius: 9px; padding: 4px 14px; font-size: 12px; font-weight: 600; }"
+                "QPushButton#permPrimary:hover { background: #6a4ae6; }"
+            )
+
+    def refresh(self) -> None:
+        snap = permissions.snapshot()
+        self._snap = snap
+        for key, _title, _desc, _pane in self.ROWS:
+            state = snap.get(key, "unknown")
+            st = self._row_status[key]
+            btn = self._row_btn[key]
+            if state == "granted":
+                st.setText("✓ 已授权")
+                st.setStyleSheet("color: #34c77b;")
+                btn.setText("已授权")
+                btn.setEnabled(False)
+            elif state == "missing":
+                st.setText("✗ 未授权")
+                st.setStyleSheet("color: #ff6b5e;")
+                btn.setText("去授权")
+                btn.setEnabled(True)
+            else:
+                st.setText("… 待确认")
+                st.setStyleSheet("color: #ffa00a;")
+                btn.setText("去授权")
+                btn.setEnabled(True)
+        all_ok = all(snap.get(k) == "granted" for k, *_ in self.ROWS)
+        self.btn_done.setText("开始使用" if all_ok else "稍后再说")
+
+    def show_guide(self) -> None:
+        self._apply_theme()
+        self.refresh()
+        geo = _target_screen_available_geometry()
+        if geo is not None:
+            self.adjustSize()
+            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + max(60, (geo.height() - self.height()) // 3))
+        self.show()
+        self.raise_()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+        self.activateWindow()
+        self._timer.start()
+
+    def hideEvent(self, event: Any) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+
 class TextInputWindow(QWidget):
     """Skydive-style mixed input: type instructions and press Enter."""
 
@@ -1990,13 +2632,13 @@ class TextInputWindow(QWidget):
     def _apply_theme_style(self) -> None:
         if _is_light():
             self._edit.setStyleSheet(
-                "QLineEdit { background: rgba(248, 249, 252, 246); color: #1a1c24; "
+                "QLineEdit { background: rgba(250, 248, 255, 224); color: #1a1c24; "
                 "border: 1px solid rgba(30, 36, 50, 80); border-radius: 16px; "
                 "padding: 8px 16px; font-size: 15px; }"
             )
         else:
             self._edit.setStyleSheet(
-                "QLineEdit { background: rgba(20, 22, 30, 240); color: #ffffff; "
+                "QLineEdit { background: rgba(28, 24, 40, 224); color: #ffffff; "
                 "border: 1px solid rgba(255, 255, 255, 80); border-radius: 16px; "
                 "padding: 8px 16px; font-size: 15px; }"
             )

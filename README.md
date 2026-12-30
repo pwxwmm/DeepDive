@@ -202,7 +202,7 @@ cp .env.example .env
 | `DEEPDIVE_IMAGE_MAX_WIDTH` | `1920` | 发给模型的截图最大宽度（800–2560；降低可加速并减少图像 token） |
 | `DEEPDIVE_SHOW_STATUS` | `1` | 是否显示右下角状态胶囊 |
 | `DEEPDIVE_SHOW_CONTROL_BAR` | `1` | 是否显示可移动会话控制条 |
-| `DEEPDIVE_LIGHT_THEME` | `0` | 1 = 浅色外观（卡片/浮层/设置/文字输入条），0 = 深色 |
+| `DEEPDIVE_APPEARANCE` | `auto` | 外观：`auto` 跟随 macOS 系统深浅色，也可 `light` / `dark`（Hub 设置页可循环切换并持久化） |
 | `DEEPDIVE_DISPLAY_INDEX` | `0` | 目标显示器索引（0 = 主屏/菜单栏屏） |
 | `DEEPDIVE_STREAM_ENABLED` | `1` | 任务期间启用有界连续屏幕流缓存 |
 | `DEEPDIVE_STREAM_INTERVAL_MS` | `550` | 屏幕流采样间隔（200–5000ms） |
@@ -293,7 +293,7 @@ open dist/DeepDive.app            # 启动本地网关 + 客户端（LSUIElement
 - [ ] 真正实时视频流式模型接入（需支持连续视频输入的模型/协议；当前为新鲜帧 + 连续屏幕流缓存）
 - [x] 记忆按时间/关键词深度回溯（`查找记忆 <关键词/昨天/最近3天>`）与今日用量速览
 - [x] 首次权限分步引导与一次性欢迎卡片
-- [x] 深色 / 浅色外观主题（浮层卡片、Toast、状态胶囊、控制条、设置面板、文字输入条）
+- [x] 外观跟随 macOS 系统深浅色（`auto` / `light` / `dark`），暮光紫晶配色 + 新鲸尾 Logo + 统一底部 Command Dock + 权限引导窗口 + 菜单栏 Hub（操作/记忆/设置 Tab）
 - [ ] 记忆截图缩略图
 - [ ] 独立分发级 `.app` 冻结打包（PyInstaller/py2app）
 - [ ] 模型侧更细粒度的语音流式直连与更低首字延迟

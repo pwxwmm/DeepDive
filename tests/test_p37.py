@@ -86,21 +86,24 @@ def test_hub_state_sync_and_pause_text(monkeypatch):
 def test_hub_theme_toggle_persists_and_emits(monkeypatch, tmp_path):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(CONFIG, "data_dir", tmp_path)
-    monkeypatch.setattr(CONFIG, "light_theme", False)
+    monkeypatch.setattr(CONFIG, "appearance", "auto")
     monkeypatch.setattr(CONFIG, "voice_reply", False)
+    monkeypatch.setattr(ov, "_system_is_light", lambda: False)
     bridge = OverlayBridge()
     hub = DeepDiveHub(bridge)
     themes: list[bool] = []
     bridge.theme_changed.connect(lambda b: themes.append(bool(b)))
-    hub.btn_theme.click()
-    assert CONFIG.light_theme is True
+    assert "跟随系统" in hub.btn_appearance.text()
+    hub.btn_appearance.click()  # auto -> light
+    assert CONFIG.appearance == "light"
     assert themes == [True]
-    assert load_prefs(tmp_path / "prefs.json")["light_theme"] is True
-    assert hub.btn_theme.isChecked() and "开" in hub.btn_theme.text()
-    assert "#f0f3fa" in hub.styleSheet() or "248,249,252" in hub.styleSheet()
-    hub.btn_theme.click()
-    assert CONFIG.light_theme is False
+    assert load_prefs(tmp_path / "prefs.json")["appearance"] == "light"
+    assert "浅色" in hub.btn_appearance.text()
+    assert "250,248,255" in hub.styleSheet()
+    hub.btn_appearance.click()  # light -> dark
+    assert CONFIG.appearance == "dark"
     assert themes == [True, False]
+    assert "深色" in hub.btn_appearance.text()
 
 
 def test_hub_placement_under_menu_bar_and_clamped_to_screen(monkeypatch):

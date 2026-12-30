@@ -58,40 +58,24 @@ if [ ! -x "$PY" ]; then
 fi
 if [ -n "$PY" ] && command -v iconutil >/dev/null 2>&1; then
   mkdir -p "$ICONSET"
-  if "$PY" - "$ICONSET" <<'PYICON'
+  if "$PY" - "$ICONSET" "$ROOT" <<'PYICON'
 import sys
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image
 except Exception:
     raise SystemExit(1)
 
 out = Path(sys.argv[1])
-base = 1024
-img = Image.new("RGBA", (base, base), (0, 0, 0, 0))
-d = ImageDraw.Draw(img)
-d.rounded_rectangle((60, 60, base - 60, base - 60), radius=220, fill=(58, 124, 255, 255))
-d.rounded_rectangle((94, 94, base - 94, base - 94), radius=188, outline=(255, 255, 255, 70), width=10)
-font = None
-for path in (
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/System/Library/Fonts/SFNS.ttf",
-    "/System/Library/Fonts/PingFang.ttc",
-):
-    try:
-        font = ImageFont.truetype(path, 600)
-        break
-    except Exception:
-        continue
-if font is None:
-    font = ImageFont.load_default()
+root = sys.argv[2]
+sys.path.insert(0, root)
 try:
-    bbox = d.textbbox((0, 0), "D", font=font)
-    w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    d.text(((base - w) / 2 - bbox[0], (base - h) / 2 - bbox[1] - 18), "D", font=font, fill=(255, 255, 255, 255))
+    from deepdive.client.brand import render_logo
+
+    img = render_logo(1024)
 except Exception:
-    pass
+    raise SystemExit(1)
 sizes = {
     "icon_16x16.png": 16,
     "icon_16x16@2x.png": 32,

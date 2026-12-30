@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  *{box-sizing:border-box;-webkit-font-smoothing:antialiased;}
+  body{margin:0;font-family:"SF Pro Text","PingFang SC",-apple-system,sans-serif;background:#eceff4;color:#1d1d1f;}
+  .canvas{display:flex;gap:34px;padding:32px;width:1620px;background:#dfe3ea;}
+  .theme{flex:1;border-radius:28px;padding:22px;position:relative;overflow:hidden;border:1px solid rgba(0,0,0,.08);}
+  /* desktop wallpaper backgrounds to show glass */
+  .theme.light{background:
+      radial-gradient(520px 340px at 12% 8%,#ffd4c9 0%,transparent 60%),
+      radial-gradient(620px 460px at 88% 12%,#c9dcff 0%,transparent 62%),
+      radial-gradient(560px 480px at 45% 96%,#c8f0e2 0%,transparent 60%),
+      linear-gradient(135deg,#f3f0ea,#e7edf8 55%,#f7f2f1);color:#1d1d1f;}
+  .theme.dark{background:
+      radial-gradient(520px 340px at 12% 8%,#3a2a55 0%,transparent 62%),
+      radial-gradient(620px 460px at 88% 12%,#14324f 0%,transparent 62%),
+      radial-gradient(560px 480px at 45% 96%,#143f3a 0%,transparent 60%),
+      linear-gradient(135deg,#14161d,#171b25 55%,#19161d);color:rgba(255,255,255,.92);}
+  .theme-tag{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.02em;
+    padding:5px 12px;border-radius:999px;margin-bottom:14px;}
+  .light .theme-tag{background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.8);color:#4b4f5c;backdrop-filter:blur(20px);}
+  .dark .theme-tag{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.16);color:rgba(255,255,255,.8);backdrop-filter:blur(20px);}
+  .tagdot{width:8px;height:8px;border-radius:50%;background:#30d158;}
+  .caption{font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin:18px 2px 8px;opacity:.5;}
+  /* macOS menu bar */
+  .menubar{height:36px;border-radius:12px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-size:12px;
+    backdrop-filter:blur(26px) saturate(1.8);-webkit-backdrop-filter:blur(26px) saturate(1.8);}
+  .light .menubar{background:rgba(255,255,255,.38);border:1px solid rgba(255,255,255,.5);box-shadow:0 4px 16px rgba(40,60,110,.08);}
+  .dark .menubar{background:rgba(22,24,30,.42);border:1px solid rgba(255,255,255,.12);}
+  .menubar .left,.right{display:flex;align-items:center;gap:13px;}
+  .menubar .app{font-weight:650;}
+  .glyph{display:inline-flex;width:22px;height:22px;align-items:center;justify-content:center;border-radius:6px;}
+  .glyph svg{width:19px;height:19px;}
+  .light .glyph.active{background:rgba(0,0,0,.08);} .dark .glyph.active{background:rgba(255,255,255,.14);}
+  .light .glyph svg{color:#1d1d1f;} .dark .glyph svg{color:#fff;}
+  /* Liquid Glass surface */
+  .glass{backdrop-filter:blur(34px) saturate(1.9);-webkit-backdrop-filter:blur(34px) saturate(1.9);position:relative;}
+  .light .glass{background:linear-gradient(180deg,rgba(255,255,255,.68),rgba(255,255,255,.5));border:1px solid rgba(255,255,255,.85);
+    box-shadow:0 22px 54px rgba(37,54,92,.16), 0 1px 0 rgba(255,255,255,.95) inset, 0 -1px 0 rgba(255,255,255,.35) inset;}
+  .dark .glass{background:linear-gradient(180deg,rgba(52,54,62,.62),rgba(28,30,36,.56));border:1px solid rgba(255,255,255,.16);
+    box-shadow:0 24px 60px rgba(0,0,0,.42), 0 1px 0 rgba(255,255,255,.18) inset, 0 -1px 0 rgba(255,255,255,.05) inset;}
+  .glass:before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+    background:radial-gradient(120% 70% at 20% -10%,rgba(255,255,255,.5),transparent 55%);opacity:.7;}
+  .dark .glass:before{background:radial-gradient(120% 70% at 20% -10%,rgba(255,255,255,.22),transparent 55%);opacity:.7;}
+  .glass>*{position:relative;z-index:1;}
+  /* Hub */
+  .hub{width:374px;padding:14px 14px 12px;border-radius:24px;margin:0 auto;}
+  .hub-head{display:flex;align-items:center;gap:10px;}
+  .appicon{width:36px;height:36px;border-radius:10px;flex:none;box-shadow:0 5px 14px rgba(0,105,255,.28);}
+  .appicon svg{display:block;width:100%;height:100%;}
+  .hub-title{font-size:18px;font-weight:650;letter-spacing:-.01em;line-height:1.15;}
+  .hub-sub{font-size:11px;margin-top:2px;opacity:.58;}
+  .pill{margin-left:auto;display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:500;}
+  .light .pill{background:rgba(118,118,128,.12);color:#24252b;}
+  .dark .pill{background:rgba(255,255,255,.12);color:rgba(255,255,255,.9);}
+  .dot{width:7px;height:7px;border-radius:50%;background:#30d158;box-shadow:0 0 7px rgba(48,209,88,.55);}
+  /* liquid segmented tabs */
+  .tabs{display:flex;padding:3px;border-radius:16px;margin:13px 0 12px;gap:2px;}
+  .light .tabs{background:rgba(118,118,128,.13);}
+  .dark .tabs{background:rgba(255,255,255,.08);}
+  .tab{flex:1;text-align:center;padding:7px 0;border-radius:13px;font-size:13px;font-weight:500;opacity:.58;}
+  .tab.active{opacity:1;}
+  .light .tab.active{background:linear-gradient(180deg,#fff,rgba(255,255,255,.86));border:1px solid rgba(255,255,255,.95);
+    box-shadow:0 4px 10px rgba(0,0,0,.09), 0 1px 0 #fff inset;font-weight:600;}
+  .dark .tab.active{background:linear-gradient(180deg,rgba(255,255,255,.2),rgba(255,255,255,.1));border:1px solid rgba(255,255,255,.22);
+    box-shadow:0 4px 12px rgba(0,0,0,.25), 0 1px 0 rgba(255,255,255,.22) inset;font-weight:600;}
+  /* action tiles */
+  .cards{display:flex;gap:8px;}
+  .card{flex:1;height:74px;border-radius:16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;}
+  .light .card{background:rgba(255,255,255,.5);border:1px solid rgba(255,255,255,.85);box-shadow:0 2px 8px rgba(30,50,90,.06), 0 1px 0 #fff inset;}
+  .dark .card{background:rgba(255,255,255,.075);border:1px solid rgba(255,255,255,.13);box-shadow:0 2px 8px rgba(0,0,0,.2), 0 1px 0 rgba(255,255,255,.1) inset;}
+  .card .ic{width:20px;height:20px;color:#0a84ff;opacity:.95;} .card .ic svg{width:20px;height:20px;}
+  .card .t{font-size:13px;font-weight:600;} .card .k{font-size:10px;opacity:.55;letter-spacing:.02em;}
+  .card.on{background:rgba(10,132,255,.16);border-color:rgba(10,132,255,.45);}
+  .section{font-size:11px;font-weight:600;margin:13px 3px 7px;opacity:.55;}
+  .seg{display:flex;padding:4px;gap:2px;border-radius:16px;}
+  .light .seg{background:rgba(118,118,128,.11);border:1px solid rgba(255,255,255,.55);}
+  .dark .seg{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.09);}
+  .seg .btn{flex:1;text-align:center;padding:7px 0;font-size:13px;font-weight:500;border-radius:12px;}
+  .seg .btn:hover{background:rgba(255,255,255,.25);} .dark .seg .btn:hover{background:rgba(255,255,255,.1);}
+  .seg .btn.dis{opacity:.4;} .seg .btn.stop{color:#ff453a;}
+  .foot{text-align:center;font-size:10px;opacity:.48;margin-top:12px;letter-spacing:.02em;}
+  /* switches & rows */
+  .switchrow{height:42px;border-radius:14px;display:flex;align-items:center;justify-content:space-between;padding:0 12px 0 14px;font-size:13px;font-weight:500;margin-bottom:7px;}
+  .light .switchrow{background:rgba(255,255,255,.48);border:1px solid rgba(255,255,255,.8);box-shadow:0 1px 0 #fff inset;}
+  .dark .switchrow{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.13);box-shadow:0 1px 0 rgba(255,255,255,.1) inset;}
+  .switch{width:36px;height:21px;border-radius:999px;position:relative;background:rgba(120,120,128,.38);}
+  .switch:after{content:"";position:absolute;width:17px;height:17px;border-radius:50%;background:#fff;top:2px;left:2px;box-shadow:0 1px 3px rgba(0,0,0,.35);}
+  .switch.on{background:#30d158;} .switch.on:after{left:17px;}
+  .value{font-size:12px;opacity:.55;font-weight:400;}
+  .rows{display:grid;grid-template-columns:1fr 1fr;gap:2px 6px;margin-top:2px;}
+  .rowbtn{padding:8px 10px;border-radius:11px;font-size:13px;font-weight:450;}
+  .rowbtn:hover{background:rgba(120,120,128,.12);} .rowbtn.danger{color:#ff453a;}
+  .stats{display:flex;gap:8px;margin:2px 0 7px;}
+  .stat{flex:1;border-radius:14px;padding:10px 11px;}
+  .light .stat{background:rgba(255,255,255,.48);border:1px solid rgba(255,255,255,.82);}
+  .dark .stat{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);}
+  .stat .l{font-size:10px;opacity:.55;margin-bottom:4px;} .stat .v{font-size:19px;font-weight:650;letter-spacing:-.02em;}
+  .stat .v small{font-size:10px;font-weight:500;opacity:.55;margin-left:2px;}
+  .listbtn{display:flex;align-items:center;justify-content:space-between;padding:9px 10px;border-radius:11px;font-size:13px;}
+  .listbtn:hover{background:rgba(120,120,128,.12);}
+  .note{font-size:11px;opacity:.55;line-height:1.6;padding:4px 3px 0;}
+  /* Dock */
+  .dock{width:566px;margin:0 auto;border-radius:26px;padding:7px 8px 7px 10px;display:flex;align-items:center;gap:9px;position:relative;}
+  .dock .logo{width:28px;height:28px;border-radius:8px;flex:none;}
+  .dock .status{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:550;min-width:54px;opacity:.86;}
+  .dock .input{flex:1;font-size:13px;opacity:.52;padding:0 4px;} .dock .input.filled{opacity:.95;}
+  .kbd{font-size:10px;opacity:.5;border:1px solid rgba(125,125,135,.35);border-radius:6px;padding:2px 5px;margin-right:2px;}
+  .dbtn{height:34px;padding:0 12px;display:flex;align-items:center;border-radius:999px;font-size:12px;font-weight:550;}
+  .light .dbtn{background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.9);box-shadow:0 1px 3px rgba(0,0,0,.08);}
+  .dark .dbtn{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.17);box-shadow:0 1px 0 rgba(255,255,255,.12) inset;}
+  .dstop{width:36px;height:34px;border-radius:999px;display:flex;align-items:center;justify-content:center;background:#ff453a;color:#fff;font-size:11px;box-shadow:0 4px 12px rgba(255,69,58,.32);}
+  .progress{position:absolute;left:18px;right:18px;bottom:-8px;height:2.5px;border-radius:3px;background:rgba(125,125,135,.25);overflow:hidden;}
+  .progress i{display:block;width:44%;height:100%;background:#0a84ff;border-radius:3px;}
+  .bubble{width:566px;margin:0 auto 10px;border-radius:20px;padding:12px 15px;}
+  .bubble .bt{font-size:12px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:7px;}
+  .bubble .bd{font-size:12.5px;line-height:1.65;opacity:.82;} .bubble .bd b{font-weight:650;opacity:1;}
+  .chips{display:flex;gap:8px;margin-top:10px;}
+  .chip{font-size:12px;padding:5px 12px;border-radius:999px;font-weight:550;background:rgba(10,132,255,.16);border:1px solid rgba(10,132,255,.35);color:#0a84ff;}
+  .chip.ghost{background:rgba(120,120,128,.12);border-color:rgba(120,120,128,.2);color:inherit;opacity:.78;}
+  /* Onboarding */
+  .onboard{width:470px;margin:0 auto;border-radius:26px;padding:20px 18px 16px;}
+  .ob-head{display:flex;gap:12px;align-items:center;margin-bottom:14px;}
+  .ob-head .appicon{width:44px;height:44px;border-radius:12px;}
+  .ob-title{font-size:20px;font-weight:650;letter-spacing:-.01em;} .ob-sub{font-size:12px;opacity:.58;margin-top:3px;}
+  .perm{display:flex;align-items:center;gap:12px;border-radius:16px;padding:11px 12px;margin-bottom:8px;}
+  .light .perm{background:rgba(255,255,255,.48);border:1px solid rgba(255,255,255,.82);box-shadow:0 1px 0 #fff inset;}
+  .dark .perm{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);box-shadow:0 1px 0 rgba(255,255,255,.08) inset;}
+  .pic{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:rgba(10,132,255,.14);color:#0a84ff;border:1px solid rgba(10,132,255,.22);}
+  .pic svg{width:18px;height:18px;}
+  .pt{font-size:13px;font-weight:600;} .pd{font-size:11px;opacity:.58;margin-top:2px;}
+  .state{margin-left:auto;} .ok{font-size:11px;font-weight:600;color:#30b15a;display:flex;align-items:center;gap:4px;}
+  .go{font-size:11px;font-weight:600;color:#0a84ff;background:rgba(10,132,255,.14);border:1px solid rgba(10,132,255,.3);padding:6px 11px;border-radius:999px;}
+  .ob-note{font-size:10.5px;opacity:.55;line-height:1.6;padding:4px 3px 0;}
+  .ob-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;}
+  .btn-ghost{font-size:12px;padding:7px 14px;border-radius:999px;}
+  .light .btn-ghost{background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.9);}
+  .dark .btn-ghost{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.15);}
+  .btn-primary{font-size:12px;font-weight:600;color:#fff;background:#0a84ff;border-radius:999px;padding:7px 16px;box-shadow:0 5px 14px rgba(10,132,255,.28);}
+  .hintline{font-size:11px;opacity:.55;text-align:center;margin:8px 0 0;line-height:1.5;}
+</style>
+</head>
+<body>
+<div class="canvas">
+
+  <!-- ============ LIGHT ============ -->
+  <div class="theme light">
+    <div class="theme-tag"><span class="tagdot"></span> 浅色 · 跟随系统外观 · macOS Liquid Glass</div>
+    <div class="menubar">
+      <div class="left"><span style="font-weight:600">◉</span><span class="app">DeepDive</span><span style="opacity:.55">文件 编辑 视图 窗口 帮助</span></div>
+      <div class="right">
+        <span style="opacity:.55">9:41</span>
+        <span class="glyph active"><svg viewBox="0 0 100 100"><use href="#mark"/></svg></span>
+        <span class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="6" height="6" rx="1.6"/><rect x="14" y="4" width="6" height="6" rx="1.6"/><rect x="4" y="14" width="6" height="6" rx="1.6"/><rect x="14" y="14" width="6" height="6" rx="1.6"/></svg></span>
+        <span class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 13a7 7 0 0 1 14 0v5H5z"/><path d="M9 18v-5a3 3 0 0 1 6 0v5"/></svg></span>
+      </div>
+    </div>
+
+    <div class="caption">Hub · 操作</div>
+    <div class="hub glass">
+      <div class="hub-head">
+        <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div><div class="hub-title">DeepDive</div><div class="hub-sub">桌面副驾驶 · v0.1.0</div></div>
+        <div class="pill"><span class="dot"></span> 聆听</div>
+      </div>
+      <div class="tabs"><div class="tab active">操作</div><div class="tab">记忆</div><div class="tab">设置</div></div>
+      <div class="cards">
+        <div class="card"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div><div class="t">聆听中</div><div class="k">⌥S 休眠</div></div>
+        <div class="card on"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 20l4.5-1.2L19 8.3l-3.3-3.3L5.2 15.5z"/><path d="M13.5 7l3.5 3.5"/></svg></div><div class="t">圈选讲解</div><div class="k">⌥D</div></div>
+        <div class="card"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg></div><div class="t">文字指令</div><div class="k">⌥T</div></div>
+      </div>
+      <div class="section">会话控制</div>
+      <div class="seg"><div class="btn dis">暂停</div><div class="btn dis">停止</div><div class="btn">结束会话</div></div>
+      <div class="foot">⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除</div>
+    </div>
+
+    <div class="caption">Hub · 记忆 / 设置</div>
+    <div style="display:flex;gap:10px;">
+      <div class="hub glass" style="width:181px;padding:11px 10px;">
+        <div class="stats" style="flex-direction:column;gap:6px;">
+          <div class="stat"><div class="l">今日任务</div><div class="v">12</div></div>
+          <div class="stat"><div class="l">模型请求</div><div class="v">34</div></div>
+          <div class="stat"><div class="l">上传</div><div class="v">8.2<small>MB</small></div></div>
+        </div>
+        <div class="listbtn" style="padding:6px 4px;font-size:12px;">查看记忆 <span style="opacity:.5">›</span></div>
+        <div class="listbtn" style="padding:6px 4px;font-size:12px;">查找记忆…</div>
+      </div>
+      <div class="hub glass" style="width:181px;padding:11px 10px;">
+        <div class="switchrow" style="height:34px;font-size:12px;">语音朗读<span class="switch on" style="transform:scale(.85)"></span></div>
+        <div class="switchrow" style="height:36px;font-size:12px;">外观 <span class="value">跟随系统 ▾</span></div>
+        <div class="rowbtn" style="padding:6px 2px;font-size:12px;">权限与设备</div>
+        <div class="rowbtn" style="padding:6px 2px;font-size:12px;">设置…</div>
+        <div class="rowbtn" style="padding:6px 2px;font-size:12px;">自检 / 状态</div>
+      </div>
+    </div>
+
+    <div class="caption">Unified Command Dock · 静止 / 执行中 / 澄清</div>
+    <div style="padding:10px 0 6px;">
+      <div class="dock glass">
+        <div class="logo appicon" style="width:28px;height:28px;border-radius:8px;box-shadow:none;"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div class="status"><span class="dot"></span> 聆听</div>
+        <div class="input">说或输入指令…</div><span class="kbd">⌥T</span><div class="dbtn">休眠</div>
+      </div>
+    </div>
+    <div style="padding:16px 0 28px;">
+      <div class="dock glass">
+        <div class="logo appicon" style="width:28px;height:28px;border-radius:8px;box-shadow:none;"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div class="status"><span class="dot" style="background:#0a84ff;box-shadow:0 0 8px rgba(10,132,255,.6)"></span> 执行中</div>
+        <div class="input filled">打开计算器，算 128 × 37　<span style="opacity:.5">· 2/5</span></div>
+        <div class="dstop">■</div>
+        <div class="progress"><i></i></div>
+      </div>
+    </div>
+    <div style="padding-top:14px;">
+      <div class="bubble glass">
+        <div class="bt"><span class="dot" style="background:#ff9f0a;box-shadow:none"></span> 需要确认你的意思</div>
+        <div class="bd">我没太听清，你是指 <b>打开备忘录</b> 吗？</div>
+        <div class="chips"><span class="chip">是的，打开备忘录</span><span class="chip ghost">打开计算器</span><span class="chip ghost">再说一遍</span></div>
+      </div>
+      <div class="dock glass">
+        <div class="logo appicon" style="width:28px;height:28px;border-radius:8px;box-shadow:none;"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div class="status"><span class="dot"></span> 聆听</div>
+        <div class="input">说或输入指令…</div><span class="kbd">⌥T</span><div class="dbtn">休眠</div>
+      </div>
+    </div>
+
+    <div class="caption">Permission Onboarding</div>
+    <div class="onboard glass">
+      <div class="ob-head">
+        <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div><div class="ob-title">欢迎使用 DeepDive</div><div class="ob-sub">完成以下授权，解锁完整的桌面协作体验</div></div>
+      </div>
+      <div class="perm"><div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div><div><div class="pt">辅助功能</div><div class="pd">读取屏幕控件、全局快捷键与键鼠控制</div></div><div class="state"><span class="ok">✓ 已授权</span></div></div>
+      <div class="perm"><div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg></div><div><div class="pt">屏幕录制</div><div class="pd">看见你正在使用的界面并理解内容</div></div><div class="state"><span class="go">去授权</span></div></div>
+      <div class="perm"><div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div><div><div class="pt">麦克风</div><div class="pd">语音指令（未授权时仍可使用文字指令）</div></div><div class="state"><span class="go">去授权</span></div></div>
+      <div class="ob-note">授权状态自动刷新；菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许 DeepDive。</div>
+      <div class="ob-foot"><div class="btn-ghost">重新检测</div><div class="btn-primary">开始使用</div></div>
+    </div>
+  </div>
+
+  <!-- ============ DARK ============ -->
+  <div class="theme dark">
+    <div class="theme-tag"><span class="tagdot" style="background:#0a84ff;box-shadow:0 0 8px rgba(10,132,255,.6)"></span> 深色 · 跟随系统外观 · macOS Liquid Glass</div>
+    <div class="menubar">
+      <div class="left"><span style="font-weight:600">◉</span><span class="app">DeepDive</span><span style="opacity:.55">文件 编辑 视图 窗口 帮助</span></div>
+      <div class="right">
+        <span style="opacity:.55">9:41</span>
+        <span class="glyph active"><svg viewBox="0 0 100 100"><use href="#mark"/></svg></span>
+        <span class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="6" height="6" rx="1.6"/><rect x="14" y="4" width="6" height="6" rx="1.6"/><rect x="4" y="14" width="6" height="6" rx="1.6"/><rect x="14" y="14" width="6" height="6" rx="1.6"/></svg></span>
+        <span class="glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 13a7 7 0 0 1 14 0v5H5z"/><path d="M9 18v-5a3 3 0 0 1 6 0v5"/></svg></span>
+      </div>
+    </div>
+
+    <div class="caption">Hub · 操作</div>
+    <div class="hub glass">
+      <div class="hub-head">
+        <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div><div class="hub-title">DeepDive</div><div class="hub-sub">桌面副驾驶 · v0.1.0</div></div>
+        <div class="pill"><span class="dot"></span> 聆听</div>
+      </div>
+      <div class="tabs"><div class="tab active">操作</div><div class="tab">记忆</div><div class="tab">设置</div></div>
+      <div class="cards">
+        <div class="card"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div><div class="t">聆听中</div><div class="k">⌥S 休眠</div></div>
+        <div class="card on"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 20l4.5-1.2L19 8.3l-3.3-3.3L5.2 15.5z"/><path d="M13.5 7l3.5 3.5"/></svg></div><div class="t">圈选讲解</div><div class="k">⌥D</div></div>
+        <div class="card"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg></div><div class="t">文字指令</div><div class="k">⌥T</div></div>
+      </div>
+      <div class="section">会话控制</div>
+      <div class="seg"><div class="btn dis">暂停</div><div class="btn dis">停止</div><div class="btn">结束会话</div></div>
+      <div class="foot">⌥D 圈选 · ⌥T 文字 · ⌥S 休眠 · Esc 停止/清除</div>
+    </div>
+
+    <div class="caption">Hub · 记忆 / 设置</div>
+    <div style="display:flex;gap:10px;">
+      <div class="hub glass" style="width:181px;padding:11px 10px;">
+        <div class="stats" style="flex-direction:column;gap:6px;">
+          <div class="stat"><div class="l">今日任务</div><div class="v">12</div></div>
+          <div class="stat"><div class="l">模型请求</div><div class="v">34</div></div>
+          <div class="stat"><div class="l">上传</div><div class="v">8.2<small>MB</small></div></div>
+        </div>
+        <div class="listbtn" style="padding:6px 4px;font-size:12px;">查看记忆 <span style="opacity:.5">›</span></div>
+        <div class="listbtn" style="padding:6px 4px;font-size:12px;">查找记忆…</div>
+      </div>
+      <div class="hub glass" style="width:181px;padding:11px 10px;">
+        <div class="switchrow" style="height:34px;font-size:12px;">语音朗读<span class="switch on" style="transform:scale(.85)"></span></div>
+        <div class="switchrow" style="height:36px;font-size:12px;">外观 <span class="value">跟随系统 ▾</span></div>
+        <div class="rowbtn" style="padding:6px 2px;font-size:12px;">权限与设备</div>
+        <div class="rowbtn" style="padding:6px 2px;font-size:12px;">设置…</div>
+        <div class="rowbtn" style="padding:6px 2px;font-size:12px;">自检 / 状态</div>
+      </div>
+    </div>
+
+    <div class="caption">Unified Command Dock · 静止 / 执行中 / 澄清</div>
+    <div style="padding:10px 0 6px;">
+      <div class="dock glass">
+        <div class="logo appicon" style="width:28px;height:28px;border-radius:8px;box-shadow:none;"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div class="status"><span class="dot"></span> 聆听</div>
+        <div class="input">说或输入指令…</div><span class="kbd">⌥T</span><div class="dbtn">休眠</div>
+      </div>
+    </div>
+    <div style="padding:16px 0 28px;">
+      <div class="dock glass">
+        <div class="logo appicon" style="width:28px;height:28px;border-radius:8px;box-shadow:none;"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div class="status"><span class="dot" style="background:#0a84ff;box-shadow:0 0 8px rgba(10,132,255,.6)"></span> 执行中</div>
+        <div class="input filled">打开计算器，算 128 × 37　<span style="opacity:.5">· 2/5</span></div>
+        <div class="dstop">■</div>
+        <div class="progress"><i></i></div>
+      </div>
+    </div>
+    <div style="padding-top:14px;">
+      <div class="bubble glass">
+        <div class="bt"><span class="dot" style="background:#ff9f0a;box-shadow:none"></span> 需要确认你的意思</div>
+        <div class="bd">我没太听清，你是指 <b>打开备忘录</b> 吗？</div>
+        <div class="chips"><span class="chip">是的，打开备忘录</span><span class="chip ghost">打开计算器</span><span class="chip ghost">再说一遍</span></div>
+      </div>
+      <div class="dock glass">
+        <div class="logo appicon" style="width:28px;height:28px;border-radius:8px;box-shadow:none;"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div class="status"><span class="dot"></span> 聆听</div>
+        <div class="input">说或输入指令…</div><span class="kbd">⌥T</span><div class="dbtn">休眠</div>
+      </div>
+    </div>
+
+    <div class="caption">Permission Onboarding</div>
+    <div class="onboard glass">
+      <div class="ob-head">
+        <div class="appicon"><svg viewBox="0 0 100 100"><use href="#badge"/></svg></div>
+        <div><div class="ob-title">欢迎使用 DeepDive</div><div class="ob-sub">完成以下授权，解锁完整的桌面协作体验</div></div>
+      </div>
+      <div class="perm"><div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div><div><div class="pt">辅助功能</div><div class="pd">读取屏幕控件、全局快捷键与键鼠控制</div></div><div class="state"><span class="ok">✓ 已授权</span></div></div>
+      <div class="perm"><div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg></div><div><div class="pt">屏幕录制</div><div class="pd">看见你正在使用的界面并理解内容</div></div><div class="state"><span class="go">去授权</span></div></div>
+      <div class="perm"><div class="pic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div><div><div class="pt">麦克风</div><div class="pd">语音指令（未授权时仍可使用文字指令）</div></div><div class="state"><span class="go">去授权</span></div></div>
+      <div class="ob-note">授权状态自动刷新；菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许 DeepDive。</div>
+      <div class="ob-foot"><div class="btn-ghost">重新检测</div><div class="btn-primary">开始使用</div></div>
+    </div>
+  </div>
+
+  <div style="position:absolute;"></div>
+</div>
+
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4DA3FF"/><stop offset=".55" stop-color="#0A84FF"/><stop offset="1" stop-color="#0051D5"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <symbol id="badge" viewBox="0 0 100 100">
+      <rect width="100" height="100" rx="23" fill="url(#bgGrad)"/>
+      <rect width="100" height="100" rx="23" fill="url(#sheen)"/>
+      <use href="#mark" x="14" y="14" width="72" height="72" fill="#fff"/>
+    </symbol>
+    <symbol id="mark" viewBox="0 0 100 100">
+      <path d="M49 86 C47 68 43 59 34 50 C26 42 17 37 7 36 C15 46 18 55 17 63 C23 60 29 60 34 65 C39 74 44 81 49 86 Z" fill="currentColor"/>
+      <path d="M51 86 C53 68 57 59 66 50 C74 42 83 37 93 36 C85 46 82 55 83 63 C77 60 71 60 66 65 C61 74 56 81 51 86 Z" fill="currentColor"/>
+      <circle cx="50" cy="24" r="4.6" fill="currentColor" opacity=".92"/>
+      <circle cx="62" cy="14" r="2.6" fill="currentColor" opacity=".55"/>
+    </symbol>
+  </defs>
+</svg>
+</body>
+</html>

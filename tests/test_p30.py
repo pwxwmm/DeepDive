@@ -1,4 +1,4 @@
-"""P30 regression tests: light appearance theme helpers, settings toggle and live repaint wiring."""
+"""P30 regression tests: adaptive system appearance (auto/light/dark) and theme propagation."""
 from __future__ import annotations
 
 import os
@@ -9,29 +9,44 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from deepdive.client import overlay as ov  # noqa: E402
 from deepdive.client.overlay import OverlayBridge, SettingsWindow, TextInputWindow  # noqa: E402
-from deepdive.config import CONFIG, load_prefs  # noqa: E402
+from deepdive.config import CONFIG, Config, apply_prefs, save_prefs  # noqa: E402
 
 
-def test_theme_palette_helpers_switch_with_config(monkeypatch):
-    monkeypatch.setattr(CONFIG, "light_theme", False)
-    assert ov._is_light() is False
+def test_theme_palette_follows_system_and_overrides(monkeypatch):
+    monkeypatch.setattr(ov, "_system_is_light", lambda: False)
+    monkeypatch.setattr(CONFIG, "appearance", "auto")
+    assert ov.theme_is_light() is False
     dark_bg = ov._surface(236)
-    dark_fg = ov._ink(255)
-    assert (dark_bg.red(), dark_bg.green(), dark_bg.blue()) == (24, 25, 32)
-    assert (dark_fg.red(), dark_fg.green(), dark_fg.blue()) == (255, 255, 255)
+    assert (dark_bg.red(), dark_bg.green(), dark_bg.blue()) == (30, 28, 42)
 
-    monkeypatch.setattr(CONFIG, "light_theme", True)
-    assert ov._is_light() is True
+    monkeypatch.setattr(ov, "_system_is_light", lambda: True)
+    assert ov.theme_is_light() is True
     light_bg = ov._surface(236)
-    light_fg = ov._ink(255)
-    assert light_bg.red() > 200 and light_bg.green() > 200 and light_bg.blue() > 200
-    assert light_fg.red() < 60 and light_fg.green() < 60 and light_fg.blue() < 60
-    # Explicit callout colors still override the default palette (parse_color path unaffected).
-    monkeypatch.setattr(CONFIG, "light_theme", False)
+    assert light_bg.red() > 220 and light_bg.green() > 220 and light_bg.blue() > 220
+
+    monkeypatch.setattr(CONFIG, "appearance", "dark")
+    assert ov.theme_is_light() is False
+    monkeypatch.setattr(CONFIG, "appearance", "light")
+    assert ov.theme_is_light() is True
 
 
-def test_settings_window_light_theme_toggle_persists_and_notifies(monkeypatch, tmp_path):
-    monkeypatch.setattr(CONFIG, "data_dir", tmp_path)
+def test_appearance_pref_roundtrip():
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "prefs.json"
+        assert save_prefs({"appearance": "dark"}, p)["appearance"] == "dark"
+        assert save_prefs({"appearance": "neon"}, p)["appearance"] == "dark"  # invalid ignored
+        cfg = Config()
+        assert "appearance" in apply_prefs({"appearance": "light"}, cfg=cfg, env={})
+        assert cfg.appearance == "light"
+        assert apply_prefs({"appearance": "bogus"}, cfg=cfg, env={}) == []
+
+
+def test_theme_changed_restyles_settings_and_text_input(monkeypatch):
+    monkeypatch.setattr(CONFIG, "appearance", "auto")
+    monkeypatch.setattr(ov, "_system_is_light", lambda: True)
     for key, value in {
         "voice_reply": False,
         "cursor_speed": 1.0,
@@ -44,7 +59,6 @@ def test_settings_window_light_theme_toggle_persists_and_notifies(monkeypatch, t
         "memory_enabled": True,
         "show_status": True,
         "show_control_bar": True,
-        "light_theme": False,
     }.items():
         monkeypatch.setattr(CONFIG, key, value)
     monkeypatch.setattr(ov.autostart, "is_enabled", lambda path=None: False)
@@ -52,24 +66,17 @@ def test_settings_window_light_theme_toggle_persists_and_notifies(monkeypatch, t
     bridge = OverlayBridge()
     window = SettingsWindow(bridge)
     ti = TextInputWindow(bridge)
-    themes: list[bool] = []
-    bridge.theme_changed.connect(lambda b: themes.append(bool(b)))
-    assert window.light_theme.isChecked() is False
-    assert "#171922" in window.styleSheet()
-    assert "rgba(20, 22, 30" in ti._edit.styleSheet()
+    assert "#f7f4fc" in window.styleSheet()
+    assert "rgba(250, 248, 255" in ti._edit.styleSheet()
 
-    window.light_theme.setChecked(True)
-    assert CONFIG.light_theme is True
-    assert themes == [True]
-    assert "#f7f8fb" in window.styleSheet()
-    assert "rgba(248, 249, 252" in ti._edit.styleSheet()
-    saved = load_prefs(tmp_path / "prefs.json")
-    assert saved["light_theme"] is True
+    monkeypatch.setattr(ov, "_system_is_light", lambda: False)
+    bridge.theme_changed.emit(False)
+    assert "#1c1828" in window.styleSheet()
+    assert "rgba(28, 24, 40" in ti._edit.styleSheet()
 
-    window.light_theme.setChecked(False)
-    assert CONFIG.light_theme is False
-    assert themes == [True, False]
-    assert "#171922" in window.styleSheet()
-    assert "rgba(20, 22, 30" in ti._edit.styleSheet()
+    monkeypatch.setattr(ov, "_system_is_light", lambda: True)
+    bridge.theme_changed.emit(True)
+    assert "#f7f4fc" in window.styleSheet()
+    assert "rgba(250, 248, 255" in ti._edit.styleSheet()
     window.hide()
     ti.hide()

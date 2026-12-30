@@ -52,20 +52,22 @@ else:
     from .ax import collect_context, frontmost_app, frontmost_title, is_trusted, list_open_windows
     from .capture import capture_jpeg, get_screen_origin, get_screen_size
     from .executor import APP_ALIASES, MacExecutor
-from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor
+from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor, prepare_darwin_keyboard_context
 from .memory import MemoryStore
 from ..metrics import Telemetry
 from .overlay import (
+    CommandDockWindow,
     ConfirmBarWindow,
-    ControlBarWindow,
     DeepDiveHub,
     InkState,
     OverlayBridge,
     OverlayWindow,
+    PermissionGuideWindow,
     SettingsWindow,
     StopButtonWindow,
-    TextInputWindow,
+    theme_is_light,
 )
+from . import brand
 from .privacy import is_private_window
 from .settle import target_apps_from_actions, wait_for_app_settle
 from .stream import ScreenStream
@@ -507,6 +509,7 @@ class DeepDiveController:
         self._last_mouse_pos: tuple[float, float] | None = None
         self._threads: list[threading.Thread] = []
         self._resources_closed = False
+        self.on_permission_required: Any = None
         self._memory_epoch = 0
         self._voiceprint_epoch = 0
 
@@ -572,6 +575,9 @@ class DeepDiveController:
         if name == "memory_search":
             self.bridge.request_text_input("查找记忆 ")
             return
+        if name == "usage":
+            self.event_q.put(("text", "用量"))
+            return
         if name == "voice_reply_toggle":
             new = not bool(CONFIG.voice_reply)
             try:
@@ -597,6 +603,10 @@ class DeepDiveController:
     def _start_input_listeners(self) -> None:
         if self._worker_stop.is_set():
             return
+        try:
+            prepare_darwin_keyboard_context()
+        except Exception:
+            pass
         for name, fn in (("hotkeys", self.hotkeys.start), ("mouse", self.mouse_monitor.start)):
             try:
                 fn()
@@ -666,17 +676,24 @@ class DeepDiveController:
         screen_ok = screen_capture_ok()
         guide = build_permission_guide(ax_ok, screen_ok)
         if guide is not None:
-            title, text = guide
-            self.bridge.show_callout(
-                {
-                    "x": 480,
-                    "y": 280,
-                    "title": title,
-                    "text": text[:480],
-                    "circle": False,
-                    "duration_ms": 22000,
-                }
-            )
+            cb = self.on_permission_required
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    log.exception("permission guide callback failed")
+            else:
+                title, text = guide
+                self.bridge.show_callout(
+                    {
+                        "x": 480,
+                        "y": 280,
+                        "title": title,
+                        "text": text[:480],
+                        "circle": False,
+                        "duration_ms": 22000,
+                    }
+                )
         elif self._mark_first_run_welcome():
             self.bridge.show_callout(
                 {
@@ -2783,43 +2800,21 @@ def release_instance_lock(handle: Any) -> None:
 
 
 def _make_tray_icon() -> QIcon:
-    pm = QPixmap(44, 44)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(58, 124, 255))
-    p.drawEllipse(2, 2, 40, 40)
-    p.setBrush(QColor(255, 255, 255))
-    font = QFont("Helvetica", 22)
-    font.setBold(True)
-    p.setFont(font)
-    p.drawText(pm.rect(), Qt.AlignCenter, "D")
-    p.end()
+    pm = QPixmap()
+    try:
+        pm.loadFromData(brand.logo_png(44), "PNG")
+    except Exception:
+        pm = QPixmap(44, 44)
+        pm.fill(QColor(58, 124, 255))
     return QIcon(pm)
 
 
 def _make_status_png() -> bytes:
-    """Monochrome template glyph for the native macOS menu-bar status item."""
-    pm = QPixmap(44, 44)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setPen(QPen(QColor(0, 0, 0), 3.5))
-    p.setBrush(Qt.NoBrush)
-    p.drawRoundedRect(QRectF(5, 5, 34, 34), 11, 11)
-    font = QFont("Helvetica", 22)
-    font.setBold(True)
-    p.setFont(font)
-    p.setPen(QColor(0, 0, 0))
-    p.drawText(pm.rect(), Qt.AlignCenter, "D")
-    p.end()
-    buf = QBuffer()
-    buf.open(QIODevice.WriteOnly)
-    pm.save(buf, "PNG")
-    data = bytes(buf.data())
-    buf.close()
-    return data
+    """Monochrome whale template glyph for the native macOS menu-bar item."""
+    try:
+        return brand.template_png(44)
+    except Exception:
+        return b""
 
 
 def main() -> int:
@@ -2835,6 +2830,10 @@ def main() -> int:
         return 1
     app = QApplication(sys.argv)
     app.setApplicationName("DeepDive")
+    try:
+        app.setFont(QFont("PingFang SC", 13))
+    except Exception:
+        pass
     app.setQuitOnLastWindowClosed(False)
     try:
         from AppKit import NSApplication
@@ -2846,19 +2845,31 @@ def main() -> int:
 
     ink_state = InkState()
     bridge = OverlayBridge()
-    overlay = OverlayWindow(ink_state, bridge, show_status=CONFIG.show_status)
+    try:
+        app.styleHints().colorSchemeChanged.connect(lambda *_: bridge.theme_changed.emit(theme_is_light()))
+    except Exception:
+        pass
+    overlay = OverlayWindow(ink_state, bridge, show_status=False, connect_status_toggle=False)
     stop_button = StopButtonWindow(bridge)
     confirm_bar = ConfirmBarWindow(bridge)
-    text_input = TextInputWindow(bridge)
+    dock = CommandDockWindow(bridge)
+    permission_window = PermissionGuideWindow(bridge)
     settings_window = SettingsWindow(bridge)
-    control_bar = ControlBarWindow(bridge)
     hub = DeepDiveHub(bridge)
     overlay.show()
-    if CONFIG.show_control_bar:
-        control_bar.show()
+    if bool(getattr(CONFIG, "show_control_bar", True)):
+        dock.show()
 
     controller = DeepDiveController(bridge, ink_state)
+    controller.on_permission_required = lambda: bridge.send_hub_action("permissions")
     bridge.quit_requested.connect(app.quit)
+
+    def _on_global_hub_action(name: str) -> None:
+        if name == "permissions":
+            permission_window.show_guide()
+
+    if hasattr(bridge, "hub_action"):
+        bridge.hub_action.connect(_on_global_hub_action)
 
     # Native NSStatusItem on macOS (QSystemTrayIcon does not reliably show a
     # status item in an accessory/LSUIElement app). Fall back to Qt tray elsewhere.
@@ -2976,6 +2987,8 @@ def main() -> int:
     controller.start()
     if os.environ.get("DEEPDIVE_SHOW_HUB") == "1":
         QTimer.singleShot(700, lambda: hub.show_hub(None))
+    if os.environ.get("DEEPDIVE_SHOW_PERMISSIONS") == "1":
+        QTimer.singleShot(700, permission_window.show_guide)
 
     cleaned = {"done": False}
 
@@ -2992,7 +3005,15 @@ def main() -> int:
                 tray.hide()
         except Exception:
             pass
-        for w in (overlay, stop_button, confirm_bar, text_input, settings_window, control_bar, hub):
+        for w in (
+            overlay,
+            stop_button,
+            confirm_bar,
+            dock,
+            permission_window,
+            settings_window,
+            hub,
+        ):
             try:
                 w.hide()
             except Exception:
