@@ -1596,17 +1596,9 @@ class DeepDiveHub(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
+        root.setContentsMargins(0, 0, 0, 0)
         card = QFrame(self)
         card.setObjectName("card")
-        try:
-            shadow = QGraphicsDropShadowEffect(card)
-            shadow.setBlurRadius(42)
-            shadow.setOffset(0, 14)
-            shadow.setColor(QColor(0, 0, 0, 140))
-            card.setGraphicsEffect(shadow)
-        except Exception:
-            pass
         root.addWidget(card)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 14, 14, 12)
@@ -2166,14 +2158,6 @@ class CommandDockWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         card = QFrame(self)
         card.setObjectName("dockCard")
-        try:
-            shadow = QGraphicsDropShadowEffect(card)
-            shadow.setBlurRadius(28)
-            shadow.setOffset(0, 8)
-            shadow.setColor(QColor(0, 0, 0, 110))
-            card.setGraphicsEffect(shadow)
-        except Exception:
-            pass
         root.addWidget(card)
         lay = QHBoxLayout(card)
         lay.setContentsMargins(10, 7, 8, 7)
@@ -2408,17 +2392,9 @@ class PermissionGuideWindow(QWidget):
         self.setWindowTitle("DeepDive 权限引导")
         self.setFixedWidth(470)
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(0, 0, 0, 0)
         card = QFrame(self)
         card.setObjectName("permCard")
-        try:
-            sh = QGraphicsDropShadowEffect(card)
-            sh.setBlurRadius(36)
-            sh.setOffset(0, 10)
-            sh.setColor(QColor(0, 0, 0, 110))
-            card.setGraphicsEffect(sh)
-        except Exception:
-            pass
         root.addWidget(card)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(18, 18, 18, 14)
