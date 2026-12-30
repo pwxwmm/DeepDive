@@ -56,6 +56,23 @@ from ..config import CONFIG, save_prefs
 from . import autostart, brand, permissions
 
 
+def _enable_native_shadow(widget: QWidget) -> None:
+    """Ask AppKit for a native window shadow (no clipped Qt shadow frames)."""
+    try:
+        if QApplication.platformName() != "cocoa":
+            return
+        import objc
+        from ctypes import c_void_p
+
+        view = objc.objc_object(c_void_p=c_void_p(int(widget.winId())))
+        win = view.window() if view is not None else None
+        if win is not None:
+            win.setHasShadow_(True)
+            win.invalidateShadow()
+    except Exception:
+        pass
+
+
 def _brand_pixmap(size: int) -> QPixmap:
     pm = QPixmap()
     try:
@@ -235,6 +252,7 @@ class OverlayBridge(QObject):
     show_control_bar_changed = Signal(bool)
     theme_changed = Signal(bool)
     hub_action = Signal(str)
+    usage_stats = Signal(dict)
     quit_requested = Signal()
 
     def __init__(self) -> None:
@@ -336,6 +354,9 @@ class OverlayBridge(QObject):
 
     def send_hub_action(self, action: str) -> None:
         self._emit("hub_action", str(action))
+
+    def notify_usage_stats(self, stats: dict[str, Any]) -> None:
+        self._emit("usage_stats", dict(stats or {}))
 
     def clear_annotations(self) -> None:
         self._emit("clear_annotations_requested")
@@ -1693,6 +1714,24 @@ class DeepDiveHub(QWidget):
         pm = QVBoxLayout(page_mem)
         pm.setContentsMargins(0, 0, 0, 0)
         pm.setSpacing(2)
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(8)
+        self._stat_values: dict[str, QLabel] = {}
+        for key, label in (("tasks", "今日任务"), ("requests", "模型请求"), ("upload", "上传")):
+            card = QFrame()
+            card.setObjectName("statCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(11, 9, 11, 9)
+            cl.setSpacing(2)
+            ll = QLabel(label)
+            ll.setObjectName("statLabel")
+            vv = QLabel("0")
+            vv.setObjectName("statValue")
+            cl.addWidget(ll)
+            cl.addWidget(vv)
+            self._stat_values[key] = vv
+            stats_row.addWidget(card, 1)
+        pm.addLayout(stats_row)
         mem_note = QLabel("本地情景记忆（SQLite），默认保留最近 7 天，不含截图与音频。")
         mem_note.setObjectName("note")
         mem_note.setWordWrap(True)
@@ -1771,6 +1810,8 @@ class DeepDiveHub(QWidget):
         b.pen_mode_changed.connect(self._on_pen)
         b.voice_reply_changed.connect(self._on_voice)
         b.theme_changed.connect(self._on_theme)
+        if hasattr(b, "usage_stats"):
+            b.usage_stats.connect(self._on_usage_stats)
         self.btn_awake.clicked.connect(self._act_awake)
         self.btn_pen.clicked.connect(self._act_pen)
         self.btn_text.clicked.connect(self._act_text)
@@ -1906,6 +1947,17 @@ class DeepDiveHub(QWidget):
     def _on_voice(self, enabled: bool) -> None:
         self._refresh_toggles()
 
+    def _on_usage_stats(self, stats: dict[str, Any]) -> None:
+        try:
+            tasks = int((stats or {}).get("tasks") or 0)
+            reqs = int((stats or {}).get("requests") or 0)
+            up_mb = float((stats or {}).get("upload_bytes") or 0.0) / 1048576.0
+            self._stat_values["tasks"].setText(str(tasks))
+            self._stat_values["requests"].setText(str(reqs))
+            self._stat_values["upload"].setText(f"{up_mb:.1f} MB" if up_mb >= 0.05 else "0 MB")
+        except Exception:
+            pass
+
     def _on_theme(self, *_args: Any) -> None:
         self._apply_theme()
         self._refresh_toggles()
@@ -1935,7 +1987,10 @@ class DeepDiveHub(QWidget):
         if _is_light():
             self.setStyleSheet(
                 "QWidget { font-family: \"PingFang SC\"; }"
-                "QFrame#card { background: rgba(250,248,255,224); border: 1px solid rgba(40,30,70,28); border-radius: 18px; }"
+                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,238), stop:0.55 rgba(250,248,255,206), stop:1 rgba(255,252,255,222)); border: 1px solid rgba(255,255,255,238); border-radius: 18px; }"
+                "QFrame#statCard { background: rgba(255,255,255,200); border: 1px solid rgba(255,255,255,235); border-radius: 12px; }"
+                "QLabel#statLabel { font-size: 10px; color: #7a8196; background: transparent; }"
+                "QLabel#statValue { font-size: 18px; font-weight: 700; color: #1c1e26; background: transparent; }"
                 "QLabel#logo { background: transparent; }"
                 "QLabel#title { font-size: 19px; font-weight: 600; color: #1c1e26; background: transparent; }"
                 "QLabel#subtitle { font-size: 11px; color: #7a8196; background: transparent; }"
@@ -1965,7 +2020,10 @@ class DeepDiveHub(QWidget):
         else:
             self.setStyleSheet(
                 "QWidget { font-family: \"PingFang SC\"; }"
-                "QFrame#card { background: rgba(30,28,42,214); border: 1px solid rgba(255,255,255,20); border-radius: 18px; }"
+                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(58,54,78,226), stop:0.55 rgba(30,28,42,214), stop:1 rgba(40,36,56,220)); border: 1px solid rgba(255,255,255,36); border-radius: 18px; }"
+                "QFrame#statCard { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,26); border-radius: 12px; }"
+                "QLabel#statLabel { font-size: 10px; color: #a7adc0; background: transparent; }"
+                "QLabel#statValue { font-size: 18px; font-weight: 700; color: #f2f3f7; background: transparent; }"
                 "QLabel#logo { background: transparent; }"
                 "QLabel#title { font-size: 19px; font-weight: 600; color: #f2f3f7; background: transparent; }"
                 "QLabel#subtitle { font-size: 11px; color: #8b91a2; background: transparent; }"
@@ -2001,6 +2059,10 @@ class DeepDiveHub(QWidget):
                     pass
 
     # -- show / hide animation --------------------------------------------
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        _enable_native_shadow(self)
+
     def _place_near(self, anchor: QRect | None) -> None:
         screens = QApplication.screens()
         screen = None
@@ -2337,12 +2399,13 @@ class CommandDockWindow(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        _enable_native_shadow(self)
         self._place()
 
     def _apply_theme(self) -> None:
         if _is_light():
             self.setStyleSheet(
-                "QFrame#dockCard { background: rgba(250,248,255,224); border: 1px solid rgba(40,30,70,34); border-radius: 16px; }"
+                "QFrame#dockCard { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,238), stop:0.6 rgba(250,248,255,206), stop:1 rgba(255,252,255,220)); border: 1px solid rgba(255,255,255,240); border-radius: 16px; }"
                 "QLabel#dockLogo { background: transparent; }"
                 "QLabel#dockStatus { font-size: 11px; font-weight: 500; color: #333746; background: transparent; }"
                 "QLineEdit#dockEdit { background: transparent; border: none; color: #1c1e26; font-size: 14px; padding: 0 4px; }"
@@ -2354,7 +2417,7 @@ class CommandDockWindow(QWidget):
             ph = QColor(120, 128, 148)
         else:
             self.setStyleSheet(
-                "QFrame#dockCard { background: rgba(30,28,42,214); border: 1px solid rgba(255,255,255,22); border-radius: 16px; }"
+                "QFrame#dockCard { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(58,54,78,226), stop:0.6 rgba(30,28,42,214), stop:1 rgba(40,36,56,220)); border: 1px solid rgba(255,255,255,36); border-radius: 16px; }"
                 "QLabel#dockLogo { background: transparent; }"
                 "QLabel#dockStatus { font-size: 11px; font-weight: 500; color: #d3d6df; background: transparent; }"
                 "QLineEdit#dockEdit { background: transparent; border: none; color: #eef0f5; font-size: 14px; padding: 0 4px; }"
@@ -2450,7 +2513,7 @@ class PermissionGuideWindow(QWidget):
             self._row_btn[key] = btn
             lay.addWidget(row)
 
-        note = QLabel("授权状态会自动刷新；若系统设置未立即生效，可点击「重新检测」或重启 DeepDive。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
+        note = QLabel("授权状态会自动刷新；若列表中没有 DeepDive / Python，点列表下方「+」添加当前终端或 Python 后开启。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
         note.setObjectName("permNote")
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -2486,7 +2549,7 @@ class PermissionGuideWindow(QWidget):
     def _apply_theme(self) -> None:
         if _is_light():
             self.setStyleSheet(
-                "QFrame#permCard { background: rgba(250,248,255,224); border: 1px solid rgba(40,30,70,32); border-radius: 18px; }"
+                "QFrame#permCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,240), stop:0.55 rgba(250,248,255,208), stop:1 rgba(255,252,255,224)); border: 1px solid rgba(255,255,255,240); border-radius: 18px; }"
                 "QLabel#permLogo { background: transparent; }"
                 "QLabel#permTitle { font-size: 17px; font-weight: 600; color: #1c1e26; background: transparent; }"
                 "QLabel#permSub { font-size: 11px; color: #6f768c; background: transparent; }"
@@ -2505,7 +2568,7 @@ class PermissionGuideWindow(QWidget):
             )
         else:
             self.setStyleSheet(
-                "QFrame#permCard { background: rgba(30,28,42,214); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }"
+                "QFrame#permCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(58,54,78,228), stop:0.55 rgba(30,28,42,216), stop:1 rgba(40,36,56,222)); border: 1px solid rgba(255,255,255,38); border-radius: 18px; }"
                 "QLabel#permLogo { background: transparent; }"
                 "QLabel#permTitle { font-size: 17px; font-weight: 600; color: #f1f2f6; background: transparent; }"
                 "QLabel#permSub { font-size: 11px; color: #8b91a2; background: transparent; }"
@@ -2565,6 +2628,10 @@ class PermissionGuideWindow(QWidget):
             pass
         self.activateWindow()
         self._timer.start()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        _enable_native_shadow(self)
 
     def hideEvent(self, event: Any) -> None:
         self._timer.stop()
@@ -2708,6 +2775,7 @@ class TextInputWindow(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        _enable_native_shadow(self)
         try:
             if QApplication.platformName() != "cocoa":
                 return

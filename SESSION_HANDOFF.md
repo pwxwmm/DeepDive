@@ -2,7 +2,7 @@
 
 > 最后更新：2026-12-29 · 仓库本地路径 `/Users/jw/opencodes/core_pro/deepdive`
 > 私有远端：`https://github.com/pwxwmm/DeepDive`（分支 `master`）
-> 当前 HEAD：见 `git log -1` · 自动化测试：**177 passed, 1 warning**
+> 当前 HEAD：见 `git log -1` · 自动化测试：**179 passed, 1 warning**
 
 ---
 
@@ -30,7 +30,7 @@
 # 1) 基准测试（离线、屏蔽真实 API）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
-# 期望：177 passed, 1 warning (StarletteDeprecationWarning)
+# 期望：179 passed, 1 warning (StarletteDeprecationWarning)
 
 # 2) 启动应用（本地 CPU 网关 :8151 + macOS 客户端）
 ./scripts/start.sh
@@ -169,7 +169,7 @@ deepdive/
 
 ---
 
-## 5. 测试体系（177 项）
+## 5. 测试体系（179 项）
 
 - `tests/test_core.py`：核心模型/schema/动作校验、控制器流（_make_controller 提供全链路离线 Fake）
 - `tests/test_p0.py`：P0 安全：热键、停止/休眠/纠偏竞态、执行器原子性、接管、explain 锁、严格确认/风控/授权绑定
@@ -211,6 +211,7 @@ deepdive/
 - `tests/test_p36.py`：悬浮 UI 避开 Dock/菜单栏（`_screen_insets`、控制条可用区域放置、Toast/状态胶囊绘制坐标）
 - `tests/test_p37.py`：DeepDive Hub（动作信号、状态同步/暂停文案/忙碌禁用、外观 auto/light/dark 循环写 prefs、菜单栏下方定位与屏幕边缘夹紧）
 - `tests/test_p38.py`：品牌 PNG（新鲸尾 Logo）、统一 Command Dock（提交/预填/Esc/忙碌停止/避让 Dock）、权限模块与权限引导窗口（去授权/已授权/开始使用）、Hub 权限按钮
+- `tests/test_p39.py`：Hub 记忆页今日用量统计卡（任务/请求/上传 MB）+ 控制器 `_today_usage_stats/_emit_usage_stats`
 
 测试约定：FakeAudio/FakeExecutor/FakeMemory/FakeTelemetry/FakeScreenStream 在 `_make_controller` 中注入；Qt 测试用 `QT_QPA_PLATFORM=offscreen`；不调用真实桌面/麦克风/剪贴板/付费接口（除手动 smoke）。
 

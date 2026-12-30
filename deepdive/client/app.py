@@ -734,6 +734,43 @@ class DeepDiveController:
         except Exception:
             pass
 
+    def _today_usage_stats(self) -> dict[str, Any]:
+        try:
+            fn = getattr(self.telemetry, "recent", None)
+            events = list(fn(2000)) if callable(fn) else list(getattr(self.telemetry, "events", []) or [])
+        except Exception:
+            events = []
+        now = time.time()
+        lt = time.localtime(now)
+        today0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        tasks = []
+        for e in events:
+            if not isinstance(e, dict) or e.get("event") != "task":
+                continue
+            try:
+                if float(e.get("ts") or 0.0) >= today0:
+                    tasks.append(e)
+            except Exception:
+                continue
+        reqs = 0
+        up_bytes = 0.0
+        for e in tasks:
+            try:
+                reqs += int(e.get("requests") or 0)
+                up_bytes += float(e.get("upload_bytes") or 0.0)
+            except Exception:
+                pass
+        return {"tasks": len(tasks), "requests": reqs, "upload_bytes": up_bytes}
+
+    def _emit_usage_stats(self) -> None:
+        fn = getattr(self.bridge, "notify_usage_stats", None)
+        if fn is None:
+            return
+        try:
+            fn(self._today_usage_stats())
+        except Exception:
+            pass
+
     def _stream_allowed(self) -> bool:
         """Continuous stream must also skip private/password windows."""
         try:
@@ -1769,6 +1806,7 @@ class DeepDiveController:
                 "error": str(state.get("last_error") or "")[:80],
             }
         )
+        self._emit_usage_stats()
 
     def _execute_confirmed(self) -> None:
         auth = self._pending_auth
@@ -2985,6 +3023,7 @@ def main() -> int:
         pass
 
     controller.start()
+    controller._emit_usage_stats()
     if os.environ.get("DEEPDIVE_SHOW_HUB") == "1":
         QTimer.singleShot(700, lambda: hub.show_hub(None))
     if os.environ.get("DEEPDIVE_SHOW_PERMISSIONS") == "1":
