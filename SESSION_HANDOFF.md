@@ -1,10 +1,10 @@
 # DeepDive 会话交接总结（新会话从这里开始）
 
-> 最后更新：2026-12-30 晚 · 仓库 `/Users/jw/opencodes/core_pro/deepdive`
+> 最后更新：2026-12-30 晚 · 仓库 `<repo>`
 > 当前 HEAD：`fb411fd` + **大量未提交工作区改动**（不要回退）
 > 自动化测试：**199 passed, 1 warning**（StarletteDeprecationWarning）
 > 当前运行：`/Applications/DeepDive.app` 客户端 PID 60252，本地网关 `:8151` PID 60254
-> 独立评审目录：`/Users/jw/opencodes/core_pro/DeepDive-Review-20261230/`（`REPORT.md`、`offline_review.py`、`observations.txt`、`images/`）
+> 独立评审目录：`../DeepDive-Review-20261230/`（`REPORT.md`、`offline_review.py`、`observations.txt`、`images/`）
 
 ---
 
@@ -24,7 +24,7 @@ DeepDive 已从“能跑的原型”打磨到：暮光紫鲸尾图标 + 原生 D
 ## 2. 常用命令
 
 ```bash
-cd /Users/jw/opencodes/core_pro/deepdive
+cd <repo>
 
 # 全量离线测试（期望 199 passed）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
@@ -40,7 +40,7 @@ pkill -f "uvicorn deepdive.server.app:app" || true
 sleep 1 && open -n /Applications/DeepDive.app
 
 # 独立评审离线复核
-.venv/bin/python -B /Users/jw/opencodes/core_pro/DeepDive-Review-20261230/offline_review.py "$PWD"
+.venv/bin/python -B ../DeepDive-Review-20261230/offline_review.py "$PWD"
 
 # 调试环境变量
 DEEPDIVE_SHOW_HUB=1       # 启动显示 Hub
@@ -107,7 +107,7 @@ DEEPDIVE_SHOW_PERMISSIONS=1
 
 ## 4. 评审目录与已验证但仍未处理的问题
 
-`/Users/jw/opencodes/core_pro/DeepDive-Review-20261230/REPORT.md` 有完整证据与优先级分析（包含 14 组离线观察与界面截图）。仍遗留：
+`../DeepDive-Review-20261230/REPORT.md` 有完整证据与优先级分析（包含 14 组离线观察与界面截图）。仍遗留：
 
 1. **会议旁白/未被叫到仍先抓屏上传**：`addressee_hint=uncertain` 时仍发送截图/AX 给模型，模型再 `not_addressed`；本机遥测 116 个带 gateway_ms 的看屏步骤里 52 个最终 not_addressed（口径不是误唤醒率，但截图已上传）。建议先本地/文本地址判断或更严格门控。
 2. **动作后验证与 completed 语义**：点击等动作返回成功但界面未变时 `verified=False` 仍能 `completed`；需要 AX/截图复核或显式标记未验证。

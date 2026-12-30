@@ -2097,7 +2097,6 @@ class ControlCenterWindow(QWidget):
             "api.moonshot.cn": "Moonshot Kimi",
             "dashscope.aliyuncs.com": "阿里云百炼",
             "ark.cn-beijing.volces.com": "火山方舟",
-            "token-api.yicloud.com": "Yicloud Token API",
         }
         if host in names:
             return names[host]
