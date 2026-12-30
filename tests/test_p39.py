@@ -21,10 +21,13 @@ def test_hub_updates_usage_stats_cards(monkeypatch):
     monkeypatch.setattr(ov, "_system_is_light", lambda: False)
     bridge = OverlayBridge()
     hub = DeepDiveHub(bridge)
-    bridge.usage_stats.emit({"tasks": 3, "requests": 7, "upload_bytes": 2 * 1048576})
+    trend = [{"label": str(i + 1), "tasks": i} for i in range(6)] + [{"label": "今", "tasks": 3}]
+    bridge.usage_stats.emit({"tasks": 3, "requests": 7, "upload_bytes": 2 * 1048576, "trend": trend})
     assert hub._stat_values["tasks"].text() == "3"
     assert hub._stat_values["requests"].text() == "7"
     assert hub._stat_values["upload"].text() == "2.0 MB"
+    assert hub._mini_stat_values["tasks"].text() == "3"
+    assert hub._trend._values[-1] == 3.0
     bridge.usage_stats.emit({"tasks": 0, "requests": 0, "upload_bytes": 0})
     assert hub._stat_values["upload"].text() == "0 MB"
 
@@ -41,6 +44,9 @@ def test_controller_today_usage_stats_and_emit(monkeypatch):
     stats = controller._today_usage_stats()
     assert stats["tasks"] == 2 and stats["requests"] == 5
     assert abs(stats["upload_bytes"] - 1.5 * 1048576) < 1
+    assert len(stats["trend"]) == 7
+    assert stats["trend"][-1]["tasks"] == 2 and stats["trend"][-1]["label"] == "今"
+    assert stats["trend"][3]["tasks"] == 1
     captured: list[dict] = []
     controller.bridge.notify_usage_stats = lambda d: captured.append(dict(d))
     controller._emit_usage_stats()

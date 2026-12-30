@@ -56,6 +56,7 @@ from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor, prepare_darwin_keyboar
 from .memory import MemoryStore
 from ..metrics import Telemetry
 from .overlay import (
+    CallWindow,
     CommandDockWindow,
     ConfirmBarWindow,
     DeepDiveHub,
@@ -63,7 +64,7 @@ from .overlay import (
     OverlayBridge,
     OverlayWindow,
     PermissionGuideWindow,
-    SettingsWindow,
+    ControlCenterWindow,
     StopButtonWindow,
     theme_is_light,
 )
@@ -101,6 +102,32 @@ def looks_like_command(text: str) -> bool:
     s = (text or "").lower()
     return any(k in s for k in COMMAND_HINTS)
 
+
+CALL_VISUAL_HINTS = (
+    "这个界面", "这个窗口", "当前屏幕", "屏幕上", "屏幕内容", "当前界面", "这个报错",
+)
+
+
+def call_needs_vision(text: str) -> bool:
+    """Call mode defaults to fast chat; only explicit desktop actions use vision."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    # Ignore negated clauses such as "不要打开任何应用，只讲原理".
+    cleaned = re.sub(r"(不要|别|不用|不需要|禁止|先别|别去|不要再)[^，。,.!?！？;；\n]*", "", raw).strip()
+    if not cleaned or len(cleaned) < 2:
+        return False
+    action = (
+        "打开|启动|关闭|切换|切到|点击|点一下|点开|双击|输入|填写|滚动|拖动|复制|粘贴|保存|"
+        "最小化|最大化|播放|暂停|截图|截屏|圈选|标注|圈出"
+    )
+    if re.match(rf"^(?:请|帮我|麻烦|你)?\s*(?:帮我|给我)?\s*(?:{action})", cleaned):
+        return True
+    if re.search(rf"(?:帮我|给我|请|麻烦)\s*(?:{action}|看屏|看下屏幕)", cleaned):
+        return True
+    if re.match(r"^(?:请|帮我|麻烦)?\s*把.+?(?:打开|关闭|点击|输入|切换|拖动|滚动|移动|删掉|保存)", cleaned):
+        return True
+    return any(k in cleaned for k in CALL_VISUAL_HINTS)
 
 def is_filler_text(text: str) -> bool:
     s = _squash(text)
@@ -451,6 +478,41 @@ class GatewayClient:
 
         return asyncio.run(_run())
 
+    def chat(
+        self,
+        payload: dict[str, Any],
+        timeout: float = 35.0,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}/api/chat"
+        headers = self._headers()
+        if cancel_event is None:
+            r = self._client.post(url, json=payload, headers=headers, timeout=timeout)
+            return self._parse_plan_response(r)
+        import asyncio
+
+        async def _run() -> dict[str, Any]:
+            async with httpx.AsyncClient() as client:
+                task = asyncio.create_task(
+                    client.post(url, json=payload, headers=headers, timeout=timeout)
+                )
+                try:
+                    while not task.done():
+                        if cancel_event.is_set():
+                            task.cancel()
+                            try:
+                                await task
+                            except BaseException:
+                                pass
+                            raise RuntimeError("request cancelled")
+                        await asyncio.sleep(0.05)
+                    r = await task
+                    return self._parse_plan_response(r)
+                except asyncio.CancelledError as e:
+                    raise RuntimeError("request cancelled") from e
+
+        return asyncio.run(_run())
+
     def close(self) -> None:
         try:
             self._client.close()
@@ -501,6 +563,9 @@ class DeepDiveController:
             allow_fn=self._stream_allowed,
         )
         self.history: list[str] = []
+        self.call_active = False
+        self.call_started_at = 0.0
+        self.call_chat_history: list[dict[str, str]] = []
         self._tts_proc: subprocess.Popen | None = None
         self._last_stop_ts = 0.0
         self._last_escape_ts = 0.0
@@ -510,6 +575,7 @@ class DeepDiveController:
         self._threads: list[threading.Thread] = []
         self._resources_closed = False
         self.on_permission_required: Any = None
+        self.on_model_config_required: Any = None
         self._memory_epoch = 0
         self._voiceprint_epoch = 0
 
@@ -518,6 +584,7 @@ class DeepDiveController:
             on_final=lambda tr: self.event_q.put(("final", tr)),
             on_state=lambda s: self.event_q.put(("audio_state", s)),
             start_awake=CONFIG.start_awake,
+            on_barge_in=lambda: self.event_q.put(("barge_in", None)),
         )
         self.hotkeys = GlobalHotkeys(
             on_pen=lambda: self.event_q.put(("pen", None)),
@@ -597,6 +664,10 @@ class DeepDiveController:
             "end_session",
             "diagnose",
             "help",
+            "call_start",
+            "call_hangup",
+            "call_toggle",
+            "call_mute_toggle",
         ):
             self.event_q.put((name, None))
 
@@ -639,19 +710,29 @@ class DeepDiveController:
 
     def _startup_checks(self) -> None:
         # gateway health
+        api_ready = False
+        gateway_ready = False
         try:
             h = self.client.health()
-            if not h.get("api_configured"):
+            gateway_ready = True
+            api_ready = bool(h.get("api_configured"))
+            if not api_ready:
                 self.bridge.show_callout(
                     {
                         "x": 520,
                         "y": 360,
                         "title": "DeepDive 需要配置模型",
-                        "text": "请在 .env 填入 DEEPDIVE_API_BASE / DEEPDIVE_API_KEY / DEEPDIVE_MODEL，然后重启网关与客户端。",
+                        "text": "请在控制面板 → 模型中选择服务地址、API Key 与模型名称（也可以继续配置 .env），保存后立即生效。",
                         "circle": False,
                         "duration_ms": 16000,
                     }
                 )
+                cb_model = self.on_model_config_required
+                if callable(cb_model):
+                    try:
+                        cb_model()
+                    except Exception:
+                        log.exception("model config callback failed")
         except Exception as e:
             self.bridge.show_callout(
                 {
@@ -694,7 +775,7 @@ class DeepDiveController:
                         "duration_ms": 22000,
                     }
                 )
-        elif self._mark_first_run_welcome():
+        elif api_ready and gateway_ready and self._mark_first_run_welcome():
             self.bridge.show_callout(
                 {
                     "x": 480,
@@ -760,7 +841,25 @@ class DeepDiveController:
                 up_bytes += float(e.get("upload_bytes") or 0.0)
             except Exception:
                 pass
-        return {"tasks": len(tasks), "requests": reqs, "upload_bytes": up_bytes}
+        day_keys: list[tuple[int, int, int]] = []
+        day_labels: list[str] = []
+        for offset in range(6, -1, -1):
+            dt = time.localtime(today0 - offset * 86400)
+            day_keys.append((dt.tm_year, dt.tm_mon, dt.tm_mday))
+            day_labels.append("今" if offset == 0 else str(dt.tm_mday))
+        day_counts = {k: 0 for k in day_keys}
+        for e in events:
+            if not isinstance(e, dict) or e.get("event") != "task":
+                continue
+            try:
+                dt = time.localtime(float(e.get("ts") or 0.0))
+                key = (dt.tm_year, dt.tm_mon, dt.tm_mday)
+                if key in day_counts:
+                    day_counts[key] += 1
+            except Exception:
+                continue
+        trend = [{"label": day_labels[i], "tasks": day_counts[day_keys[i]]} for i in range(7)]
+        return {"tasks": len(tasks), "requests": reqs, "upload_bytes": up_bytes, "trend": trend}
 
     def _emit_usage_stats(self) -> None:
         fn = getattr(self.bridge, "notify_usage_stats", None)
@@ -836,6 +935,19 @@ class DeepDiveController:
                     self._set_voice_reply(bool(payload))
                 elif kind == "settings":
                     self._apply_runtime_settings(payload if isinstance(payload, dict) else {})
+                elif kind == "call_start":
+                    self._handle_call_start()
+                elif kind == "call_hangup":
+                    self._handle_call_hangup()
+                elif kind == "call_toggle":
+                    if self.call_active:
+                        self._handle_call_hangup()
+                    else:
+                        self._handle_call_start()
+                elif kind == "call_mute_toggle":
+                    self._handle_call_mute_toggle()
+                elif kind == "barge_in":
+                    self._handle_barge_in()
             except Exception:
                 log.exception("event handler error (%s)", kind)
 
@@ -1160,6 +1272,9 @@ class DeepDiveController:
         self.bridge.set_status(status)
 
     def _handle_final(self, tr: Transcript) -> None:
+        during_tts = bool(getattr(tr, "during_tts", False))
+        if during_tts and not tr.voiceprint_pass:
+            return  # TTS echo / third-party speech while reading aloud
         if not tr.voiceprint_pass:
             if self._early_action is not None:
                 early = self._early_action
@@ -1167,6 +1282,10 @@ class DeepDiveController:
                 self._revert_early_action(early, "voiceprint_failed")
             self.bridge.set_status("声纹不匹配，已忽略")
             return
+        if during_tts:
+            if tr.voiceprint_zone not in ("owner", "disabled", "learning"):
+                return
+            self._kill_tts()  # voice barge-in accepted: stop the reply immediately
         # Late voice finals after sleep must be discarded (typed input stays allowed).
         audio_awake = bool(getattr(self.audio, "awake", self.awake))
         if not self.awake or not audio_awake:
@@ -1200,6 +1319,9 @@ class DeepDiveController:
                 self._revert_early_action(early, "stop")
             if self.busy or self._has_pending_confirm():
                 self._request_stop("语音停止" if zone != "text" else "文字停止")
+            elif self.call_active and self._tts_running():
+                self._kill_tts()
+                self.bridge.set_status("语音通话中 · 已打断，请继续说")
             return
         if is_clear_command(text):
             if self._early_action is not None:
@@ -1225,6 +1347,7 @@ class DeepDiveController:
             except Exception:
                 pass
             self.history.clear()
+            self.call_chat_history.clear()
             self._last_ai_ts = 0.0
             self._last_ai_said = ""
             self._last_mouse_pos = None
@@ -1455,6 +1578,14 @@ class DeepDiveController:
         if state.startswith("audio-error"):
             self.bridge.set_status(state[:40])
             return
+        if self.call_active and not (self.busy or self._has_pending_confirm()):
+            if state == "speech":
+                self.bridge.set_status("语音通话中 · 正在听你说话…")
+            elif state == "listening":
+                self.bridge.set_status(self._call_idle_status())
+            elif state == "sleeping":
+                self.bridge.set_status("通话已静音 · 点击取消静音")
+            return
         if self.busy or self._has_pending_confirm():
             return
         if state == "speech":
@@ -1486,6 +1617,14 @@ class DeepDiveController:
             self.pen_mode = False
             self.bridge.set_pen_mode(False)
         self._kill_tts()
+        if self.call_active:
+            if double_escape:
+                self._handle_call_hangup()
+                return
+            if self.busy or self._has_pending_confirm():
+                self._request_stop("Esc")
+            self.bridge.set_status("语音通话中 · 已打断，请继续说")
+            return
         if self.busy or self._has_pending_confirm():
             self._request_stop("Esc")
         else:
@@ -1505,12 +1644,130 @@ class DeepDiveController:
                 self._request_stop("Esc 退出会话")
             self.audio.set_awake(False)
             self.awake = False
+            self._deactivate_call()
             self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
+
+    def _tts_running(self) -> bool:
+        proc = self._tts_proc
+        return proc is not None and proc.poll() is None
+
+    def _call_idle_status(self) -> str:
+        if not self.call_active:
+            return "DeepDive 聆听中" if self.awake else "DeepDive 已休眠 (⌥S 唤醒)"
+        if self._tts_running():
+            return "语音通话中 · DeepDive 说话中…"
+        if not self.awake:
+            return "通话已静音 · 点击取消静音"
+        return "语音通话中 · 在听你说话"
+
+    def _set_call_sub_status(self, text: str) -> None:
+        if self.call_active:
+            self.bridge.set_status(f"语音通话中 · {text}" if not text.startswith("语音通话中") else text)
+
+    def _notify_call_transcript(self, role: str, text: str) -> None:
+        fn = getattr(self.bridge, "notify_call_transcript", None)
+        if fn is not None:
+            try:
+                fn(role, text)
+            except Exception:
+                pass
+
+    def _emit_call_state(self) -> None:
+        fn = getattr(self.bridge, "notify_call_state", None)
+        if fn is None:
+            return
+        try:
+            fn(
+                {
+                    "active": bool(self.call_active),
+                    "muted": not bool(self.awake),
+                    "started_at": float(self.call_started_at or 0.0),
+                }
+            )
+        except Exception:
+            pass
+
+    def _deactivate_call(self) -> None:
+        if not self.call_active:
+            return
+        self.call_active = False
+        self.call_started_at = 0.0
+        self._emit_call_state()
+
+    def _handle_call_start(self) -> None:
+        if self.call_active:
+            self._emit_call_state()
+            return
+        if self.busy or self._has_pending_confirm():
+            self._request_stop("开始语音通话")
+        self.call_active = True
+        self.call_started_at = time.time()
+        self.call_chat_history.clear()
+        if self.pen_mode:
+            self.pen_mode = False
+            self.bridge.set_pen_mode(False)
+        self._clear_pending_confirm(invalidate=False)
+        self.audio.set_awake(True)
+        self.awake = True
+        self._emit_call_state()
+        self.bridge.set_status("语音通话中 · 在听你说话")
+        show_toast = getattr(self.bridge, "show_toast", None)
+        if show_toast is not None:
+            try:
+                show_toast("语音通话已接通 · 直接说话或输入", 2600)
+            except Exception:
+                pass
+
+    def _handle_call_hangup(self) -> None:
+        if not self.call_active:
+            return
+        if self._early_action is not None:
+            early = self._early_action
+            self._early_action = None
+            self._revert_early_action(early, "call_hangup")
+        self._clear_pending_confirm(invalidate=True)
+        self._set_paused(False)
+        # Always invalidate in-flight/queued call work, even when idle (a message
+        # may be queued but not yet picked up by the worker thread).
+        self._request_stop("挂断通话")
+        self._kill_tts()
+        self.call_active = False
+        self.call_started_at = 0.0
+        self.audio.set_awake(False)
+        self.awake = False
+        self._emit_call_state()
+        self.bridge.set_status("通话已结束 · DeepDive 已休眠 (⌥S 唤醒)")
+
+    def _handle_call_mute_toggle(self) -> None:
+        if not self.call_active:
+            return
+        if self.awake:
+            self.audio.set_awake(False)
+            self.awake = False
+            self.bridge.set_status("通话已静音 · 点击取消静音")
+        else:
+            self.audio.set_awake(True)
+            self.awake = True
+            self.bridge.set_status(self._call_idle_status())
+        self._emit_call_state()
+
+    def _handle_barge_in(self) -> None:
+        self._kill_tts()
+        if self.call_active:
+            self.bridge.set_status("语音通话中 · 正在听你说话…")
 
     def _handle_awake(self) -> None:
         self._kill_tts()
+        was_call = self.call_active
         awake = self.audio.toggle_awake()
         self.awake = awake
+        if self.call_active:
+            if not awake:
+                self.call_active = False
+                self.call_started_at = 0.0
+                self._emit_call_state()
+            else:
+                self._emit_call_state()
         if not awake:
             # Ending the session also stops any in-flight task and clears queues.
             self._clear_pending_confirm(invalidate=True)
@@ -1525,7 +1782,11 @@ class DeepDiveController:
                 except queue.Empty:
                     pass
                 self.bridge.clear_annotations()
-            self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
+            self.bridge.set_status("通话已结束 · DeepDive 已休眠 (⌥S 唤醒)" if was_call else "DeepDive 已休眠 (⌥S 唤醒)")
+            return
+        if self.call_active:
+            self._emit_call_state()
+            self.bridge.set_status(self._call_idle_status())
             return
         self.bridge.set_status("DeepDive 聆听中 (⌥D 圈选 · ⌥S 休眠)")
 
@@ -1575,6 +1836,7 @@ class DeepDiveController:
         self._kill_tts()
         self.audio.set_awake(False)
         self.awake = False
+        self._deactivate_call()
         self.bridge.clear_annotations()
         self.bridge.set_status("DeepDive 已休眠 (⌥S 唤醒)")
 
@@ -1635,6 +1897,8 @@ class DeepDiveController:
         if not self._worker_stop.is_set():
             if awaiting_confirm:
                 self.bridge.set_status("等待确认：点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
+            elif self.call_active:
+                self.bridge.set_status(self._call_idle_status())
             else:
                 self.bridge.set_status("DeepDive 聆听中" if self.awake else "DeepDive 已休眠")
 
@@ -1948,6 +2212,10 @@ class DeepDiveController:
         self._stop_requested.clear()
         self._task_gen += 1
         self._plan_token += 1
+        gen = self._task_gen
+        token = self._plan_token
+        if self.call_active:
+            self._notify_call_transcript("user", text)
         state: dict[str, Any] = {
             "text": text,
             "meta": meta,
@@ -1978,7 +2246,10 @@ class DeepDiveController:
             "voiceprint_epoch": self._voiceprint_epoch,
         }
         try:
-            self._plan_loop(state, start_step=1)
+            if self.call_active and not call_needs_vision(text):
+                self._run_call_chat(state, gen, token)
+            else:
+                self._plan_loop(state, start_step=1)
         finally:
             try:
                 self.stream.stop()
@@ -2014,6 +2285,90 @@ class DeepDiveController:
         if "err" in result:
             raise result["err"]
         return result.get("resp")
+
+    def _request_chat_cancellable(self, payload: dict[str, Any], token: int, gen: int, timeout: float = 35.0) -> dict[str, Any] | None:
+        result: dict[str, Any] = {}
+        done = threading.Event()
+        cancel_event = threading.Event()
+
+        def _call() -> None:
+            try:
+                chat_fn = getattr(self.client, "chat", None)
+                if not callable(chat_fn):
+                    raise RuntimeError("gateway chat endpoint unavailable")
+                if isinstance(self.client, GatewayClient):
+                    result["resp"] = chat_fn(payload, timeout=timeout, cancel_event=cancel_event)
+                else:
+                    result["resp"] = chat_fn(payload, timeout=timeout)
+            except Exception as e:
+                result["err"] = e
+            finally:
+                done.set()
+
+        threading.Thread(target=_call, name="dd-chat", daemon=True).start()
+        while not done.wait(0.02):
+            if self._stop_requested.is_set() or gen != self._task_gen or token != self._plan_token:
+                cancel_event.set()
+                return None
+        if "err" in result:
+            raise result["err"]
+        return result.get("resp")
+
+    def _run_call_chat(self, state: dict[str, Any], gen: int, token: int) -> None:
+        text = str(state.get("text") or "")
+        payload = {
+            "user_text": text,
+            "history": list(self.call_chat_history[-12:]),
+            "memory_recent": list(state.get("memory_recent") or []),
+        }
+        self._set_call_sub_status("DeepDive 思考中…")
+        t0 = time.monotonic()
+        try:
+            resp = self._request_chat_cancellable(payload, token, gen, timeout=35.0)
+        except Exception as e:
+            if self._stop_requested.is_set() or gen != self._task_gen or token != self._plan_token or not self.call_active:
+                state["outcome"] = "cancelled"
+                self._finalize_task(state, gen, token)
+                return
+            state["outcome"] = "model_error"
+            state["last_error"] = str(e)[:120]
+            state["requests_count"] = 1
+            state["upload_bytes"] = len(text.encode("utf-8"))
+            self.bridge.set_status("通话模型请求失败")
+            self._notify_call_transcript("assistant", "抱歉，我这边连接模型失败了，请稍后再试。")
+            self._finalize_task(state, gen, token)
+            return
+        if (
+            resp is None
+            or self._stop_requested.is_set()
+            or gen != self._task_gen
+            or token != self._plan_token
+            or not self.call_active
+        ):
+            state["outcome"] = "cancelled"
+            self._finalize_task(state, gen, token)
+            return
+        reply = str(resp.get("reply") or "").strip()
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if not reply:
+            reply = "我刚才没想好怎么回答，可以再说一次吗？"
+        state["addressed_once"] = True
+        self._maybe_learn_voiceprint(state)
+        self._last_ai_ts = time.monotonic()
+        self._last_ai_said = reply[:80]
+        state["last_summary"] = reply[:160]
+        state["outcome"] = "completed"
+        state["requests_count"] = 1
+        state["upload_bytes"] = len(text.encode("utf-8"))
+        state["hist"].append(f"通话: {text[:40]} -> {reply[:60]}")
+        self.call_chat_history.extend(
+            [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
+        )
+        self.call_chat_history = self.call_chat_history[-16:]
+        self._notify_call_transcript("assistant", reply)
+        self._speak(reply)
+        self.bridge.set_status(self._call_idle_status())
+        self._finalize_task(state, gen, token)
 
     def _plan_loop(self, state: dict[str, Any], start_step: int = 1) -> None:
         text = str(state["text"])
@@ -2293,13 +2648,6 @@ class DeepDiveController:
             progress = str(resp.get("progress") or "").strip()[:16]
             state["progress"] = progress
             step_metrics["progress"] = progress
-            speak = str(resp.get("speak") or "").strip()
-            if speak:
-                self.bridge.set_status(speak[:28])
-                self.bridge.show_toast(speak, 3500)
-                if CONFIG.voice_reply:
-                    self._speak(speak)
-
             actions_raw = resp.get("actions")
             if actions_raw is None:
                 actions_raw = []
@@ -2442,12 +2790,24 @@ class DeepDiveController:
                     except Exception:
                         pass
                 hist.append(f"用户: {text} -> 等待确认({len(actions)} actions)")
+                self.bridge.set_status("需要确认：高风险操作")
+                if self.call_active:
+                    self._notify_call_transcript("assistant", "这个操作需要你确认后才会执行。")
                 emit_step(
                     "awaiting_confirm",
                     action_count=len(actions),
                     actions=[str(a.get("act", "")) for a in actions],
                 )
                 return
+
+            speak = str(resp.get("speak") or "").strip()
+            if speak:
+                if self.call_active:
+                    self._notify_call_transcript("assistant", speak)
+                self.bridge.set_status(speak[:28])
+                self.bridge.show_toast(speak, 3500)
+                if CONFIG.voice_reply or self.call_active:
+                    self._speak(speak)
 
             if actions:
                 if self._paused.is_set():
@@ -2684,6 +3044,7 @@ class DeepDiveController:
             return
         self._kill_tts()
         set_muted = getattr(self.audio, "set_muted", None)
+        set_speaking = getattr(self.audio, "set_speaking", None)
         try:
             if sys.platform == "win32":
                 safe = text.replace("'", "''")
@@ -2698,10 +3059,26 @@ class DeepDiveController:
                 if voice:
                     cmd += ["-v", voice]
                 cmd.append(text)
-            if set_muted is not None:
+            if set_speaking is not None:
+                set_speaking(True, allow_barge_in=bool(self.call_active and self.awake))
+            elif set_muted is not None:
                 set_muted(True)
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._tts_proc = proc
+            if self.call_active:
+                self.bridge.set_status(self._call_idle_status())
+
+            def _finish_audio() -> None:
+                if set_speaking is not None:
+                    try:
+                        set_speaking(False)
+                    except Exception:
+                        pass
+                elif set_muted is not None:
+                    try:
+                        set_muted(False)
+                    except Exception:
+                        pass
 
             def _watch() -> None:
                 try:
@@ -2711,16 +3088,19 @@ class DeepDiveController:
                 finally:
                     if self._tts_proc is proc:
                         self._tts_proc = None
-                        if set_muted is not None:
-                            try:
-                                set_muted(False)
-                            except Exception:
-                                pass
+                        _finish_audio()
+                        if self.call_active and not self._worker_stop.is_set():
+                            self.bridge.set_status(self._call_idle_status())
 
             threading.Thread(target=_watch, name="dd-tts", daemon=True).start()
         except Exception:
             self._tts_proc = None
-            if set_muted is not None:
+            if set_speaking is not None:
+                try:
+                    set_speaking(False)
+                except Exception:
+                    pass
+            elif set_muted is not None:
                 try:
                     set_muted(False)
                 except Exception:
@@ -2783,8 +3163,14 @@ class DeepDiveController:
                 proc.terminate()
             except Exception:
                 pass
+        set_speaking = getattr(self.audio, "set_speaking", None)
         set_muted = getattr(self.audio, "set_muted", None)
-        if set_muted is not None:
+        if set_speaking is not None:
+            try:
+                set_speaking(False)
+            except Exception:
+                pass
+        elif set_muted is not None:
             try:
                 set_muted(False)
             except Exception:
@@ -2838,21 +3224,30 @@ def release_instance_lock(handle: Any) -> None:
 
 
 def _make_tray_icon() -> QIcon:
+    """Monochrome whale-tail template icon for menu-bar / system tray."""
     pm = QPixmap()
     try:
-        pm.loadFromData(brand.logo_png(44), "PNG")
+        pm.loadFromData(brand.template_png(44), "PNG")
     except Exception:
         pm = QPixmap(44, 44)
-        pm.fill(QColor(58, 124, 255))
+        pm.fill(QColor(0, 0, 0))
     return QIcon(pm)
 
 
 def _make_status_png() -> bytes:
-    """Monochrome whale template glyph for the native macOS menu-bar item."""
+    """Monochrome whale-tail template glyph for the native macOS menu-bar item."""
     try:
         return brand.template_png(44)
     except Exception:
         return b""
+
+
+def is_status_right_click(event_type: int, button_number: int = 0) -> bool:
+    """True for a right-click on the macOS status item (NSEvent type 3/4 or button 1)."""
+    try:
+        return int(button_number) == 1 or int(event_type) in (3, 4)
+    except Exception:
+        return False
 
 
 def main() -> int:
@@ -2892,14 +3287,16 @@ def main() -> int:
     confirm_bar = ConfirmBarWindow(bridge)
     dock = CommandDockWindow(bridge)
     permission_window = PermissionGuideWindow(bridge)
-    settings_window = SettingsWindow(bridge)
+    control_center = ControlCenterWindow(bridge)
     hub = DeepDiveHub(bridge)
+    call_window = CallWindow(bridge)
     overlay.show()
     if bool(getattr(CONFIG, "show_control_bar", True)):
         dock.show()
 
     controller = DeepDiveController(bridge, ink_state)
     controller.on_permission_required = lambda: bridge.send_hub_action("permissions")
+    controller.on_model_config_required = lambda: bridge.request_model_config()
     bridge.quit_requested.connect(app.quit)
 
     def _on_global_hub_action(name: str) -> None:
@@ -2924,17 +3321,20 @@ def main() -> int:
                 from Foundation import NSData
 
                 class _HubTarget(NSObject):
-                    def initWithHub_(self, h):
+                    def initWithHub_control_quit_(self, h, control, quit_cb):
                         self = objc.super(_HubTarget, self).init()
                         if self is None:
                             return None
                         self._hub = h
+                        self._control = control
+                        self._quit_cb = quit_cb
+                        self._menu = None
                         return self
 
-                    def toggleHub_(self, sender):
+                    def _toggle_hub(self, sender):
                         rect = None
                         try:
-                            win = sender.window()
+                            win = sender.window() if sender is not None else None
                             fr = win.frame() if win is not None else None
                             if fr is not None:
                                 rect = QRect(
@@ -2947,6 +3347,61 @@ def main() -> int:
                             rect = None
                         try:
                             self._hub.toggle_from_tray(rect)
+                        except Exception:
+                            pass
+
+                    def _popup_menu(self, sender):
+                        try:
+                            from AppKit import NSMenu, NSMenuItem, NSEvent
+
+                            menu = NSMenu.alloc().init()
+                            menu.setAutoenablesItems_(False)
+                            item_hub = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("打开 Hub", "showHub:", "")
+                            item_hub.setTarget_(self)
+                            menu.addItem_(item_hub)
+                            item_cp = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("控制面板", "openControlPanel:", "")
+                            item_cp.setTarget_(self)
+                            menu.addItem_(item_cp)
+                            menu.addItem_(NSMenuItem.separatorItem())
+                            item_quit = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("退出 DeepDive", "quitDeepDive:", "q")
+                            item_quit.setTarget_(self)
+                            menu.addItem_(item_quit)
+                            self._menu = menu
+                            try:
+                                menu.popUpMenuPositioningItem_atLocation_inView_(None, NSEvent.mouseLocation(), None)
+                            except Exception:
+                                sender.popUpStatusItemMenu_(menu)
+                        except Exception:
+                            log.exception("failed to show status context menu")
+
+                    def toggleHub_(self, sender):
+                        try:
+                            from AppKit import NSApp, NSEvent
+                            evt = NSApp.currentEvent()
+                            etype = int(evt.type()) if evt is not None else 0
+                            bnum = int(evt.buttonNumber()) if evt is not None else 0
+                            if is_status_right_click(etype, bnum):
+                                self._popup_menu(sender)
+                                return
+                        except Exception:
+                            pass
+                        self._toggle_hub(sender)
+
+                    def showHub_(self, sender):
+                        try:
+                            self._hub.toggle_from_tray(None)
+                        except Exception:
+                            pass
+
+                    def openControlPanel_(self, sender):
+                        try:
+                            self._control.show_settings()
+                        except Exception:
+                            pass
+
+                    def quitDeepDive_(self, sender):
+                        try:
+                            self._quit_cb()
                         except Exception:
                             pass
 
@@ -2976,7 +3431,9 @@ def main() -> int:
                     ud.synchronize()
                 except Exception:
                     pass
-                status_target = _HubTarget.alloc().initWithHub_(hub)
+                status_target = _HubTarget.alloc().initWithHub_control_quit_(
+                    hub, control_center, bridge.quit_requested.emit
+                )
                 status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
                     NSVariableStatusItemLength
                 )
@@ -2998,9 +3455,15 @@ def main() -> int:
                         img.setTemplate_(True)
                         btn.setImage_(img)
                         btn.setImagePosition_(NSImageOnly)
-                    btn.setToolTip_("DeepDive 深潜")
+                    btn.setToolTip_("DeepDive 深潜 · 左键打开 Hub · 右键菜单")
                     btn.setTarget_(status_target)
                     btn.setAction_("toggleHub:")
+                    try:
+                        from AppKit import NSEventMaskLeftMouseUp, NSEventMaskRightMouseUp
+
+                        btn.sendActionOn_(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
+                    except Exception:
+                        pass
                     def _log_status_item() -> None:
                         try:
                             from AppKit import NSBundle, NSProcessInfo
@@ -3024,12 +3487,21 @@ def main() -> int:
         if status_item is None:
             tray = QSystemTrayIcon(_make_tray_icon(), app)
             tray.setToolTip("DeepDive 深潜")
-            tray.setContextMenu(None)
+            tray_menu = QMenu()
+            act_hub = tray_menu.addAction("打开 Hub")
+            act_hub.triggered.connect(lambda *_: hub.toggle_from_tray(tray.geometry()))
+            act_cp = tray_menu.addAction("控制面板")
+            act_cp.triggered.connect(lambda *_: control_center.show_settings())
+            tray_menu.addSeparator()
+            act_quit = tray_menu.addAction("退出 DeepDive")
+            act_quit.triggered.connect(lambda *_: bridge.quit_requested.emit())
+            tray.setContextMenu(tray_menu)
+            tray._ctx_menu = tray_menu
 
             def _tray_activated(reason: Any) -> None:
                 try:
                     R = QSystemTrayIcon.ActivationReason
-                    if reason in (R.Trigger, R.Context, R.DoubleClick):
+                    if reason in (R.Trigger, R.DoubleClick):
                         hub.toggle_from_tray(tray.geometry())
                 except Exception:
                     pass
@@ -3037,7 +3509,7 @@ def main() -> int:
             tray.activated.connect(_tray_activated)
             tray.show()
     try:
-        bridge.show_toast("DeepDive 已启动 · 点击菜单栏 D 打开 Hub", 2600)
+        bridge.show_toast("DeepDive 已启动 · 点击菜单栏图标打开 Hub · 右键可退出", 2800)
     except Exception:
         pass
 
@@ -3048,6 +3520,10 @@ def main() -> int:
         QTimer.singleShot(700, lambda: hub.show_hub(None))
     if os.environ.get("DEEPDIVE_SHOW_PERMISSIONS") == "1":
         QTimer.singleShot(700, permission_window.show_guide)
+    if os.environ.get("DEEPDIVE_SHOW_CALL") == "1":
+        QTimer.singleShot(700, lambda: bridge.send_hub_action("call_start"))
+    if os.environ.get("DEEPDIVE_SHOW_CONTROL") == "1":
+        QTimer.singleShot(700, lambda: bridge.request_model_config())
 
     cleaned = {"done": False}
 
@@ -3070,8 +3546,9 @@ def main() -> int:
             confirm_bar,
             dock,
             permission_window,
-            settings_window,
+            control_center,
             hub,
+            call_window,
         ):
             try:
                 w.hide()

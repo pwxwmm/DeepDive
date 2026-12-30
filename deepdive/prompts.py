@@ -289,3 +289,30 @@ def build_plan_messages(req: Any) -> list[dict[str, Any]]:
             ],
         },
     ]
+
+
+CALL_SYSTEM_PROMPT = (
+    "你是 DeepDive（深潜），正在和用户进行一场实时语音通话（电话式对话）。\n"
+    "用自然、口语化、简洁的中文回答（除非用户说英文），通常 1-4 句，除非用户明确要求详细展开。\n"
+    "不要输出 Markdown 标记、代码块、项目符号或表情符号，因为你的回复会被直接朗读出来。\n"
+    "遇到不知道或听不清的内容直接说明，不要编造。"
+)
+
+
+def build_call_messages(req: Any) -> list[dict[str, Any]]:
+    """Build lightweight text-only messages for call-mode conversation."""
+    g = req.get if isinstance(req, dict) else (lambda k, d=None: getattr(req, k, d))
+    system = CALL_SYSTEM_PROMPT
+    mem = [str(x) for x in (g("memory_recent", []) or []) if str(x).strip()]
+    if mem:
+        system += "\n最近任务记忆（仅在相关时参考）：" + " ; ".join(mem[-4:])
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+    for item in (g("history", []) or [])[-12:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:1200]})
+    messages.append({"role": "user", "content": str(g("user_text", "") or "").strip()})
+    return messages

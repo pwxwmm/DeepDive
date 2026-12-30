@@ -37,13 +37,14 @@ def test_build_app_script_creates_valid_bundle(tmp_path):
     if Path("/usr/bin/iconutil").exists():
         icon = app / "Contents" / "Resources" / "AppIcon.icns"
         assert icon.is_file() and icon.stat().st_size > 1000
-    text = exe.read_text(encoding="utf-8")
-    assert "scripts/app_entry.py" in text
-    assert str(ROOT) in text  # absolute checkout path embedded at build time
-    assert "exec " in text  # exec replaces bash so LaunchServices owns a real NSApplication
-    # Launcher must be valid shell syntax.
-    r2 = subprocess.run(["/bin/bash", "-n", str(exe)], capture_output=True, text=True, timeout=10)
-    assert r2.returncode == 0, r2.stderr
+    # Native Mach-O launcher embedded in the bundle: keeps RunningBoard/TCC
+    # identity as DeepDive.app instead of re-execing Homebrew's Python.app.
+    data = exe.read_bytes()
+    assert data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+    assert (ROOT / "scripts" / "app_entry.py").as_posix().encode() in data
+    assert str(ROOT).encode() in data  # absolute checkout path embedded at build time
+    assert (app / "Contents" / "pyvenv.cfg").is_file()
+    assert (app / "Contents" / "lib").exists()
     # Optional: macOS plutil validates the plist.
     if Path("/usr/bin/plutil").exists():
         r3 = subprocess.run(["/usr/bin/plutil", "-lint", str(plist_path)], capture_output=True, text=True, timeout=10)

@@ -67,6 +67,7 @@ class Transcript:
     voiceprint_ms: float = 0.0
     is_non_speech_event: bool = False
     embedding: np.ndarray | None = None
+    during_tts: bool = False
 
 
 def parse_sensevoice_output(raw: str) -> tuple[str, str, str, list[str]]:
@@ -478,10 +479,13 @@ class AudioEngine:
         on_final: Callable[[Transcript], None],
         on_state: Callable[[str], None],
         start_awake: bool | None = None,
+        *,
+        on_barge_in: Callable[[], None] | None = None,
     ) -> None:
         self.on_partial = on_partial
         self.on_final = on_final
         self.on_state = on_state
+        self.on_barge_in = on_barge_in
         self.engine = LocalSenseVoice()
         self.vad = LocalSileroVAD()
         self._awake = threading.Event()
@@ -489,6 +493,8 @@ class AudioEngine:
             self._awake.set()
         self._stop = threading.Event()
         self._muted = threading.Event()
+        self._speaking = threading.Event()
+        self._barge_allowed = False
         self._frame_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=1024)
         self._threads: list[threading.Thread] = []
         self._last_state = ""
@@ -526,18 +532,43 @@ class AudioEngine:
     def set_muted(self, muted: bool) -> None:
         """Ignore microphone audio while our own TTS/read-aloud is playing."""
         if muted:
+            self._speaking.clear()
+            self._barge_allowed = False
             self._muted.set()
+            try:
+                while True:
+                    self._frame_q.get_nowait()
+            except queue.Empty:
+                pass
         else:
+            self._speaking.clear()
+            self._barge_allowed = False
             self._muted.clear()
-        try:
-            while True:
-                self._frame_q.get_nowait()
-        except queue.Empty:
-            pass
+
+    def set_speaking(self, speaking: bool, allow_barge_in: bool = False) -> None:
+        """TTS playback state.
+
+        With ``allow_barge_in`` the mic stays live so the user can interrupt a
+        reply by speaking; otherwise TTS hard-mutes the mic as before.
+        """
+        if speaking and allow_barge_in:
+            self._muted.clear()
+            self._barge_allowed = True
+            self._speaking.set()
+        elif speaking:
+            self.set_muted(True)
+        else:
+            self._speaking.clear()
+            self._barge_allowed = False
+            self._muted.clear()
 
     @property
     def muted(self) -> bool:
         return self._muted.is_set()
+
+    @property
+    def speaking(self) -> bool:
+        return self._speaking.is_set()
 
     def confirm_owner(self, emb: np.ndarray | None) -> None:
         try:
@@ -647,6 +678,10 @@ class AudioEngine:
         in_speech = False
         silence_frames = 0
         partial_counter = 0
+        was_speaking = False
+        barge_active = False
+        spike_count = 0
+        echo_hist: deque[float] = deque(maxlen=25)
 
         def reset_utt() -> None:
             nonlocal in_speech, silence_frames, partial_counter
@@ -659,6 +694,11 @@ class AudioEngine:
                 self.vad.reset()
             except Exception:
                 pass
+
+        def vp_calibrated() -> bool:
+            vp = getattr(getattr(self.engine, "voiceprint", None), "is_calibrated", False)
+            enabled = getattr(getattr(self.engine, "voiceprint", None), "enabled", True)
+            return bool(enabled and vp)
 
         while not self._stop.is_set():
             if self._muted.is_set():
@@ -681,6 +721,49 @@ class AudioEngine:
             try:
                 frame = self._frame_q.get(timeout=0.05)
             except queue.Empty:
+                continue
+
+            speaking = self._speaking.is_set()
+            if was_speaking and not speaking:
+                if not barge_active:
+                    # TTS ended normally: discard any echo captured as speech.
+                    if in_speech or speech_buf:
+                        reset_utt()
+                    pre_roll.clear()
+                    spike_count = 0
+                    echo_hist.clear()
+                barge_active = False
+            was_speaking = speaking
+
+            if speaking and not barge_active and not vp_calibrated():
+                # Energy gate fallback when voiceprint is not calibrated yet:
+                # watch for sustained mic energy clearly above the TTS echo level.
+                pre_roll.append(frame)
+                rms = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+                if len(echo_hist) >= 6:
+                    med = float(np.median(echo_hist))
+                    threshold = max(0.055, med * 2.4)
+                else:
+                    threshold = 0.055
+                if rms >= threshold:
+                    spike_count += 1
+                else:
+                    spike_count = max(0, spike_count - 1)
+                echo_hist.append(rms)
+                if spike_count >= 4:
+                    barge_active = True
+                    spike_count = 0
+                    in_speech = True
+                    speech_buf = list(pre_roll)
+                    silence_frames = 0
+                    partial_counter = 0
+                    self._emit_state("speech")
+                    cb = self.on_barge_in
+                    if cb is not None:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
                 continue
 
             speech = self.vad.is_speech_frame(frame)
@@ -706,7 +789,10 @@ class AudioEngine:
                         try:
                             tr = self.engine.transcribe(audio, is_partial=True, voiceprint=True)
                             if tr.text and tr.text.strip() and tr.voiceprint_pass:
-                                self.on_partial((tr.text, tr.voiceprint_zone))
+                                if speaking and tr.voiceprint_zone not in ("owner", "disabled"):
+                                    pass  # ignore possible TTS echo / non-owner partial
+                                else:
+                                    self.on_partial((tr.text, tr.voiceprint_zone))
                         except Exception:
                             pass
                 if silence_frames * (FRAME_SIZE / SAMPLE_RATE) >= SILENCE_END_S:
@@ -716,6 +802,7 @@ class AudioEngine:
                         try:
                             tr = self.engine.transcribe(audio, is_partial=False, voiceprint=True)
                             if tr.text and tr.text.strip():
+                                tr.during_tts = bool(speaking)
                                 self.on_final(tr)
                         except Exception as e:
                             print(f"[audio] transcribe error: {e}", flush=True)

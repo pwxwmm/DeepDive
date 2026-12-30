@@ -963,3 +963,129 @@ def _apply_explanation(step: StepResult, txt: str) -> None:
             "label": "讲解卡片",
         }
     )
+
+
+# --------------------------------------------------------------------------
+# Fast call-mode conversation (text-only, no screenshot / AX / tool schema)
+# --------------------------------------------------------------------------
+
+def _chat_payload_variants(req: Any) -> list[dict[str, Any]]:
+    from .prompts import build_call_messages
+
+    messages = build_call_messages(req)
+    base: dict[str, Any] = {
+        "model": CONFIG.model,
+        "messages": messages,
+        "temperature": 0.6,
+        "max_tokens": 260,
+        "stream": True,
+    }
+    full = dict(base, reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+    return [full, base]
+
+
+def _clean_call_reply(text: str) -> str:
+    s = re.sub(r"```.*?```", "", text or "", flags=re.S)
+    s = re.sub(r"[`*_#]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:600]
+
+
+def _sync_text_once(
+    client: httpx.Client, url: str, headers: dict[str, str], payload: dict[str, Any], timeout: httpx.Timeout
+) -> str:
+    with client.stream("POST", url, headers=headers, json=payload, timeout=timeout) as resp:
+        if resp.status_code >= 400:
+            body = resp.read().decode("utf-8", errors="replace")
+            raise _HTTPStatusError(resp.status_code, body)
+        ctype = resp.headers.get("content-type", "")
+        if "application/json" in ctype and "event-stream" not in ctype:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return _content_from_completion(body)
+        buf = ""
+        for line in resp.iter_lines():
+            delta = _extract_content_from_sse_line(line)
+            if delta:
+                buf += delta
+        return buf
+
+
+async def _async_text_once(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: httpx.Timeout,
+) -> str:
+    async with client.stream("POST", url, headers=headers, json=payload, timeout=timeout) as resp:
+        if resp.status_code >= 400:
+            body = (await resp.aread()).decode("utf-8", errors="replace")
+            raise _HTTPStatusError(resp.status_code, body)
+        ctype = resp.headers.get("content-type", "")
+        if "application/json" in ctype and "event-stream" not in ctype:
+            body = json.loads((await resp.aread()).decode("utf-8", errors="replace"))
+            return _content_from_completion(body)
+        buf = ""
+        async for line in resp.aiter_lines():
+            delta = _extract_content_from_sse_line(line)
+            if delta:
+                buf += delta
+        return buf
+
+
+def chat_reply(req: Any) -> str:
+    """Synchronous fast conversational reply (direct mode / tests)."""
+    if not CONFIG.api_base:
+        raise ModelError("DEEPDIVE_API_BASE is not configured")
+    url = chat_completions_url(CONFIG.api_base)
+    headers = auth_headers(CONFIG.api_key)
+    timeout = httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT)
+    last_err: Exception | None = None
+    client = _get_sync_client()
+    for variant in _chat_payload_variants(req):
+        try:
+            txt = _clean_call_reply(_sync_text_once(client, url, headers, variant, timeout))
+            if txt:
+                return txt
+            last_err = ModelError("model returned empty reply")
+        except _HTTPStatusError as e:
+            last_err = e
+            if e.status in (400, 404, 422):
+                continue
+            if e.status in (401, 403):
+                raise ModelError(f"model authentication failed (HTTP {e.status})") from e
+            raise ModelError(str(e)) from e
+        except ModelError as e:
+            raise ModelError(str(e)) from e
+        except Exception as e:
+            raise ModelError(f"model request failed: {type(e).__name__}: {e}") from e
+    raise ModelError(str(last_err) if last_err else "model request failed")
+
+
+async def chat_reply_async(req: Any) -> str:
+    """Async fast conversational reply used by gateway /api/chat."""
+    if not CONFIG.api_base:
+        raise ModelError("DEEPDIVE_API_BASE is not configured")
+    url = chat_completions_url(CONFIG.api_base)
+    headers = auth_headers(CONFIG.api_key)
+    timeout = httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT)
+    last_err: Exception | None = None
+    client = _get_async_client()
+    for variant in _chat_payload_variants(req):
+        try:
+            txt = _clean_call_reply(await _async_text_once(client, url, headers, variant, timeout))
+            if txt:
+                return txt
+            last_err = ModelError("model returned empty reply")
+        except _HTTPStatusError as e:
+            last_err = e
+            if e.status in (400, 404, 422):
+                continue
+            if e.status in (401, 403):
+                raise ModelError(f"model authentication failed (HTTP {e.status})") from e
+            raise ModelError(str(e)) from e
+        except ModelError as e:
+            raise ModelError(str(e)) from e
+        except Exception as e:
+            raise ModelError(f"model request failed: {type(e).__name__}: {e}") from e
+    raise ModelError(str(last_err) if last_err else "model request failed")

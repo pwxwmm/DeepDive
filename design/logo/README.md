@@ -8,12 +8,12 @@
 | --- | --- |
 | 编辑彩色图标 | [DeepDive.svg](DeepDive.svg)，包含独立的底色、鲸尾、海浪和气泡图层 |
 | 应用内图标与宣传素材 | [DeepDive.png](DeepDive.png)，1024 × 1024，圆角外透明 |
-| macOS 应用包 | [DeepDive.icns](DeepDive.icns)，含 16、32、128、256、512 点的普通和 Retina 版本，已留出外边距和阴影 |
+| macOS 应用包（满版方形，交给系统圆角/图标底板裁切，避免 macOS 26+ 出现灰色外框） | [DeepDive.icns](DeepDive.icns)，含 16、32、128、256、512 点的普通和 Retina 版本；源文件 [DeepDive-app-icon.svg](DeepDive-app-icon.svg) |
 | macOS 图标预览 | [DeepDive-macOS.png](DeepDive-macOS.png)，512 × 512 |
 | 单色标志 | [DeepDiveMark.svg](DeepDiveMark.svg)，可用 `currentColor` 着色 |
 | 菜单栏 | [DeepDiveTemplate.svg](DeepDiveTemplate.svg) 和 [44 × 44 PNG](DeepDiveTemplate.png)，按 22 点显示并启用模板渲染 |
 
-此目录只存放设计资源。现有构建脚本仍使用 `deepdive/client/brand.py` 生成应用图标。
+此目录存放设计源文件；应用运行时与构建脚本已通过 `deepdive/client/assets/` 接入这些资源（`DeepDive.png`、`DeepDiveTemplate.png`、`DeepDive.icns`）。
 
 <details>
 <summary>概念图提示词</summary>

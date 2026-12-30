@@ -51,3 +51,22 @@ class StepResult(BaseModel):
     explanation: str = ""
     actions: list[dict[str, Any]] = Field(default_factory=list)
     validation_errors: list[str] = Field(default_factory=list)
+
+
+class ChatRequest(BaseModel):
+    """Fast conversational turn used by call mode (no screenshot / AX)."""
+
+    user_text: str
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    memory_recent: list[str] = Field(default_factory=list)
+
+
+class ModelConfigUpdate(BaseModel):
+    api_base: str = ""
+    model: str = ""
+    api_key: str | None = None
+
+
+class ModelListRequest(BaseModel):
+    api_base: str = ""
+    api_key: str | None = None

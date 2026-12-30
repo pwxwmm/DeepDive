@@ -273,3 +273,66 @@ def apply_prefs(
 
 CONFIG = Config()
 apply_prefs(load_prefs())
+
+
+def model_config_path(cfg: Config | None = None) -> Path:
+    target = cfg if cfg is not None else CONFIG
+    return target.data_dir / "model.json"
+
+
+def load_model_config(path: Path | None = None) -> dict[str, str]:
+    p = Path(path) if path is not None else model_config_path()
+    try:
+        if not p.is_file():
+            return {}
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for key in ("api_base", "api_key", "model"):
+            if key in raw and raw[key] is not None:
+                val = str(raw[key])
+                out[key] = val.rstrip("/") if key == "api_base" else val
+        return out
+    except Exception:
+        return {}
+
+
+def apply_model_config(cfg: Config | None = None, path: Path | None = None) -> list[str]:
+    target = cfg if cfg is not None else CONFIG
+    data = load_model_config(path)
+    applied: list[str] = []
+    for key in ("api_base", "api_key", "model"):
+        if key not in data:
+            continue
+        val = str(data[key])
+        if key == "api_base":
+            val = val.rstrip("/")
+        setattr(target, key, val)
+        applied.append(key)
+    return applied
+
+
+def save_model_config(data: dict[str, str], path: Path | None = None) -> bool:
+    p = Path(path) if path is not None else model_config_path()
+    payload = {
+        "api_base": str(data.get("api_base", "") or "").rstrip("/"),
+        "api_key": str(data.get("api_key", "") or ""),
+        "model": str(data.get("model", "") or ""),
+    }
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        tmp.replace(p)
+        try:
+            os.chmod(p, 0o600)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False

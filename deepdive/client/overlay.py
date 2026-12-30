@@ -5,6 +5,7 @@ import math
 import queue
 import threading
 import time
+import httpx
 from typing import Any
 
 from PySide6.QtCore import (
@@ -35,6 +36,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFormLayout,
     QButtonGroup,
@@ -82,6 +84,14 @@ def _brand_pixmap(size: int) -> QPixmap:
         out = QPixmap(int(size), int(size))
         out.fill(QColor(58, 124, 255))
         return out
+
+
+def _ui_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    font = QFont()
+    font.setFamilies([".AppleSystemUIFont", "PingFang SC", "Helvetica Neue"])
+    font.setPixelSize(int(pixel_size))
+    font.setWeight(weight)
+    return font
 
 
 def _system_is_light() -> bool:
@@ -247,12 +257,15 @@ class OverlayBridge(QObject):
     toggle_pen_requested = Signal()
     clear_requested = Signal()
     settings_requested = Signal()
+    model_config_requested = Signal()
     settings_changed = Signal(dict)
     show_status_changed = Signal(bool)
     show_control_bar_changed = Signal(bool)
     theme_changed = Signal(bool)
     hub_action = Signal(str)
     usage_stats = Signal(dict)
+    call_state_changed = Signal(dict)
+    call_transcript = Signal(dict)
     quit_requested = Signal()
 
     def __init__(self) -> None:
@@ -343,6 +356,9 @@ class OverlayBridge(QObject):
     def request_settings(self) -> None:
         self._emit("settings_requested")
 
+    def request_model_config(self) -> None:
+        self._emit("model_config_requested")
+
     def notify_settings_changed(self, changes: dict[str, Any]) -> None:
         self._emit("settings_changed", dict(changes))
 
@@ -357,6 +373,12 @@ class OverlayBridge(QObject):
 
     def notify_usage_stats(self, stats: dict[str, Any]) -> None:
         self._emit("usage_stats", dict(stats or {}))
+
+    def notify_call_state(self, state: dict[str, Any]) -> None:
+        self._emit("call_state_changed", dict(state or {}))
+
+    def notify_call_transcript(self, role: str, text: str) -> None:
+        self._emit("call_transcript", {"role": str(role or ""), "text": str(text or "")})
 
     def clear_annotations(self) -> None:
         self._emit("clear_annotations_requested")
@@ -1278,6 +1300,1136 @@ class ControlBarWindow(QWidget):
             painter.end()
 
 
+class _ToggleSwitch(QCheckBox):
+    """Compact iOS-style switch used inside the control panel."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(36, 20)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def hitButton(self, pos: Any) -> bool:
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            checked = self.isChecked()
+            if checked:
+                track = QColor(29, 29, 31) if light else QColor(245, 245, 247)
+                knob = QColor(255, 255, 255) if light else QColor(29, 29, 31)
+                if self.isDown():
+                    track = QColor(67, 67, 70) if light else QColor(209, 209, 214)
+            else:
+                track = QColor(209, 209, 214) if light else QColor(72, 72, 74)
+                knob = QColor(255, 255, 255)
+                if self.isDown():
+                    track = QColor(174, 174, 178) if light else QColor(99, 99, 102)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(track))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), h / 2.0, h / 2.0)
+            cx = w - 10.0 if checked else 10.0
+            p.setBrush(QBrush(knob))
+            p.drawEllipse(QPointF(cx, h / 2.0), 7.0, 7.0)
+        finally:
+            p.end()
+
+
+API_BASE_PRESETS = (
+    "https://api.deepseek.com/v1",
+    "https://api.openai.com/v1",
+    "https://openrouter.ai/api/v1",
+    "https://api.siliconflow.cn/v1",
+    "https://api.moonshot.cn/v1",
+    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "https://ark.cn-beijing.volces.com/api/v3",
+)
+
+MODEL_PRESETS = (
+    "deepseek-v4.1-flash",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "gpt-4.1",
+    "gpt-4o",
+    "claude-sonnet-4",
+    "qwen-max",
+    "glm-4.6",
+)
+
+
+class ControlCenterWindow(QWidget):
+    """Magpie-style desktop control panel: neutral palette, top tabs, white list cards."""
+
+    models_loaded = Signal(object)
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._loading = False
+        self._tab_idx = 0
+        self._model_loaded_for_present = False
+        self._key_display = ""
+        self._fetching_models = False
+        self._last_models_fetch_key: tuple[str, str] | None = None
+        self._appearance_order = ["auto", "light", "dark"]
+        self.setWindowTitle("DeepDive")
+        self.setObjectName("cpRoot")
+        self.setMinimumSize(900, 640)
+        self.resize(1040, 700)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        topbar = QWidget(self)
+        topbar.setObjectName("cpTopBar")
+        topbar.setFixedHeight(58)
+        th = QHBoxLayout(topbar)
+        th.setContentsMargins(78, 0, 22, 0)
+        th.setSpacing(8)
+        self.brand_icon = QLabel()
+        self.brand_icon.setObjectName("cpBrandIcon")
+        self.brand_icon.setFixedSize(24, 24)
+        self.brand_icon.setAlignment(Qt.AlignCenter)
+        th.addWidget(self.brand_icon)
+        self.brand_title = QLabel("DeepDive")
+        self.brand_title.setObjectName("cpBrandTitle")
+        th.addWidget(self.brand_title)
+        th.addStretch(1)
+
+        tabs = QHBoxLayout()
+        tabs.setSpacing(4)
+        self._nav_buttons: list[QPushButton] = []
+        for idx, label in enumerate(("模型", "通用", "状态")):
+            b = QPushButton(label)
+            b.setObjectName("cpTopTab")
+            b.setCheckable(True)
+            b.setFixedHeight(30)
+            b.setMinimumWidth(72)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(lambda _c=False, i=idx: self._switch_tab(i))
+            tabs.addWidget(b)
+            self._nav_buttons.append(b)
+        self._nav_buttons[0].setChecked(True)
+        th.addLayout(tabs)
+        th.addStretch(1)
+
+        self.btn_top_refresh = QPushButton("↻")
+        self.btn_top_refresh.setObjectName("cpIconBtn")
+        self.btn_top_refresh.setFixedSize(30, 30)
+        self.btn_top_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_top_refresh.setFocusPolicy(Qt.NoFocus)
+        self.btn_top_refresh.setToolTip("刷新当前页面")
+        self.btn_top_refresh.clicked.connect(self._refresh_current)
+        th.addWidget(self.btn_top_refresh)
+        self.btn_top_settings = QPushButton("⚙")
+        self.btn_top_settings.setObjectName("cpIconBtn")
+        self.btn_top_settings.setFixedSize(30, 30)
+        self.btn_top_settings.setCursor(Qt.PointingHandCursor)
+        self.btn_top_settings.setFocusPolicy(Qt.NoFocus)
+        self.btn_top_settings.setToolTip("打开通用设置")
+        self.btn_top_settings.clicked.connect(lambda: self._switch_tab(1))
+        th.addWidget(self.btn_top_settings)
+        root.addWidget(topbar)
+
+        content = QWidget(self)
+        content.setObjectName("cpContent")
+        cv = QVBoxLayout(content)
+        cv.setContentsMargins(24, 4, 24, 24)
+        cv.setSpacing(0)
+        self.badge_label = QLabel("")
+        self.badge_label.hide()
+        self.page_title = QLabel("")
+        self.page_title.hide()
+        self.page_subtitle = QLabel("")
+        self.page_subtitle.hide()
+        self.stack = QStackedWidget()
+        cv.addWidget(self.stack, 1)
+        self._build_model_page()
+        self._build_general_page()
+        self._build_about_page()
+        root.addWidget(content, 1)
+
+        self.models_loaded.connect(self._on_models_loaded)
+        self._bind_bridge()
+        self._load_settings_values()
+        self._apply_theme()
+        self._model_loaded_for_present = True
+        try:
+            self._switch_tab(0)
+        finally:
+            self._model_loaded_for_present = False
+        self.hide()
+
+    # -- small helpers -----------------------------------------------------
+    def _mono_brand_pixmap(self, size: int) -> QPixmap:
+        base = QPixmap()
+        try:
+            base.loadFromData(brand.template_png(44), "PNG")
+        except Exception:
+            return _brand_pixmap(size)
+        if _is_light():
+            return base.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        out = QPixmap(base.size())
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        try:
+            p.drawPixmap(0, 0, base)
+            p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            p.fillRect(out.rect(), QColor("#f5f5f7"))
+        finally:
+            p.end()
+        return out.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setObjectName("cpRowTitle")
+        return lab
+
+    @staticmethod
+    def _cp_sep() -> QFrame:
+        line = QFrame()
+        line.setObjectName("cpSep")
+        line.setFixedHeight(1)
+        return line
+
+    def _combo(self, presets: tuple[str, ...]) -> QComboBox:
+        cb = QComboBox()
+        cb.setObjectName("cpCombo")
+        cb.setEditable(True)
+        cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        cb.setFixedHeight(30)
+        cb.addItems(list(presets))
+        cb.setFixedWidth(360)
+        return cb
+
+    def _row(self, label: str, widget: QWidget, height: int = 44) -> QWidget:
+        row = QFrame()
+        row.setObjectName("cpRow")
+        row.setFixedHeight(height)
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(16, 0, 14, 0)
+        rl.setSpacing(8)
+        lab = QLabel(label)
+        lab.setObjectName("cpRowTitle")
+        rl.addWidget(lab)
+        rl.addStretch(1)
+        rl.addWidget(widget, 0, Qt.AlignVCenter)
+        return row
+
+    # -- pages -------------------------------------------------------------
+    def _build_model_page(self) -> None:
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(12)
+
+        summary = QHBoxLayout()
+        summary.setContentsMargins(2, 0, 2, 0)
+        self.model_summary = QLabel("已配置的模型服务")
+        self.model_summary.setObjectName("cpSummary")
+        self.source_badge = QLabel("")
+        self.source_badge.setObjectName("cpSource")
+        summary.addWidget(self.model_summary)
+        summary.addStretch(1)
+        summary.addWidget(self.source_badge)
+        pl.addLayout(summary)
+
+        self.provider_card = QFrame()
+        self.provider_card.setObjectName("cpCard")
+        pcl = QVBoxLayout(self.provider_card)
+        pcl.setContentsMargins(0, 0, 0, 0)
+        pcl.setSpacing(0)
+        prow = QFrame()
+        prow.setObjectName("cpProviderRow")
+        prow.setFixedHeight(66)
+        prl = QHBoxLayout(prow)
+        prl.setContentsMargins(16, 0, 14, 0)
+        prl.setSpacing(12)
+        self.provider_icon = QLabel()
+        self.provider_icon.setObjectName("cpProviderIcon")
+        self.provider_icon.setFixedSize(32, 32)
+        self.provider_icon.setAlignment(Qt.AlignCenter)
+        self.provider_icon.setPixmap(_brand_pixmap(22))
+        prl.addWidget(self.provider_icon)
+        pv = QVBoxLayout()
+        pv.setSpacing(1)
+        self.provider_name = QLabel("模型服务")
+        self.provider_name.setObjectName("cpProviderName")
+        self.provider_sub = QLabel("—")
+        self.provider_sub.setObjectName("cpProviderSub")
+        pv.addWidget(self.provider_name)
+        pv.addWidget(self.provider_sub)
+        prl.addLayout(pv)
+        prl.addStretch(1)
+        self.provider_status = QLabel("●")
+        self.provider_status.setObjectName("cpGreenDot")
+        prl.addWidget(self.provider_status, 0, Qt.AlignVCenter)
+        self.provider_key = QLabel("未配置")
+        self.provider_key.setObjectName("cpProviderKey")
+        prl.addWidget(self.provider_key, 0, Qt.AlignVCenter)
+        chev = QLabel("›")
+        chev.setObjectName("cpProviderChev")
+        prl.addWidget(chev, 0, Qt.AlignVCenter)
+        pcl.addWidget(prow)
+        pl.addWidget(self.provider_card)
+
+        edit_card = QFrame()
+        edit_card.setObjectName("cpCard")
+        cl = QVBoxLayout(edit_card)
+        cl.setContentsMargins(0, 6, 0, 6)
+        cl.setSpacing(0)
+        form_w = 438
+        self.base_combo = self._combo(API_BASE_PRESETS)
+        self.base_combo.setFixedWidth(form_w)
+        self.base_edit = self.base_combo.lineEdit()
+        self.base_edit.setPlaceholderText("https://api.example.com/v1")
+        cl.addWidget(self._row("接口地址", self.base_combo, 46))
+        cl.addWidget(self._cp_sep())
+        self.model_combo = self._combo(MODEL_PRESETS)
+        self.model_edit = self.model_combo.lineEdit()
+        self.model_edit.setPlaceholderText("例如 deepseek-v4.1-flash")
+        model_wrap = QWidget()
+        model_wrap.setFixedWidth(form_w)
+        mwl = QHBoxLayout(model_wrap)
+        mwl.setContentsMargins(0, 0, 0, 0)
+        mwl.setSpacing(6)
+        mwl.addWidget(self.model_combo)
+        self.btn_fetch_models = QPushButton("获取模型")
+        self.btn_fetch_models.setObjectName("cpPill")
+        self.btn_fetch_models.setFixedHeight(30)
+        self.btn_fetch_models.setFixedWidth(72)
+        self.btn_fetch_models.setCursor(Qt.PointingHandCursor)
+        self.btn_fetch_models.setFocusPolicy(Qt.NoFocus)
+        self.btn_fetch_models.setToolTip("从当前 API Base 获取可用模型列表")
+        self.btn_fetch_models.clicked.connect(self._fetch_models)
+        mwl.addWidget(self.btn_fetch_models)
+        cl.addWidget(self._row("模型名称", model_wrap, 46))
+        cl.addWidget(self._cp_sep())
+        key_block = QFrame()
+        key_block.setObjectName("cpRow")
+        kl = QVBoxLayout(key_block)
+        kl.setContentsMargins(16, 8, 14, 8)
+        kl.setSpacing(4)
+        key_row = QHBoxLayout()
+        key_row.setSpacing(8)
+        key_row.addWidget(self._field_label("API Key"))
+        key_row.addStretch(1)
+        self.key_edit = QLineEdit()
+        self.key_edit.setObjectName("cpEdit")
+        self.key_edit.setFixedHeight(30)
+        self.key_edit.setFixedWidth(form_w - 52 - 8)
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("sk-...")
+        self.btn_eye = QPushButton("显示")
+        self.btn_eye.setObjectName("cpPill")
+        self.btn_eye.setFixedHeight(30)
+        self.btn_eye.setFixedWidth(52)
+        self.btn_eye.setCursor(Qt.PointingHandCursor)
+        self.btn_eye.setFocusPolicy(Qt.NoFocus)
+        self.btn_eye.clicked.connect(self._toggle_key_visibility)
+        key_row.addWidget(self.key_edit)
+        key_row.addWidget(self.btn_eye)
+        kl.addLayout(key_row)
+        self.key_hint = QLabel("")
+        self.key_hint.setObjectName("cpHint")
+        self.key_hint.setAlignment(Qt.AlignRight)
+        self.key_hint.setWordWrap(True)
+        kl.addWidget(self.key_hint)
+        cl.addWidget(key_block)
+        pl.addWidget(edit_card)
+        pl.addSpacing(2)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("cpStatus")
+        self.status_label.setWordWrap(True)
+        foot.addWidget(self.status_label, 1)
+        self.btn_reload = QPushButton("重新读取")
+        self.btn_reload.setObjectName("cpPill")
+        self.btn_reload.setFixedHeight(30)
+        self.btn_reload.setCursor(Qt.PointingHandCursor)
+        self.btn_reload.setFocusPolicy(Qt.NoFocus)
+        self.btn_reload.clicked.connect(self._load_remote)
+        self.btn_save = QPushButton("保存并应用")
+        self.btn_save.setObjectName("cpPrimary")
+        self.btn_save.setFixedHeight(30)
+        self.btn_save.setCursor(Qt.PointingHandCursor)
+        self.btn_save.setFocusPolicy(Qt.NoFocus)
+        self.btn_save.clicked.connect(self._save)
+        foot.addWidget(self.btn_reload)
+        foot.addWidget(self.btn_save)
+        pl.addLayout(foot)
+        pl.addStretch(1)
+        self.stack.addWidget(page)
+        try:
+            self.base_edit.textChanged.connect(self._update_provider_preview)
+            self.model_edit.textChanged.connect(self._update_provider_preview)
+            self.base_edit.editingFinished.connect(self._maybe_auto_fetch_models)
+            self.key_edit.editingFinished.connect(self._maybe_auto_fetch_models)
+        except Exception:
+            pass
+
+    def _build_general_page(self) -> None:
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(0)
+        card = QFrame()
+        card.setObjectName("cpCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(0, 6, 0, 6)
+        cl.setSpacing(0)
+        self.voice = _ToggleSwitch()
+        self.memory = _ToggleSwitch()
+        self.autostart = _ToggleSwitch()
+        self.appearance_btn = QPushButton("跟随系统 ›")
+        self.appearance_btn.setObjectName("cpSelect")
+        self.appearance_btn.setFixedHeight(28)
+        self.appearance_btn.setCursor(Qt.PointingHandCursor)
+        self.appearance_btn.setFocusPolicy(Qt.NoFocus)
+        self.appearance_btn.clicked.connect(self._cycle_appearance)
+        self.cursor_speed = QDoubleSpinBox()
+        self.cursor_speed.setRange(0.25, 4.0)
+        self.cursor_speed.setSingleStep(0.25)
+        self.cursor_speed.setDecimals(2)
+        self.cursor_speed.setSuffix(" ×")
+        self.click_animate = _ToggleSwitch()
+        self.click_hover = QSpinBox()
+        self.click_hover.setRange(0, 500)
+        self.click_hover.setSingleStep(5)
+        self.click_hover.setSuffix(" ms")
+        self.stream_enabled = _ToggleSwitch()
+        self.stream_interval = QSpinBox()
+        self.stream_interval.setRange(200, 5000)
+        self.stream_interval.setSingleStep(50)
+        self.stream_interval.setSuffix(" ms")
+        self.image_width = QSpinBox()
+        self.image_width.setRange(800, 2560)
+        self.image_width.setSingleStep(80)
+        self.image_width.setSuffix(" px")
+        self.jpeg_quality = QSpinBox()
+        self.jpeg_quality.setRange(20, 95)
+        self.show_status = _ToggleSwitch()
+        self.show_control_bar = _ToggleSwitch()
+        for w in (self.cursor_speed, self.click_hover, self.stream_interval, self.image_width, self.jpeg_quality):
+            w.setFixedHeight(28)
+            w.setFixedWidth(112)
+        rows = (
+            ("语音朗读回复", self.voice),
+            ("外观", self.appearance_btn),
+            ("情景记忆", self.memory),
+            ("登录时自动启动", self.autostart),
+            ("鼠标速度", self.cursor_speed),
+            ("点击前光标滑行", self.click_animate),
+            ("点击悬停", self.click_hover),
+            ("连续屏幕流缓存", self.stream_enabled),
+            ("屏幕流间隔", self.stream_interval),
+            ("截图最大宽度", self.image_width),
+            ("JPEG 质量", self.jpeg_quality),
+            ("底部 Dock 显示状态", self.show_status),
+            ("显示底部 Dock", self.show_control_bar),
+        )
+        for i, (label, widget) in enumerate(rows):
+            cl.addWidget(self._row(label, widget, 40))
+            if i < len(rows) - 1:
+                cl.addWidget(self._cp_sep())
+        pl.addWidget(card)
+        pl.addStretch(1)
+        self.stack.addWidget(page)
+
+    def _build_about_page(self) -> None:
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(0)
+        card = QFrame()
+        card.setObjectName("cpCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(0, 6, 0, 6)
+        cl.setSpacing(0)
+        self._about_labels: dict[str, QLabel] = {}
+        items = (
+            ("version", "版本"),
+            ("gateway", "本地网关"),
+            ("model", "当前模型"),
+            ("base", "API Base"),
+            ("perm", "系统权限"),
+        )
+        for i, (key, label) in enumerate(items):
+            row = QFrame()
+            row.setObjectName("cpRow")
+            row.setFixedHeight(44)
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(16, 0, 14, 0)
+            k = QLabel(label)
+            k.setObjectName("cpRowTitle")
+            v = QLabel("—")
+            v.setObjectName("cpRowValue")
+            v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            v.setWordWrap(True)
+            rl.addWidget(k)
+            rl.addStretch(1)
+            rl.addWidget(v)
+            self._about_labels[key] = v
+            cl.addWidget(row)
+            if i < len(items) - 1:
+                cl.addWidget(self._cp_sep())
+        pl.addWidget(card)
+        pl.addStretch(1)
+        self.stack.addWidget(page)
+
+    # -- wiring ------------------------------------------------------------
+    def _bind_bridge(self) -> None:
+        b = self.bridge
+        if hasattr(b, "model_config_requested"):
+            b.model_config_requested.connect(self.show_config)
+        if hasattr(b, "settings_requested"):
+            b.settings_requested.connect(self.show_settings)
+        if hasattr(b, "theme_changed"):
+            b.theme_changed.connect(self._on_theme)
+        if hasattr(b, "voice_reply_changed"):
+            b.voice_reply_changed.connect(self._sync_voice_reply)
+        for w in (self.voice, self.memory, self.autostart, self.click_animate, self.stream_enabled, self.show_status, self.show_control_bar):
+            w.toggled.connect(self._on_settings_changed)
+        for w in (self.cursor_speed, self.click_hover, self.stream_interval, self.image_width, self.jpeg_quality):
+            w.valueChanged.connect(self._on_settings_changed)
+        self.autostart.toggled.connect(self._on_autostart_toggled)
+
+    def _switch_tab(self, idx: int) -> None:
+        idx = max(0, min(int(idx), self.stack.count() - 1))
+        self._tab_idx = idx
+        self.stack.setCurrentIndex(idx)
+        for i, b in enumerate(self._nav_buttons):
+            b.setChecked(i == idx)
+        if idx == 0 and not getattr(self, "_model_loaded_for_present", False):
+            self._load_remote()
+        elif idx == 1:
+            self._load_settings_values()
+        elif idx == 2:
+            self._refresh_about()
+
+    def _refresh_current(self) -> None:
+        if self._tab_idx == 0:
+            self._load_remote()
+        elif self._tab_idx == 1:
+            self._load_settings_values()
+        else:
+            self._refresh_about()
+
+    def _toggle_key_visibility(self) -> None:
+        if self.key_edit.echoMode() == QLineEdit.EchoMode.Password:
+            self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.btn_eye.setText("隐藏")
+        else:
+            self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.btn_eye.setText("显示")
+
+    def _maybe_auto_fetch_models(self) -> None:
+        if self._loading or self._fetching_models:
+            return
+        base = self.base_edit.text().strip().rstrip("/")
+        if not (base.startswith("http://") or base.startswith("https://")):
+            return
+        key = self.key_edit.text().strip()
+        has_key = bool(key) or bool(getattr(self, "_key_display", ""))
+        if not has_key:
+            return
+        token = (base, key[-4:] if key else "saved")
+        if self._last_models_fetch_key == token:
+            return
+        self._fetch_models()
+
+    def _fetch_models(self) -> None:
+        if self._fetching_models:
+            return
+        base = self.base_edit.text().strip().rstrip("/")
+        if not base:
+            self._status("请先填写 API Base URL", "err")
+            self.base_combo.setFocus()
+            return
+        if not (base.startswith("http://") or base.startswith("https://")):
+            self._status("API Base URL 需以 http:// 或 https:// 开头", "err")
+            self.base_combo.setFocus()
+            return
+        key = self.key_edit.text().strip()
+        if not key and not getattr(self, "_key_display", ""):
+            self._status("请先填写 API Key", "err")
+            self.key_edit.setFocus()
+            return
+        payload: dict[str, Any] = {"api_base": base}
+        if key:
+            payload["api_key"] = key
+        self._fetching_models = True
+        self.btn_fetch_models.setEnabled(False)
+        self.btn_fetch_models.setText("获取中…")
+        self._status("正在从模型服务获取模型列表…", "")
+
+        def _worker() -> None:
+            result: dict[str, Any]
+            try:
+                r = httpx.post(self._url("/api/models"), json=payload, headers=self._headers(), timeout=18.0)
+                if r.status_code != 200:
+                    try:
+                        detail = str(r.json().get("detail") or "")
+                    except Exception:
+                        detail = r.text[:160]
+                    result = {"ok": False, "error": detail or f"获取失败（HTTP {r.status_code}）"}
+                else:
+                    data = r.json() or {}
+                    result = {
+                        "ok": True,
+                        "models": [str(x) for x in (data.get("models") or []) if str(x).strip()],
+                        "base": base,
+                        "key_tail": key[-4:] if key else "saved",
+                    }
+            except Exception as e:
+                result = {"ok": False, "error": f"获取失败：无法连接本地网关（{type(e).__name__}）"}
+            try:
+                self.models_loaded.emit(result)
+            except Exception:
+                pass
+
+        import threading
+
+        threading.Thread(target=_worker, name="dd-models", daemon=True).start()
+
+    def _on_models_loaded(self, data: Any) -> None:
+        d = dict(data or {})
+        self._fetching_models = False
+        try:
+            self.btn_fetch_models.setEnabled(True)
+            self.btn_fetch_models.setText("获取模型")
+        except Exception:
+            pass
+        if not d.get("ok"):
+            self._status(str(d.get("error") or "获取模型失败"), "err")
+            return
+        models = [str(x).strip() for x in (d.get("models") or []) if str(x).strip()]
+        self._last_models_fetch_key = (str(d.get("base") or ""), str(d.get("key_tail") or ""))
+        if not models:
+            self._status("模型服务返回了空列表，请检查接口地址或权限", "err")
+            return
+        current = self.model_edit.text().strip()
+        self.model_combo.blockSignals(True)
+        try:
+            self.model_combo.clear()
+            self.model_combo.addItems(models)
+            if current and current in models:
+                self.model_combo.setCurrentText(current)
+            elif current:
+                self.model_combo.setCurrentText(current)
+            else:
+                self.model_combo.setCurrentText(models[0])
+        finally:
+            self.model_combo.blockSignals(False)
+        self._update_provider_preview()
+        self._status(f"已获取 {len(models)} 个模型", "ok")
+
+    # -- native chrome / theme --------------------------------------------
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        try:
+            if QApplication.platformName() == "cocoa":
+                import objc
+                from ctypes import c_void_p
+
+                view = objc.objc_object(c_void_p=c_void_p(int(self.winId())))
+                win = view.window() if view is not None else None
+                if win is not None:
+                    try:
+                        win.setStyleMask_(int(win.styleMask()) | 32768)  # FullSizeContentView
+                    except Exception:
+                        pass
+                    try:
+                        win.setTitlebarAppearsTransparent_(True)
+                        win.setTitleVisibility_(1)  # hidden
+                        win.setMovableByWindowBackground_(True)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _on_theme(self, *_args: Any) -> None:
+        self._apply_theme()
+        self._refresh_appearance_text()
+        for w in self.findChildren(QWidget):
+            try:
+                w.update()
+            except Exception:
+                pass
+
+    def _apply_theme(self) -> None:
+        try:
+            self.brand_icon.setPixmap(self._mono_brand_pixmap(22))
+        except Exception:
+            pass
+        if _is_light():
+            self.setStyleSheet(
+                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; font-size: 12px; color: #1d1d1f; }"
+                "QWidget#cpRoot, QWidget#cpContent, QWidget#cpTopBar { background: #f5f5f7; }"
+                "QLabel#cpBrandIcon { background: transparent; }"
+                "QLabel#cpBrandTitle { font-size: 14px; font-weight: 600; color: #1d1d1f; background: transparent; }"
+                "QPushButton#cpTopTab { background: transparent; border: none; border-radius: 9px; padding: 4px 15px; font-size: 12px; font-weight: 500; color: #86868b; }"
+                "QPushButton#cpTopTab:hover { color: #1d1d1f; background: rgba(0,0,0,10); }"
+"QPushButton#cpTopTab:pressed { background: rgba(0,0,0,22); color: #1d1d1f; }"
+                "QPushButton#cpTopTab:checked { background: #ffffff; color: #1d1d1f; border: 1px solid #e3e3e8; font-weight: 600; }"
+                "QPushButton#cpIconBtn { background: transparent; border: none; border-radius: 8px; color: #86868b; font-size: 14px; }"
+                "QPushButton#cpIconBtn:hover { background: rgba(0,0,0,14); color: #1d1d1f; }"
+"QPushButton#cpIconBtn:pressed { background: rgba(0,0,0,26); color: #1d1d1f; }"
+                "QLabel#cpSummary { font-size: 11px; color: #86868b; background: transparent; }"
+                "QLabel#cpSource { font-size: 10px; color: #86868b; background: transparent; }"
+                "QFrame#cpCard { background: #ffffff; border: 1px solid #e5e5ea; border-radius: 12px; }"
+                "QFrame#cpProviderRow, QFrame#cpRow { background: transparent; border: none; }"
+                "QFrame#cpSep { background: #ececf1; border: none; }"
+                "QLabel#cpProviderIcon { background: #f5f5f7; border: 1px solid #ececf1; border-radius: 9px; }"
+                "QLabel#cpProviderName { font-size: 13px; font-weight: 600; color: #1d1d1f; background: transparent; }"
+                "QLabel#cpProviderSub { font-size: 11px; color: #86868b; background: transparent; }"
+                "QLabel#cpProviderKey { font-size: 11px; color: #86868b; background: transparent; }"
+                "QLabel#cpProviderChev { font-size: 14px; color: #a1a1a6; background: transparent; }"
+                "QLabel#cpGreenDot { font-size: 10px; color: #34c759; background: transparent; }"
+                "QLabel#cpRowTitle { font-size: 12px; color: #1d1d1f; background: transparent; }"
+                "QLabel#cpRowValue { font-size: 12px; color: #86868b; background: transparent; }"
+                "QLabel#cpHint { font-size: 10px; color: #86868b; background: transparent; }"
+                "QLabel#cpStatus { font-size: 11px; background: transparent; }"
+                "QComboBox#cpCombo { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 9px; padding: 3px 28px 3px 10px; font-size: 12px; color: #1d1d1f; }"
+                "QComboBox#cpCombo:hover { border-color: #c9c9ce; }"
+                "QComboBox#cpCombo:focus { border-color: #8e8e93; }"
+                "QComboBox#cpCombo::drop-down { border: none; width: 26px; }"
+                "QComboBox#cpCombo::down-arrow { image: url(__ARROW__); width: 12px; height: 12px; }"
+                "QComboBox#cpCombo QLineEdit { background: transparent; border: none; padding: 0; color: #1d1d1f; }"
+                "QComboBox QAbstractItemView { background: #ffffff; color: #1d1d1f; border: 1px solid #dcdce1; selection-background-color: #f0f0f2; selection-color: #1d1d1f; outline: none; }"
+                "QLineEdit#cpEdit { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 9px; padding: 0 10px; font-size: 12px; color: #1d1d1f; selection-background-color: #d1d1d6; }"
+                "QLineEdit#cpEdit:focus { border-color: #8e8e93; }"
+                "QPushButton#cpPill { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 8px; padding: 4px 12px; font-size: 11px; color: #1d1d1f; }"
+                "QPushButton#cpPill:hover { background: #f5f5f7; }"
+"QPushButton#cpPill:pressed { background: #e8e8ed; }"
+                "QPushButton#cpPrimary { background: #1d1d1f; border: none; border-radius: 8px; padding: 4px 16px; font-size: 11px; font-weight: 600; color: #ffffff; }"
+                "QPushButton#cpPrimary:hover { background: #3a3a3c; }"
+"QPushButton#cpPrimary:pressed { background: #48484a; }"
+                "QPushButton#cpSelect { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 9px; padding: 2px 10px; font-size: 11px; color: #1d1d1f; }"
+                "QPushButton#cpSelect:hover { background: #f5f5f7; border-color: #c9c9ce; }"
+"QPushButton#cpSelect:pressed { background: #e8e8ed; border-color: #b8b8bd; }"
+                "QSpinBox, QDoubleSpinBox { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 8px; padding: 2px 6px; font-size: 11px; color: #1d1d1f; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; font-size: 12px; color: #f5f5f7; }"
+                "QWidget#cpRoot, QWidget#cpContent, QWidget#cpTopBar { background: #1c1c1e; }"
+                "QLabel#cpBrandIcon { background: transparent; }"
+                "QLabel#cpBrandTitle { font-size: 14px; font-weight: 600; color: #f5f5f7; background: transparent; }"
+                "QPushButton#cpTopTab { background: transparent; border: none; border-radius: 9px; padding: 4px 15px; font-size: 12px; font-weight: 500; color: #98989d; }"
+                "QPushButton#cpTopTab:hover { color: #f5f5f7; background: rgba(255,255,255,14); }"
+"QPushButton#cpTopTab:pressed { background: rgba(255,255,255,28); color: #ffffff; }"
+                "QPushButton#cpTopTab:checked { background: #3a3a3c; color: #ffffff; border: 1px solid #48484a; font-weight: 600; }"
+                "QPushButton#cpIconBtn { background: transparent; border: none; border-radius: 8px; color: #98989d; font-size: 14px; }"
+                "QPushButton#cpIconBtn:hover { background: rgba(255,255,255,18); color: #ffffff; }"
+"QPushButton#cpIconBtn:pressed { background: rgba(255,255,255,32); color: #ffffff; }"
+                "QLabel#cpSummary { font-size: 11px; color: #98989d; background: transparent; }"
+                "QLabel#cpSource { font-size: 10px; color: #98989d; background: transparent; }"
+                "QFrame#cpCard { background: #2c2c2e; border: 1px solid #3a3a3c; border-radius: 12px; }"
+                "QFrame#cpProviderRow, QFrame#cpRow { background: transparent; border: none; }"
+                "QFrame#cpSep { background: #38383a; border: none; }"
+                "QLabel#cpProviderIcon { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; }"
+                "QLabel#cpProviderName { font-size: 13px; font-weight: 600; color: #f5f5f7; background: transparent; }"
+                "QLabel#cpProviderSub { font-size: 11px; color: #98989d; background: transparent; }"
+                "QLabel#cpProviderKey { font-size: 11px; color: #98989d; background: transparent; }"
+                "QLabel#cpProviderChev { font-size: 14px; color: #6e6e73; background: transparent; }"
+                "QLabel#cpGreenDot { font-size: 10px; color: #30d158; background: transparent; }"
+                "QLabel#cpRowTitle { font-size: 12px; color: #f5f5f7; background: transparent; }"
+                "QLabel#cpRowValue { font-size: 12px; color: #98989d; background: transparent; }"
+                "QLabel#cpHint { font-size: 10px; color: #98989d; background: transparent; }"
+                "QLabel#cpStatus { font-size: 11px; background: transparent; }"
+                "QComboBox#cpCombo { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; padding: 3px 28px 3px 10px; font-size: 12px; color: #f5f5f7; }"
+                "QComboBox#cpCombo:hover { border-color: #636366; }"
+                "QComboBox#cpCombo:focus { border-color: #98989d; }"
+                "QComboBox#cpCombo::drop-down { border: none; width: 26px; }"
+                "QComboBox#cpCombo::down-arrow { image: url(__ARROW__); width: 12px; height: 12px; }"
+                "QComboBox#cpCombo QLineEdit { background: transparent; border: none; padding: 0; color: #f5f5f7; }"
+                "QComboBox QAbstractItemView { background: #3a3a3c; color: #f5f5f7; border: 1px solid #48484a; selection-background-color: #48484a; selection-color: #ffffff; outline: none; }"
+                "QLineEdit#cpEdit { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; padding: 0 10px; font-size: 12px; color: #f5f5f7; selection-background-color: #636366; }"
+                "QLineEdit#cpEdit:focus { border-color: #98989d; }"
+                "QPushButton#cpPill { background: #3a3a3c; border: 1px solid #48484a; border-radius: 8px; padding: 4px 12px; font-size: 11px; color: #f5f5f7; }"
+                "QPushButton#cpPill:hover { background: #48484a; }"
+"QPushButton#cpPill:pressed { background: #555557; }"
+                "QPushButton#cpPrimary { background: #f5f5f7; border: none; border-radius: 8px; padding: 4px 16px; font-size: 11px; font-weight: 600; color: #1d1d1f; }"
+                "QPushButton#cpPrimary:hover { background: #ffffff; }"
+"QPushButton#cpPrimary:pressed { background: #d1d1d6; }"
+                "QPushButton#cpSelect { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; padding: 2px 10px; font-size: 11px; color: #f5f5f7; }"
+                "QPushButton#cpSelect:hover { background: #48484a; border-color: #636366; }"
+"QPushButton#cpSelect:pressed { background: #555557; border-color: #6e6e73; }"
+                "QSpinBox, QDoubleSpinBox { background: #3a3a3c; border: 1px solid #48484a; border-radius: 8px; padding: 2px 6px; font-size: 11px; color: #f5f5f7; }"
+            )
+        # arrow url differs by theme
+        arrow = (brand.ASSETS_DIR / ("chevron-down-light.png" if _is_light() else "chevron-down-dark.png")).as_posix()
+        self.setStyleSheet(self.styleSheet().replace("__ARROW__", arrow))
+
+    # -- model config ------------------------------------------------------
+    def _headers(self) -> dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if CONFIG.gateway_token:
+            h["X-DeepDive-Token"] = CONFIG.gateway_token
+        return h
+
+    def _url(self, path: str) -> str:
+        return CONFIG.gateway_url.rstrip("/") + path
+
+    def _status(self, text: str, kind: str = "") -> None:
+        self.status_label.setText(text)
+        color = "#34c759" if kind == "ok" else ("#ff453a" if kind == "err" else "#86868b")
+        self.status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    @staticmethod
+    def _provider_title(api_base: str) -> str:
+        host = str(api_base or "").replace("https://", "").replace("http://", "").split("/")[0].lower()
+        names = {
+            "api.deepseek.com": "DeepSeek",
+            "api.openai.com": "OpenAI",
+            "openrouter.ai": "OpenRouter",
+            "api.siliconflow.cn": "SiliconFlow",
+            "api.moonshot.cn": "Moonshot Kimi",
+            "dashscope.aliyuncs.com": "阿里云百炼",
+            "ark.cn-beijing.volces.com": "火山方舟",
+            "token-api.yicloud.com": "Yicloud Token API",
+        }
+        if host in names:
+            return names[host]
+        return host or "模型服务"
+
+    def _update_provider_preview(self, *_args: Any) -> None:
+        base = ""
+        model = ""
+        key_hint = ""
+        try:
+            base = self.base_edit.text().strip()
+            model = self.model_edit.text().strip()
+            key_hint = self._key_display
+        except Exception:
+            pass
+        host = base.replace("https://", "").replace("http://", "").split("/")[0] if base else "未配置"
+        self.provider_name.setText(self._provider_title(base))
+        self.provider_sub.setText(f"{host} · {model}" if model else host)
+        self.provider_key.setText(key_hint or "未配置")
+        self.provider_status.setText("●" if key_hint else "○")
+        try:
+            self.provider_status.setStyleSheet(
+                f"color: {'#34c759' if key_hint else '#a1a1a6'}; font-size: 10px; background: transparent;"
+            )
+        except Exception:
+            pass
+
+    def _load_remote(self) -> None:
+        try:
+            r = httpx.get(self._url("/api/model"), headers=self._headers(), timeout=2.0)
+            if r.status_code != 200:
+                self._status("读取当前配置失败", "err")
+                return
+            data = r.json() or {}
+        except Exception:
+            self._status("无法连接本地网关，请确认 DeepDive 正在运行", "err")
+            return
+        self.base_edit.setText(str(data.get("api_base") or ""))
+        self.model_edit.setText(str(data.get("model") or ""))
+        self.key_edit.clear()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.btn_eye.setText("显示")
+        self._key_display = ""
+        if data.get("api_key_configured"):
+            hint = str(data.get("api_key_hint") or "已配置")
+            self.key_edit.setPlaceholderText("已配置，留空保持不变")
+            self.key_hint.setText(f"当前 API Key：{hint}（留空保持不变）")
+            self._key_display = hint
+        else:
+            self.key_edit.setPlaceholderText("sk-...")
+            self.key_hint.setText("尚未配置 API Key")
+            self._key_display = ""
+        source = str(data.get("source") or "none")
+        self.source_badge.setText({"model.json": "来自 model.json", "env": "来自 .env", "none": "未配置"}.get(source, source))
+        self._status("已连接本地网关", "")
+        self._update_provider_preview()
+
+    def _save(self) -> None:
+        api_base = self.base_edit.text().strip().rstrip("/")
+        model = self.model_edit.text().strip()
+        api_key = self.key_edit.text().strip()
+        if not api_base:
+            self._status("API Base URL 不能为空", "err")
+            self.base_combo.setFocus()
+            return
+        if not (api_base.startswith("http://") or api_base.startswith("https://")):
+            self._status("API Base URL 需以 http:// 或 https:// 开头", "err")
+            self.base_combo.setFocus()
+            return
+        if not model:
+            self._status("模型名称不能为空", "err")
+            self.model_combo.setFocus()
+            return
+        payload: dict[str, Any] = {"api_base": api_base, "model": model}
+        if api_key:
+            payload["api_key"] = api_key
+        try:
+            r = httpx.post(self._url("/api/model"), json=payload, headers=self._headers(), timeout=8.0)
+            if r.status_code != 200:
+                try:
+                    detail = str(r.json().get("detail") or "")
+                except Exception:
+                    detail = r.text[:160]
+                self._status(detail or f"保存失败（HTTP {r.status_code}）", "err")
+                return
+            data = r.json() or {}
+        except Exception:
+            self._status("保存失败：无法连接本地网关", "err")
+            return
+        try:
+            CONFIG.api_base = str(data.get("api_base") or api_base)
+            CONFIG.model = str(data.get("model") or model)
+        except Exception:
+            pass
+        self.base_edit.setText(str(data.get("api_base") or api_base))
+        self.model_edit.setText(str(data.get("model") or model))
+        self.key_edit.clear()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.btn_eye.setText("显示")
+        if data.get("api_key_configured"):
+            hint = str(data.get("api_key_hint") or "已配置")
+            self.key_edit.setPlaceholderText("已配置，留空保持不变")
+            self.key_hint.setText(f"当前 API Key：{hint}（留空保持不变）")
+            self._key_display = hint
+        source = str(data.get("source") or "")
+        if source:
+            self.source_badge.setText({"model.json": "来自 model.json", "env": "来自 .env", "none": "未配置"}.get(source, source))
+        self._status("已保存并生效", "ok")
+        self._update_provider_preview()
+        try:
+            self.bridge.show_toast("模型配置已保存并生效", 2600)
+        except Exception:
+            pass
+
+    # -- general settings --------------------------------------------------
+    def _load_settings_values(self) -> None:
+        self._loading = True
+        try:
+            self.voice.setChecked(bool(CONFIG.voice_reply))
+            self.cursor_speed.setValue(float(CONFIG.cursor_speed))
+            self.click_animate.setChecked(bool(CONFIG.click_animate))
+            self.click_hover.setValue(int(CONFIG.click_hover_ms))
+            self.stream_enabled.setChecked(bool(CONFIG.screen_stream_enabled))
+            self.stream_interval.setValue(int(CONFIG.stream_interval_ms))
+            self.image_width.setValue(int(CONFIG.image_max_width))
+            self.jpeg_quality.setValue(int(CONFIG.jpeg_quality))
+            self.memory.setChecked(bool(CONFIG.memory_enabled))
+            self.show_status.setChecked(bool(CONFIG.show_status))
+            self.show_control_bar.setChecked(bool(CONFIG.show_control_bar))
+            try:
+                self.autostart.setChecked(bool(autostart.is_enabled()))
+            except Exception:
+                self.autostart.setChecked(False)
+            self._refresh_appearance_text()
+        finally:
+            self._loading = False
+
+    def _collect_settings(self) -> dict[str, Any]:
+        return {
+            "voice_reply": bool(self.voice.isChecked()),
+            "cursor_speed": float(self.cursor_speed.value()),
+            "click_animate": bool(self.click_animate.isChecked()),
+            "click_hover_ms": int(self.click_hover.value()),
+            "screen_stream_enabled": bool(self.stream_enabled.isChecked()),
+            "stream_interval_ms": int(self.stream_interval.value()),
+            "image_max_width": int(self.image_width.value()),
+            "jpeg_quality": int(self.jpeg_quality.value()),
+            "memory_enabled": bool(self.memory.isChecked()),
+            "show_status": bool(self.show_status.isChecked()),
+            "show_control_bar": bool(self.show_control_bar.isChecked()),
+        }
+
+    def _on_settings_changed(self, *_args: Any) -> None:
+        if self._loading:
+            return
+        changes = self._collect_settings()
+        for key, value in changes.items():
+            try:
+                setattr(CONFIG, key, value)
+            except Exception:
+                pass
+        try:
+            save_prefs(changes, CONFIG.data_dir / "prefs.json")
+        except Exception:
+            pass
+        try:
+            self.bridge.notify_settings_changed(changes)
+        except Exception:
+            pass
+        try:
+            self.bridge.show_status_changed.emit(bool(changes["show_status"]))
+            self.bridge.show_control_bar_changed.emit(bool(changes["show_control_bar"]))
+        except Exception:
+            pass
+
+    def _sync_voice_reply(self, enabled: bool) -> None:
+        self._loading = True
+        try:
+            self.voice.setChecked(bool(enabled))
+        finally:
+            self._loading = False
+
+    def _refresh_appearance_text(self) -> None:
+        mode = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
+        label = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}.get(mode, "跟随系统")
+        if hasattr(self, "appearance_btn"):
+            self.appearance_btn.setText(f"{label} ›")
+
+    def _cycle_appearance(self) -> None:
+        cur = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
+        order = self._appearance_order
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+        try:
+            CONFIG.appearance = nxt
+        except Exception:
+            pass
+        try:
+            save_prefs({"appearance": nxt}, CONFIG.data_dir / "prefs.json")
+        except Exception:
+            pass
+        if hasattr(CONFIG, "light_theme"):
+            try:
+                CONFIG.light_theme = nxt == "light" if nxt != "auto" else _system_is_light()
+            except Exception:
+                pass
+        try:
+            self.bridge.theme_changed.emit(_is_light())
+        except Exception:
+            pass
+        self._apply_theme()
+        self._refresh_appearance_text()
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        try:
+            autostart.set_enabled(bool(checked))
+        except Exception:
+            pass
+        applied = False
+        try:
+            applied = bool(autostart.is_enabled()) == bool(checked)
+        except Exception:
+            applied = False
+        if not applied:
+            self._loading = True
+            try:
+                self.autostart.setChecked(not checked)
+            finally:
+                self._loading = False
+            try:
+                self.bridge.show_toast("设置登录自启失败", 3000)
+            except Exception:
+                pass
+            return
+        try:
+            self.bridge.show_toast("已开启登录自启" if checked else "已关闭登录自启", 2500)
+        except Exception:
+            pass
+
+    # -- about -------------------------------------------------------------
+    def _refresh_about(self) -> None:
+        from .. import __version__
+
+        labels = getattr(self, "_about_labels", {})
+        if not labels:
+            return
+        labels["version"].setText(f"v{__version__}")
+        try:
+            h = httpx.get(self._url("/api/health"), headers=self._headers(), timeout=1.5)
+            if h.status_code == 200:
+                data = h.json() or {}
+                labels["gateway"].setText("● 已连接")
+                labels["model"].setText(str(data.get("model") or "—"))
+                labels["base"].setText(str(data.get("api_base") or "—"))
+                try:
+                    labels["gateway"].setStyleSheet("color: #34c759; font-size: 12px; background: transparent;")
+                except Exception:
+                    pass
+            else:
+                labels["gateway"].setText("未连接")
+        except Exception:
+            labels["gateway"].setText("未连接")
+            labels["model"].setText(str(getattr(CONFIG, "model", "—")))
+            labels["base"].setText(str(getattr(CONFIG, "api_base", "—")))
+        try:
+            snap = permissions.snapshot()
+            marks = []
+            for key, name in (("accessibility", "辅助功能"), ("screen", "屏幕录制"), ("microphone", "麦克风")):
+                st = snap.get(key, "unknown")
+                marks.append(name + ("✓" if st == "granted" else "✗"))
+            labels["perm"].setText(" · ".join(marks))
+        except Exception:
+            labels["perm"].setText("未知")
+        self._load_settings_values()
+
+    # -- public show methods ----------------------------------------------
+    def _present(self, tab: int) -> None:
+        self._apply_theme()
+        try:
+            screens = QApplication.screens()
+            if screens:
+                idx = int(getattr(CONFIG, "display_index", 0) or 0)
+                geo = screens[min(max(0, idx), len(screens) - 1)].availableGeometry()
+                x = geo.left() + (geo.width() - self.width()) // 2
+                y = geo.top() + max(20, (geo.height() - self.height()) // 2 - 16)
+                self.move(int(x), int(y))
+        except Exception:
+            pass
+        self._switch_tab(tab)
+        self.show()
+        self.raise_()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+        self.activateWindow()
+
+    def show_config(self) -> None:
+        self._status("", "")
+        self.key_edit.clear()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.btn_eye.setText("显示")
+        self._loading = True
+        try:
+            self.base_edit.setText(str(getattr(CONFIG, "api_base", "") or ""))
+            self.model_edit.setText(str(getattr(CONFIG, "model", "") or ""))
+        finally:
+            self._loading = False
+        self._load_remote()
+        self._model_loaded_for_present = True
+        try:
+            self._present(0)
+        finally:
+            self._model_loaded_for_present = False
+        self.base_combo.setFocus()
+
+    def show_settings(self) -> None:
+        self._load_settings_values()
+        self._present(1)
+
+    def show_about(self) -> None:
+        self._refresh_about()
+        self._present(2)
+
+
+# Backward-compatible name used by older callers/tests.
+ModelConfigWindow = ControlCenterWindow
+
+
 class SettingsWindow(QWidget):
     """Graphical runtime settings panel (tray -> 设置…). Applies live + persists."""
 
@@ -1297,6 +2449,9 @@ class SettingsWindow(QWidget):
         title = QLabel("DeepDive 设置")
         title.setObjectName("title")
         outer.addWidget(title)
+        model_btn = QPushButton("配置模型…")
+        model_btn.clicked.connect(self._open_model_config)
+        outer.addWidget(model_btn, 0, Qt.AlignLeft)
         form = QFormLayout()
         form.setHorizontalSpacing(14)
         form.setVerticalSpacing(10)
@@ -1369,6 +2524,13 @@ class SettingsWindow(QWidget):
         if hasattr(bridge, "theme_changed"):
             bridge.theme_changed.connect(self._on_theme_changed)
         self.hide()
+
+    def _open_model_config(self) -> None:
+        self.hide()
+        try:
+            self.bridge.request_model_config()
+        except Exception:
+            pass
 
     def _load_values(self) -> None:
         self._loading = True
@@ -1460,17 +2622,16 @@ class SettingsWindow(QWidget):
     def _on_autostart_toggled(self, checked: bool) -> None:
         if self._loading:
             return
-        ok = False
         try:
-            ok = bool(autostart.set_enabled(bool(checked)))
+            autostart.set_enabled(bool(checked))
         except Exception:
-            ok = False
+            pass
         applied = False
         try:
             applied = bool(autostart.is_enabled()) == bool(checked)
         except Exception:
             applied = False
-        if not ok or not applied:
+        if not applied:
             self._loading = True
             try:
                 self.autostart.setChecked(not checked)
@@ -1515,15 +2676,307 @@ class SettingsWindow(QWidget):
         super().keyPressEvent(event)
 
 
+class _TrendWidget(QWidget):
+    """Tiny 7-day bar sparkline for Hub overview."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._values = [0] * 7
+        self._labels = ["", "", "", "", "", "", "今"]
+        self.setFixedSize(122, 40)
+
+    def set_data(self, trend: Any) -> None:
+        vals: list[float] = []
+        labels: list[str] = []
+        if isinstance(trend, list):
+            for item in trend[-7:]:
+                if isinstance(item, dict):
+                    try:
+                        vals.append(float(item.get("tasks") or 0))
+                    except Exception:
+                        vals.append(0.0)
+                    labels.append(str(item.get("label") or ""))
+        while len(vals) < 7:
+            vals.insert(0, 0.0)
+            labels.insert(0, "")
+        self._values = vals[-7:]
+        self._labels = labels[-7:]
+        self.update()
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            maxv = max(self._values) if self._values else 0.0
+            plot_top = 2.0
+            plot_bottom = h - 12.0
+            slot = w / 7.0
+            bw = max(4.0, slot - 4.0)
+            track = QColor(30, 20, 52, 14) if light else QColor(255, 255, 255, 18)
+            accent = QColor(124, 92, 255) if light else QColor(166, 144, 255)
+            soft = QColor(124, 92, 255, 92) if light else QColor(166, 144, 255, 110)
+            label_col = QColor(138, 144, 164) if light else QColor(138, 144, 160)
+            for i in range(7):
+                x = i * slot + (slot - bw) / 2.0
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(track))
+                p.drawRoundedRect(QRectF(x, plot_top, bw, plot_bottom - plot_top), bw / 2.0, bw / 2.0)
+                v = self._values[i] if i < len(self._values) else 0.0
+                if v > 0 and maxv > 0:
+                    bh = max(3.0, (v / maxv) * (plot_bottom - plot_top))
+                    p.setBrush(QBrush(accent if i == 6 else soft))
+                    p.drawRoundedRect(QRectF(x, plot_bottom - bh, bw, bh), bw / 2.0, bw / 2.0)
+                lab = self._labels[i] if i < len(self._labels) else ""
+                if lab:
+                    p.setFont(_ui_font(8, QFont.Weight.Medium))
+                    p.setPen(accent if i == 6 else label_col)
+                    p.drawText(QRectF(i * slot, plot_bottom + 1.0, slot, 10.0), Qt.AlignHCenter | Qt.AlignVCenter, lab)
+        finally:
+            p.end()
+
+
+class _WaveWidget(QWidget):
+    """Animated voice activity waveform inside the Hub overview card."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._state = "listening"
+        self._timer = QTimer(self)
+        self._timer.setInterval(75)
+        self._timer.timeout.connect(self.update)
+        self.setMinimumHeight(24)
+        self.setMaximumHeight(28)
+
+    def set_state(self, state: str) -> None:
+        st = str(state or "listening")
+        if st != self._state:
+            self._state = st
+            self.update()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event: Any) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            st = self._state
+            color = STATUS_COLORS.get(st, STATUS_COLORS["listening"])
+            if st == "sleeping":
+                color = QColor(140, 140, 150)
+            if light and st not in ("error", "speech"):
+                color = QColor(124, 92, 255) if st in ("listening", "thinking", "executing", "steering") else color
+            t = time.monotonic()
+            n = 28
+            gap = max(2.2, w / (n * 2.5))
+            bw = max(2.4, (w - gap * (n - 1)) / n)
+            mid = h / 2.0
+            for i in range(n):
+                pos = i / max(1, n - 1)
+                envelope = 0.42 + 0.58 * (math.sin(pos * math.pi) ** 0.6)
+                if st == "sleeping":
+                    amp = 1.5 + 1.0 * envelope
+                elif st == "speech":
+                    amp = (h * 0.46) * envelope * (0.32 + 0.68 * abs(math.sin(t * 9.0 + i * 0.62) * math.cos(t * 4.3 + i * 0.21)))
+                elif st in ("thinking", "executing", "steering"):
+                    amp = (h * 0.40) * envelope * (0.32 + 0.68 * abs(math.sin(t * 4.0 + i * 0.5)))
+                else:
+                    amp = (h * 0.40) * envelope * (0.28 + 0.72 * abs(math.sin(t * 3.0 + i * 0.55 + math.sin(t * 1.1) * 0.8)))
+                bh = max(2.5, amp)
+                x = i * (bw + gap)
+                y = mid - bh / 2.0
+                c = QColor(color)
+                c.setAlpha(int(90 + 150 * (0.35 + 0.65 * envelope)) if not light else int(80 + 170 * (0.35 + 0.65 * envelope)))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(c))
+                p.drawRoundedRect(QRectF(x, y, bw, bh), bw / 2.0, bw / 2.0)
+        finally:
+            p.end()
+
+
+class _ActionTile(QPushButton):
+    """Two-line quick action tile: crisp title + muted keyboard shortcut."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setMinimumHeight(44)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            checked = self.isChecked()
+            hover = self.underMouse()
+            pressed = self.isDown()
+            if pressed:
+                if checked:
+                    bg = QColor(221, 212, 255) if light else QColor(124, 92, 255, 88)
+                    border = QColor(150, 126, 250) if light else QColor(188, 172, 255, 200)
+                else:
+                    bg = QColor(235, 229, 255) if light else QColor(255, 255, 255, 46)
+                    border = QColor(166, 148, 255) if light else QColor(255, 255, 255, 84)
+            elif checked:
+                bg = QColor(238, 232, 255) if light else QColor(124, 92, 255, 62)
+                border = QColor(168, 146, 255) if light else QColor(176, 158, 255, 165)
+            elif hover:
+                bg = QColor(247, 244, 255) if light else QColor(255, 255, 255, 34)
+                border = QColor(198, 184, 255) if light else QColor(255, 255, 255, 60)
+            else:
+                bg = QColor(255, 255, 255, 232) if light else QColor(255, 255, 255, 22)
+                border = QColor(224, 228, 240) if light else QColor(255, 255, 255, 32)
+            p.setPen(QPen(border, 1.0))
+            p.setBrush(QBrush(bg))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0)
+
+            lines = str(self.text() or "").split("\n", 1)
+            title = lines[0].strip()
+            shortcut = lines[1].strip() if len(lines) > 1 else ""
+            if checked:
+                title_col = QColor(92, 63, 214) if light else QColor(232, 224, 255)
+                hint_col = QColor(124, 92, 255) if light else QColor(198, 184, 255)
+            else:
+                title_col = QColor(28, 30, 38) if light else QColor(243, 244, 248)
+                hint_col = QColor(138, 144, 164) if light else QColor(154, 160, 180)
+
+            dy = 1.0 if pressed else 0.0
+            if shortcut:
+                p.setFont(_ui_font(11, QFont.Weight.DemiBold))
+                p.setPen(title_col)
+                p.drawText(QRectF(0.0, 5.0 + dy, w, 18.0), Qt.AlignHCenter | Qt.AlignVCenter, title)
+                p.setFont(_ui_font(9, QFont.Weight.Medium))
+                p.setPen(hint_col)
+                p.drawText(QRectF(0.0, 21.0 + dy, w, 15.0), Qt.AlignHCenter | Qt.AlignVCenter, shortcut)
+            else:
+                p.setFont(_ui_font(11, QFont.Weight.DemiBold))
+                p.setPen(title_col)
+                p.drawText(QRectF(0.0, 0.0, w, h), Qt.AlignHCenter | Qt.AlignVCenter, title)
+        finally:
+            p.end()
+
+
+class _ValueRow(QPushButton):
+    """Grouped settings row with title, muted value and chevron."""
+
+    def __init__(self, text: str, *, grouped: bool = True) -> None:
+        super().__init__(text)
+        self._grouped = bool(grouped)
+        self.setFixedHeight(34)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            hover = self.underMouse()
+            pressed = self.isDown()
+            if pressed:
+                bg = QColor(30, 20, 52, 22) if light else QColor(255, 255, 255, 34)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(bg))
+                p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
+            elif hover:
+                bg = QColor(30, 20, 52, 9) if light else QColor(255, 255, 255, 16)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(bg))
+                p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
+            raw = str(self.text() or "")
+            if "　" in raw:
+                title, rest = raw.split("　", 1)
+            else:
+                title, rest = raw, ""
+            rest = rest.strip()
+            if rest.endswith("›"):
+                rest = rest[:-1].strip()
+            title_col = QColor(28, 30, 38) if light else QColor(230, 232, 239)
+            value_col = QColor(122, 129, 150) if light else QColor(154, 160, 180)
+            p.setFont(_ui_font(11, QFont.Weight.Medium))
+            p.setPen(title_col)
+            p.drawText(QRectF(12.0, 0.0, w - 120.0, h), Qt.AlignVCenter | Qt.AlignLeft, title)
+            chev_x = w - 22.0
+            if rest:
+                p.setFont(_ui_font(10, QFont.Weight.Normal))
+                p.setPen(value_col)
+                p.drawText(QRectF(60.0, 0.0, w - 94.0, h), Qt.AlignVCenter | Qt.AlignRight, rest)
+            p.setFont(_ui_font(12, QFont.Weight.Medium))
+            p.setPen(value_col)
+            p.drawText(QRectF(chev_x, 0.0, 14.0, h), Qt.AlignVCenter | Qt.AlignHCenter, "›")
+        finally:
+            p.end()
+
+
+class _ListRow(QPushButton):
+    """Compact list-style button row with hover highlight and chevron."""
+
+    def __init__(self, text: str, *, danger: bool = False, chevron: bool = True) -> None:
+        super().__init__(text)
+        self._danger = bool(danger)
+        self._chevron = bool(chevron)
+        self.setFixedHeight(32)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            light = _is_light()
+            w, h = self.width(), self.height()
+            hover = self.underMouse()
+            pressed = self.isDown()
+            if pressed or hover:
+                if self._danger:
+                    bg = QColor(210, 69, 59, 42 if pressed else 20) if light else QColor(229, 103, 95, 52 if pressed else 30)
+                else:
+                    bg = QColor(30, 20, 52, 22 if pressed else 9) if light else QColor(255, 255, 255, 34 if pressed else 16)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(bg))
+                p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
+            if self._danger:
+                fg = QColor(210, 69, 59) if light else QColor(240, 107, 99)
+            else:
+                fg = QColor(43, 47, 60) if light else QColor(226, 228, 236)
+            p.setFont(_ui_font(11, QFont.Weight.Medium if self._danger else QFont.Weight.Normal))
+            p.setPen(fg)
+            p.drawText(QRectF(12.0, 0.0, w - 36.0, h), Qt.AlignVCenter | Qt.AlignLeft, str(self.text() or ""))
+            if self._chevron:
+                muted = QColor(138, 144, 164) if light else QColor(138, 144, 160)
+                p.setFont(_ui_font(12, QFont.Weight.Medium))
+                p.setPen(muted)
+                p.drawText(QRectF(w - 24.0, 0.0, 14.0, h), Qt.AlignVCenter | Qt.AlignHCenter, "›")
+        finally:
+            p.end()
+
+
 class _SwitchRow(QPushButton):
     """Checkable settings row with a custom painted iOS-style switch."""
 
-    def __init__(self, label: str) -> None:
+    def __init__(self, label: str, *, grouped: bool = False) -> None:
         super().__init__("")
         self._label = label
         self._hover = False
+        self._grouped = bool(grouped)
         self.setCheckable(True)
-        self.setFixedHeight(42)
+        self.setFixedHeight(34)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
         self.setAttribute(Qt.WA_Hover, True)
@@ -1544,39 +2997,327 @@ class _SwitchRow(QPushButton):
             p.setRenderHint(QPainter.Antialiasing, True)
             light = _is_light()
             w, h = self.width(), self.height()
-            bg = QColor(242, 244, 249) if light else QColor(255, 255, 255, 10)
-            if self._hover:
-                bg = QColor(235, 240, 250) if light else QColor(255, 255, 255, 18)
-            border = QColor(222, 228, 240) if light else QColor(255, 255, 255, 18)
-            p.setPen(QPen(border, 1.0))
-            p.setBrush(QBrush(bg))
-            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 11.0, 11.0)
+            pressed = self.isDown()
+            if self._grouped:
+                p.setPen(Qt.NoPen)
+                if pressed:
+                    bg = QColor(30, 20, 52, 22) if light else QColor(255, 255, 255, 34)
+                    p.setBrush(QBrush(bg))
+                    p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
+                elif self._hover:
+                    bg = QColor(30, 20, 52, 9) if light else QColor(255, 255, 255, 16)
+                    p.setBrush(QBrush(bg))
+                    p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
+            else:
+                bg = QColor(242, 244, 249) if light else QColor(255, 255, 255, 10)
+                if pressed:
+                    bg = QColor(218, 222, 235) if light else QColor(255, 255, 255, 28)
+                elif self._hover:
+                    bg = QColor(235, 240, 250) if light else QColor(255, 255, 255, 18)
+                border = QColor(222, 228, 240) if light else QColor(255, 255, 255, 18)
+                p.setPen(QPen(border, 1.0))
+                p.setBrush(QBrush(bg))
+                p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0)
             fg = QColor(28, 30, 38) if light else QColor(223, 226, 234)
-            font = QFont("PingFang SC", 12)
-            font.setWeight(QFont.Weight.Medium)
-            p.setFont(font)
+            p.setFont(_ui_font(11, QFont.Weight.Medium))
             p.setPen(fg)
-            p.drawText(QRectF(14.0, 0.0, w - 70.0, h), Qt.AlignVCenter | Qt.AlignLeft, self._label)
+            p.drawText(QRectF(12.0, 0.0, w - 62.0, h), Qt.AlignVCenter | Qt.AlignLeft, self._label)
             # switch track
-            tw, th = 36.0, 20.0
-            tx = w - tw - 14.0
+            tw, th = 32.0, 18.0
+            tx = w - tw - 12.0
             ty = (h - th) / 2.0
             checked = self.isChecked()
             track = QColor(58, 124, 255) if checked else (QColor(198, 204, 218) if light else QColor(64, 68, 82))
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(track))
             p.drawRoundedRect(QRectF(tx, ty, tw, th), th / 2.0, th / 2.0)
-            knob_x = tx + tw - 10.0 if checked else tx + 10.0
+            knob_x = tx + tw - 9.0 if checked else tx + 9.0
             p.setBrush(QBrush(QColor(255, 255, 255)))
-            p.drawEllipse(QPointF(knob_x, h / 2.0), 8.0, 8.0)
+            p.drawEllipse(QPointF(knob_x, h / 2.0), 7.0, 7.0)
         finally:
             p.end()
+
+
+class CallWindow(QWidget):
+    """Compact call-style voice conversation bubble with DeepDive."""
+
+    WIDTH = 340
+
+    def __init__(self, bridge: OverlayBridge) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self._active = False
+        self._muted = False
+        self._started_at = 0.0
+        self._entries: list[str] = []
+        self._drag_pos: QPoint | None = None
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("DeepDive 语音通话")
+        self.setFixedWidth(self.WIDTH)
+        self._build_ui()
+        self._bind_bridge()
+        self._apply_theme()
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._tick)
+        self.hide()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        card = QFrame(self)
+        card.setObjectName("callCard")
+        root.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(9)
+        logo = QLabel()
+        logo.setObjectName("callLogo")
+        logo.setFixedSize(30, 30)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setPixmap(_brand_pixmap(30))
+        head.addWidget(logo)
+        tv = QVBoxLayout()
+        tv.setSpacing(1)
+        title = QLabel("DeepDive")
+        title.setObjectName("callTitle")
+        self.subtitle_label = QLabel("语音通话中")
+        self.subtitle_label.setObjectName("callSub")
+        tv.addWidget(title)
+        tv.addWidget(self.subtitle_label)
+        head.addLayout(tv)
+        head.addStretch(1)
+        self.timer_label = QLabel("00:00")
+        self.timer_label.setObjectName("callTimer")
+        head.addWidget(self.timer_label, 0, Qt.AlignVCenter)
+        self.btn_mute = QPushButton("静音")
+        self.btn_mute.setObjectName("callMic")
+        self.btn_mute.setFixedHeight(26)
+        self.btn_mute.setMinimumWidth(56)
+        self.btn_mute.setCursor(Qt.PointingHandCursor)
+        self.btn_mute.setFocusPolicy(Qt.NoFocus)
+        head.addWidget(self.btn_mute, 0, Qt.AlignVCenter)
+        self.btn_hangup = QPushButton("挂断")
+        self.btn_hangup.setObjectName("callEnd")
+        self.btn_hangup.setFixedHeight(26)
+        self.btn_hangup.setMinimumWidth(52)
+        self.btn_hangup.setCursor(Qt.PointingHandCursor)
+        self.btn_hangup.setFocusPolicy(Qt.NoFocus)
+        head.addWidget(self.btn_hangup, 0, Qt.AlignVCenter)
+        lay.addLayout(head)
+
+        bubble = QFrame()
+        bubble.setObjectName("callBubble")
+        bl = QVBoxLayout(bubble)
+        bl.setContentsMargins(10, 8, 10, 8)
+        self.transcript_label = QLabel("正在接通…")
+        self.transcript_label.setObjectName("callTranscript")
+        self.transcript_label.setWordWrap(True)
+        self.transcript_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.transcript_label.setMinimumHeight(48)
+        self.transcript_label.setTextFormat(Qt.PlainText)
+        bl.addWidget(self.transcript_label)
+        lay.addWidget(bubble)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.edit = QLineEdit()
+        self.edit.setObjectName("callEdit")
+        self.edit.setPlaceholderText("输入消息… 也可以直接说话")
+        self.edit.setFixedHeight(30)
+        self.edit.setClearButtonEnabled(False)
+        row.addWidget(self.edit, 1)
+        self.btn_send = QPushButton("发送")
+        self.btn_send.setObjectName("callSend")
+        self.btn_send.setFixedHeight(30)
+        self.btn_send.setCursor(Qt.PointingHandCursor)
+        self.btn_send.setFocusPolicy(Qt.NoFocus)
+        row.addWidget(self.btn_send)
+        lay.addLayout(row)
+
+    def _bind_bridge(self) -> None:
+        b = self.bridge
+        b.call_state_changed.connect(self._on_state)
+        b.call_transcript.connect(self._on_transcript)
+        b.status_changed.connect(self._on_status)
+        b.theme_changed.connect(self._on_theme)
+        self.btn_mute.clicked.connect(lambda: self.bridge.send_hub_action("call_mute_toggle"))
+        self.btn_hangup.clicked.connect(lambda: self.bridge.send_hub_action("call_hangup"))
+        self.btn_send.clicked.connect(self._send_text)
+        self.edit.returnPressed.connect(self._send_text)
+
+    def _send_text(self) -> None:
+        text = self.edit.text().strip()
+        if not text:
+            return
+        self.edit.clear()
+        self.bridge.emit_text(text)
+
+    def _on_state(self, data: Any) -> None:
+        d = dict(data or {})
+        active = bool(d.get("active"))
+        muted = bool(d.get("muted"))
+        was = self._active
+        self._active = active
+        self._muted = muted
+        if active:
+            try:
+                self._started_at = float(d.get("started_at") or self._started_at or time.time())
+            except Exception:
+                self._started_at = self._started_at or time.time()
+            if not was:
+                self._entries.clear()
+                self.transcript_label.setText("正在接通…")
+                self.edit.clear()
+                self._place()
+                self.show()
+                self.raise_()
+                try:
+                    from AppKit import NSApplication
+
+                    NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+                except Exception:
+                    pass
+            self.btn_mute.setText("取消静音" if muted else "静音")
+            if muted:
+                self.subtitle_label.setText("通话已静音")
+            self._tick()
+        else:
+            if was:
+                self._timer.stop() if hasattr(self, "_timer") else None
+                self.hide()
+
+    def _on_transcript(self, data: Any) -> None:
+        d = dict(data or {})
+        role = str(d.get("role") or "")
+        text = str(d.get("text") or "").strip()
+        if not text:
+            return
+        if len(text) > 180:
+            text = text[:177] + "…"
+        if role == "user":
+            line = f"你：{text}"
+        elif role == "assistant":
+            line = f"DeepDive：{text}"
+        else:
+            line = text
+        self._entries.append(line)
+        self._entries = self._entries[-4:]
+        self.transcript_label.setText("\n".join(self._entries))
+
+    def _on_status(self, text: str) -> None:
+        if not self._active:
+            return
+        short = str(text or "").split("(")[0].split("（")[0].strip()
+        short = short.replace("DeepDive", "").strip()
+        if short.startswith("·"):
+            short = short[1:].strip()
+        if short:
+            self.subtitle_label.setText(short[:24])
+
+    def _on_theme(self, *_args: Any) -> None:
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        if _is_light():
+            self.setStyleSheet(
+                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
+                "QFrame#callCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,252), stop:0.55 rgba(250,248,255,246), stop:1 rgba(255,252,255,250)); border: 1px solid rgba(255,255,255,240); border-radius: 18px; }"
+                "QLabel#callLogo { background: transparent; }"
+                "QLabel#callTitle { font-size: 13px; font-weight: 600; color: #1c1e26; background: transparent; }"
+                "QLabel#callSub { font-size: 10px; color: #7a8196; background: transparent; }"
+                "QLabel#callTimer { font-size: 10px; color: #7a8196; background: transparent; }"
+                "QFrame#callBubble { background: rgba(255,255,255,190); border: 1px solid rgba(255,255,255,230); border-radius: 14px; }"
+                "QLabel#callTranscript { font-size: 11px; color: #2b2f3c; background: transparent; }"
+                "QLineEdit#callEdit { background: rgba(255,255,255,215); border: 1px solid rgba(30,20,52,18); border-radius: 10px; padding: 0 8px; font-size: 11px; color: #1c1e26; }"
+                "QPushButton#callMic { background: rgba(255,255,255,215); border: 1px solid rgba(30,20,52,20); border-radius: 9px; font-size: 10px; font-weight: 500; color: #3a3f4f; padding: 3px 7px; }"
+                "QPushButton#callMic:hover { background: #f1edff; border-color: #b6a0ff; }"
+                "QPushButton#callMic:pressed { background: #e1d6ff; border-color: #9f86ff; }"
+                "QPushButton#callSend { background: #7c5cff; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
+                "QPushButton#callSend:hover { background: #6a4ae6; }"
+                "QPushButton#callSend:pressed { background: #5b3ed0; }"
+                "QPushButton#callEnd { background: #e5484d; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
+                "QPushButton#callEnd:hover { background: #cf3d42; }"
+                "QPushButton#callEnd:pressed { background: #b62e33; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
+                "QFrame#callCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(52,49,70,248), stop:0.55 rgba(30,28,42,242), stop:1 rgba(40,36,56,246)); border: 1px solid rgba(255,255,255,36); border-radius: 18px; }"
+                "QLabel#callLogo { background: transparent; }"
+                "QLabel#callTitle { font-size: 13px; font-weight: 600; color: #f2f3f7; background: transparent; }"
+                "QLabel#callSub { font-size: 10px; color: #9aa0b4; background: transparent; }"
+                "QLabel#callTimer { font-size: 10px; color: #9aa0b4; background: transparent; }"
+                "QFrame#callBubble { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,26); border-radius: 14px; }"
+                "QLabel#callTranscript { font-size: 11px; color: #e6e8ef; background: transparent; }"
+                "QLineEdit#callEdit { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 10px; padding: 0 8px; font-size: 11px; color: #eef0f5; }"
+                "QPushButton#callMic { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 9px; font-size: 10px; font-weight: 500; color: #d9dce5; padding: 3px 7px; }"
+                "QPushButton#callMic:hover { background: rgba(255,255,255,32); }"
+                "QPushButton#callMic:pressed { background: rgba(255,255,255,48); }"
+                "QPushButton#callSend { background: #7c5cff; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
+                "QPushButton#callSend:hover { background: #8d70ff; }"
+                "QPushButton#callSend:pressed { background: #6b4ee0; }"
+                "QPushButton#callEnd { background: #e5484d; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
+                "QPushButton#callEnd:hover { background: #f05b5f; }"
+                "QPushButton#callEnd:pressed { background: #cc3f44; }"
+            )
+
+    def _tick(self) -> None:
+        if not self._active:
+            return
+        secs = max(0, int(time.time() - self._started_at)) if self._started_at else 0
+        self.timer_label.setText(f"{secs // 60:02d}:{secs % 60:02d}")
+
+    def _place(self) -> None:
+        screens = QApplication.screens()
+        if not screens:
+            return
+        try:
+            idx = int(getattr(CONFIG, "display_index", 0) or 0)
+        except Exception:
+            idx = 0
+        screen = screens[min(max(0, idx), len(screens) - 1)]
+        full = screen.geometry()
+        avail = screen.availableGeometry()
+        top_inset = max(0, avail.top() - full.top())
+        self.adjustSize()
+        w, h = self.width(), self.height()
+        x = avail.left() + (avail.width() - w) // 2
+        x = max(avail.left() + 8, min(avail.right() - w - 8, x))
+        y = full.top() + max(top_inset, 24) + 8
+        if y + h > avail.bottom() - 4:
+            y = max(full.top() + top_inset + 3, avail.bottom() - h - 4)
+        self.move(int(x), int(y))
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        _enable_native_shadow(self)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
 
 
 class DeepDiveHub(QWidget):
     """Magpie-style compact menu-bar hub: tabs + action tiles + switches."""
 
-    WIDTH = 380
+    WIDTH = 356
 
     def __init__(self, bridge: OverlayBridge) -> None:
         super().__init__()
@@ -1586,6 +3327,8 @@ class DeepDiveHub(QWidget):
         self._pen = False
         self._awake = bool(getattr(CONFIG, "start_awake", True))
         self._status_text = "DeepDive 聆听中"
+        self._call_active = False
+        self._mini_stat_values: dict[str, QLabel] = {}
         self._anim_in: list[Any] = []
         self._anim_out: Any = None
         self._last_hidden_at = 0.0
@@ -1601,11 +3344,8 @@ class DeepDiveHub(QWidget):
 
     # -- UI construction ---------------------------------------------------
     def _tile(self, text: str, *, checkable: bool = False) -> QPushButton:
-        btn = QPushButton(text)
+        btn = _ActionTile(text)
         btn.setObjectName("tile")
-        btn.setMinimumHeight(46)
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.setFocusPolicy(Qt.NoFocus)
         btn.setCheckable(checkable)
         return btn
 
@@ -1615,6 +3355,13 @@ class DeepDiveHub(QWidget):
         lab.setObjectName("section")
         return lab
 
+    @staticmethod
+    def _sep() -> QFrame:
+        line = QFrame()
+        line.setObjectName("rowSep")
+        line.setFixedHeight(1)
+        return line
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1622,27 +3369,34 @@ class DeepDiveHub(QWidget):
         card.setObjectName("card")
         root.addWidget(card)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(14, 14, 14, 12)
-        lay.setSpacing(12)
+        lay.setContentsMargins(12, 11, 12, 9)
+        lay.setSpacing(8)
 
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(8)
         logo = QLabel()
         logo.setObjectName("logo")
-        logo.setFixedSize(36, 36)
+        logo.setFixedSize(30, 30)
         logo.setAlignment(Qt.AlignCenter)
-        logo.setPixmap(_brand_pixmap(36))
+        logo.setPixmap(_brand_pixmap(30))
         head.addWidget(logo)
         tv = QVBoxLayout()
-        tv.setSpacing(1)
+        tv.setSpacing(0)
         title = QLabel("DeepDive")
         title.setObjectName("title")
-        subtitle = QLabel(f"桌面副驾驶 · v{__version__}")
+        subtitle = QLabel("看屏 · 对话 · 动手")
         subtitle.setObjectName("subtitle")
         tv.addWidget(title)
         tv.addWidget(subtitle)
         head.addLayout(tv)
         head.addStretch(1)
+        self.btn_control = QPushButton("控制面板")
+        self.btn_control.setObjectName("hubPanelBtn")
+        self.btn_control.setFixedHeight(24)
+        self.btn_control.setCursor(Qt.PointingHandCursor)
+        self.btn_control.setFocusPolicy(Qt.NoFocus)
+        self.btn_control.setToolTip("打开 DeepDive 控制面板")
+        head.addWidget(self.btn_control, 0, Qt.AlignVCenter)
         self.status_label = QLabel("● 聆听")
         self.status_label.setObjectName("status")
         self.status_label.setTextFormat(Qt.RichText)
@@ -1654,7 +3408,7 @@ class DeepDiveHub(QWidget):
         tabbar = QFrame()
         tabbar.setObjectName("tabBar")
         tl = QHBoxLayout(tabbar)
-        tl.setContentsMargins(3, 3, 3, 3)
+        tl.setContentsMargins(2, 2, 2, 2)
         tl.setSpacing(2)
         self._tab_group = QButtonGroup(self)
         self._tab_group.setExclusive(True)
@@ -1664,7 +3418,7 @@ class DeepDiveHub(QWidget):
         for i, b in enumerate((self.btn_tab_actions, self.btn_tab_memory, self.btn_tab_settings)):
             b.setObjectName("tab")
             b.setCheckable(True)
-            b.setFixedHeight(32)
+            b.setFixedHeight(28)
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(lambda _c=False, idx=i: self._switch_tab(idx))
@@ -1680,7 +3434,7 @@ class DeepDiveHub(QWidget):
         page_actions = QWidget()
         pa = QVBoxLayout(page_actions)
         pa.setContentsMargins(0, 0, 0, 0)
-        pa.setSpacing(10)
+        pa.setSpacing(8)
         quick = QHBoxLayout()
         quick.setSpacing(8)
         self.btn_awake = self._tile("聆听中\n⌥S")
@@ -1689,6 +3443,13 @@ class DeepDiveHub(QWidget):
         for b in (self.btn_awake, self.btn_pen, self.btn_text):
             quick.addWidget(b, 1)
         pa.addLayout(quick)
+
+        self.btn_call = QPushButton("语音通话 · 和 DeepDive 对话")
+        self.btn_call.setObjectName("callBtn")
+        self.btn_call.setFixedHeight(34)
+        self.btn_call.setCursor(Qt.PointingHandCursor)
+        self.btn_call.setFocusPolicy(Qt.NoFocus)
+        pa.addWidget(self.btn_call)
 
         pa.addWidget(self._section("会话控制"))
         group = QFrame()
@@ -1703,9 +3464,68 @@ class DeepDiveHub(QWidget):
             b.setObjectName("groupbtn")
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
-            b.setFixedHeight(36)
+            b.setFixedHeight(32)
             gl.addWidget(b, 1)
         pa.addWidget(group)
+
+        insight = QFrame()
+        insight.setObjectName("insightCard")
+        il = QVBoxLayout(insight)
+        il.setContentsMargins(10, 8, 10, 7)
+        il.setSpacing(5)
+        ihead = QHBoxLayout()
+        ihead.setSpacing(4)
+        ititle = QLabel("今日概览")
+        ititle.setObjectName("insightTitle")
+        ihint = QLabel("近 7 天任务趋势")
+        ihint.setObjectName("insightHint")
+        ihead.addWidget(ititle)
+        ihead.addStretch(1)
+        ihead.addWidget(ihint)
+        il.addLayout(ihead)
+        imid = QHBoxLayout()
+        imid.setSpacing(8)
+        istats = QHBoxLayout()
+        istats.setSpacing(12)
+        for key, label in (("tasks", "任务"), ("requests", "请求"), ("upload", "上传")):
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            vv = QLabel("0")
+            vv.setObjectName("miniStatValue")
+            ll = QLabel(label)
+            ll.setObjectName("miniStatLabel")
+            col.addWidget(vv)
+            col.addWidget(ll)
+            self._mini_stat_values[key] = vv
+            istats.addLayout(col)
+        istats.addStretch(1)
+        imid.addLayout(istats, 1)
+        self._trend = _TrendWidget()
+        imid.addWidget(self._trend, 0, Qt.AlignVCenter)
+        il.addLayout(imid)
+        self._wave = _WaveWidget()
+        il.addWidget(self._wave)
+        qbar = QHBoxLayout()
+        qbar.setContentsMargins(0, 2, 0, 0)
+        qbar.setSpacing(6)
+        self.btn_quick_sleep = QPushButton("休眠")
+        self.btn_quick_pause = QPushButton("暂停")
+        self.btn_quick_stop = QPushButton("停止")
+        self.btn_quick_end = QPushButton("结束")
+        for b in (self.btn_quick_sleep, self.btn_quick_pause, self.btn_quick_stop, self.btn_quick_end):
+            b.setObjectName("quickBtn")
+            b.setFixedHeight(24)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            qbar.addWidget(b, 1)
+        self.btn_quick_stop.setObjectName("quickDanger")
+        self.btn_quick_end.setObjectName("quickDanger")
+        self.btn_quick_sleep.setToolTip("休眠 / 唤醒 (⌥S)")
+        self.btn_quick_pause.setToolTip("暂停 / 继续当前任务")
+        self.btn_quick_stop.setToolTip("停止当前任务并清除 (Esc)")
+        self.btn_quick_end.setToolTip("结束会话并休眠")
+        il.addLayout(qbar)
+        pa.addWidget(insight)
         pa.addStretch(1)
         self.stack.addWidget(page_actions)
 
@@ -1713,16 +3533,16 @@ class DeepDiveHub(QWidget):
         page_mem = QWidget()
         pm = QVBoxLayout(page_mem)
         pm.setContentsMargins(0, 0, 0, 0)
-        pm.setSpacing(2)
+        pm.setSpacing(1)
         stats_row = QHBoxLayout()
-        stats_row.setSpacing(8)
+        stats_row.setSpacing(6)
         self._stat_values: dict[str, QLabel] = {}
         for key, label in (("tasks", "今日任务"), ("requests", "模型请求"), ("upload", "上传")):
             card = QFrame()
             card.setObjectName("statCard")
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(11, 9, 11, 9)
-            cl.setSpacing(2)
+            cl.setContentsMargins(9, 7, 9, 7)
+            cl.setSpacing(1)
             ll = QLabel(label)
             ll.setObjectName("statLabel")
             vv = QLabel("0")
@@ -1736,16 +3556,22 @@ class DeepDiveHub(QWidget):
         mem_note.setObjectName("note")
         mem_note.setWordWrap(True)
         pm.addWidget(mem_note)
-        self.btn_mem_show = QPushButton("查看近期记忆")
-        self.btn_mem_search = QPushButton("查找记忆…")
-        self.btn_usage = QPushButton("今日用量")
-        self.btn_mem_clear = QPushButton("清除记忆与上下文")
-        for b in (self.btn_mem_show, self.btn_mem_search, self.btn_usage, self.btn_mem_clear):
+        self.btn_mem_show = _ListRow("查看近期记忆")
+        self.btn_mem_search = _ListRow("查找记忆…")
+        self.btn_usage = _ListRow("今日用量")
+        self.btn_mem_clear = _ListRow("清除记忆与上下文", chevron=False)
+        mem_card = QFrame()
+        mem_card.setObjectName("listCard")
+        ml = QVBoxLayout(mem_card)
+        ml.setContentsMargins(4, 4, 4, 4)
+        ml.setSpacing(0)
+        mem_buttons = (self.btn_mem_show, self.btn_mem_search, self.btn_usage, self.btn_mem_clear)
+        for i, b in enumerate(mem_buttons):
             b.setObjectName("row")
-            b.setFixedHeight(38)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
-            pm.addWidget(b)
+            ml.addWidget(b)
+            if i < len(mem_buttons) - 1:
+                ml.addWidget(self._sep())
+        pm.addWidget(mem_card)
         pm.addStretch(1)
         self.stack.addWidget(page_mem)
 
@@ -1753,40 +3579,50 @@ class DeepDiveHub(QWidget):
         page_set = QWidget()
         ps = QVBoxLayout(page_set)
         ps.setContentsMargins(0, 0, 0, 0)
-        ps.setSpacing(7)
-        self.btn_voice = _SwitchRow("语音朗读回复")
-        self.btn_appearance = QPushButton("外观　跟随系统")
+        ps.setSpacing(6)
+
+        prefs_card = QFrame()
+        prefs_card.setObjectName("settingsGroup")
+        pl = QVBoxLayout(prefs_card)
+        pl.setContentsMargins(4, 4, 4, 4)
+        pl.setSpacing(0)
+        self.btn_voice = _SwitchRow("语音朗读回复", grouped=True)
+        self.btn_appearance = _ValueRow("外观　跟随系统  ›", grouped=True)
         self.btn_appearance.setObjectName("settingRow")
-        self.btn_appearance.setFixedHeight(42)
-        self.btn_appearance.setCursor(Qt.PointingHandCursor)
-        self.btn_appearance.setFocusPolicy(Qt.NoFocus)
-        ps.addWidget(self.btn_voice)
-        ps.addWidget(self.btn_appearance)
+        pl.addWidget(self.btn_voice)
+        pl.addWidget(self._sep())
+        pl.addWidget(self.btn_appearance)
+        ps.addWidget(prefs_card)
+
         ps.addWidget(self._section("工具"))
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(2)
-        grid.setVerticalSpacing(1)
-        self.btn_permissions = QPushButton("权限与设备")
-        self.btn_settings = QPushButton("设置…")
-        self.btn_diag = QPushButton("自检 / 状态")
-        self.btn_help = QPushButton("使用帮助")
-        self.btn_quit = QPushButton("退出 DeepDive")
-        buttons = (
-            self.btn_permissions,
-            self.btn_settings,
-            self.btn_diag,
-            self.btn_help,
-            self.btn_quit,
-        )
-        for i, b in enumerate(buttons):
+        tools_card = QFrame()
+        tools_card.setObjectName("listCard")
+        tl = QVBoxLayout(tools_card)
+        tl.setContentsMargins(4, 4, 4, 4)
+        tl.setSpacing(0)
+        self.btn_model = _ListRow("模型配置")
+        self.btn_permissions = _ListRow("权限与设备")
+        self.btn_settings = _ListRow("控制面板")
+        self.btn_diag = _ListRow("自检 / 状态")
+        self.btn_help = _ListRow("使用帮助")
+        tool_buttons = (self.btn_model, self.btn_permissions, self.btn_settings, self.btn_diag, self.btn_help)
+        for i, b in enumerate(tool_buttons):
             b.setObjectName("row")
-            b.setFixedHeight(36)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
-            grid.addWidget(b, i // 2, i % 2)
+            tl.addWidget(b)
+            if i < len(tool_buttons) - 1:
+                tl.addWidget(self._sep())
+        ps.addWidget(tools_card)
+
+        self.btn_quit = _ListRow("退出 DeepDive", danger=True, chevron=False)
         self.btn_quit.setObjectName("rowQuit")
-        ps.addLayout(grid)
+        quit_card = QFrame()
+        quit_card.setObjectName("dangerCard")
+        ql = QVBoxLayout(quit_card)
+        ql.setContentsMargins(4, 4, 4, 4)
+        ql.setSpacing(0)
+        ql.addWidget(self.btn_quit)
+        ps.addSpacing(2)
+        ps.addWidget(quit_card)
         ps.addStretch(1)
         self.stack.addWidget(page_set)
         self.stack.setCurrentIndex(0)
@@ -1810,9 +3646,12 @@ class DeepDiveHub(QWidget):
         b.pen_mode_changed.connect(self._on_pen)
         b.voice_reply_changed.connect(self._on_voice)
         b.theme_changed.connect(self._on_theme)
+        if hasattr(b, "call_state_changed"):
+            b.call_state_changed.connect(self._on_call_state)
         if hasattr(b, "usage_stats"):
             b.usage_stats.connect(self._on_usage_stats)
         self.btn_awake.clicked.connect(self._act_awake)
+        self.btn_call.clicked.connect(self._act_call)
         self.btn_pen.clicked.connect(self._act_pen)
         self.btn_text.clicked.connect(self._act_text)
         self.btn_voice.clicked.connect(self._act_voice)
@@ -1824,6 +3663,12 @@ class DeepDiveHub(QWidget):
         self.btn_mem_search.clicked.connect(lambda: self._send_and_hide("memory_search"))
         self.btn_usage.clicked.connect(lambda: self._send_and_hide("usage"))
         self.btn_mem_clear.clicked.connect(lambda: self._send_and_hide("memory_reset"))
+        self.btn_control.clicked.connect(self._act_model_config)
+        self.btn_quick_sleep.clicked.connect(self._act_awake)
+        self.btn_quick_pause.clicked.connect(self._act_pause)
+        self.btn_quick_stop.clicked.connect(self._act_stop)
+        self.btn_quick_end.clicked.connect(self._act_end)
+        self.btn_model.clicked.connect(self._act_model_config)
         self.btn_settings.clicked.connect(self._act_settings)
         self.btn_permissions.clicked.connect(lambda: self._send_and_hide("permissions"))
         self.btn_diag.clicked.connect(lambda: self._send_and_hide("diagnose"))
@@ -1833,6 +3678,19 @@ class DeepDiveHub(QWidget):
     # -- actions -----------------------------------------------------------
     def _act_awake(self) -> None:
         self.bridge.send_hub_action("awake")
+
+    def _act_call(self) -> None:
+        self._hide_now()
+        self.bridge.send_hub_action("call_toggle")
+
+    def _on_call_state(self, data: Any) -> None:
+        self._call_active = bool(dict(data or {}).get("active"))
+        self._refresh_call_button()
+
+    def _refresh_call_button(self) -> None:
+        btn = getattr(self, "btn_call", None)
+        if btn is not None:
+            btn.setText("结束语音通话" if self._call_active else "语音通话 · 和 DeepDive 对话")
 
     def _act_pen(self) -> None:
         self._hide_now()
@@ -1880,6 +3738,10 @@ class DeepDiveHub(QWidget):
         self._hide_now()
         self.bridge.send_hub_action("end_session")
 
+    def _act_model_config(self) -> None:
+        self._hide_now()
+        self.bridge.request_model_config()
+
     def _act_settings(self) -> None:
         self._hide_now()
         self.bridge.request_settings()
@@ -1899,7 +3761,7 @@ class DeepDiveHub(QWidget):
     @staticmethod
     def _status_key(text: str) -> str:
         low = text.lower()
-        if "休眠" in text or "sleep" in low:
+        if "休眠" in text or "sleep" in low or "静音" in text:
             return "sleeping"
         if "待确认" in text or "确认" in text:
             return "speech"
@@ -1918,7 +3780,7 @@ class DeepDiveHub(QWidget):
     def _on_status(self, text: str) -> None:
         self._status_text = text or "DeepDive"
         main = self._status_text.split("(")[0].split("（")[0]
-        self._awake = not ("休眠" in main or "sleep" in main.lower())
+        self._awake = not ("休眠" in main or "sleep" in main.lower() or "静音" in main)
         self._paint_status()
 
     def _paint_status(self) -> None:
@@ -1930,6 +3792,9 @@ class DeepDiveHub(QWidget):
             short = short[len("DeepDive"):].strip()
         short = short.replace("聆听中", "聆听")[:10] or "就绪"
         self.status_label.setText(f'<span style="color:{col}">●</span> {short}')
+        wave = getattr(self, "_wave", None)
+        if wave is not None:
+            wave.set_state(key)
         self._refresh_awake()
 
     def _on_busy(self, busy: bool) -> None:
@@ -1952,18 +3817,42 @@ class DeepDiveHub(QWidget):
             tasks = int((stats or {}).get("tasks") or 0)
             reqs = int((stats or {}).get("requests") or 0)
             up_mb = float((stats or {}).get("upload_bytes") or 0.0) / 1048576.0
+            up_text = f"{up_mb:.1f} MB" if up_mb >= 0.05 else "0 MB"
             self._stat_values["tasks"].setText(str(tasks))
             self._stat_values["requests"].setText(str(reqs))
-            self._stat_values["upload"].setText(f"{up_mb:.1f} MB" if up_mb >= 0.05 else "0 MB")
+            self._stat_values["upload"].setText(up_text)
+            mini = getattr(self, "_mini_stat_values", {})
+            if "tasks" in mini:
+                mini["tasks"].setText(str(tasks))
+                mini["requests"].setText(str(reqs))
+                mini["upload"].setText(up_text)
+            trend = getattr(self, "_trend", None)
+            if trend is not None:
+                trend.set_data((stats or {}).get("trend") or [])
         except Exception:
             pass
 
     def _on_theme(self, *_args: Any) -> None:
         self._apply_theme()
         self._refresh_toggles()
+        for w in (getattr(self, "_trend", None), getattr(self, "_wave", None)):
+            if w is not None:
+                w.update()
+        for w in self.findChildren(QWidget):
+            try:
+                w.update()
+            except Exception:
+                pass
 
     def _refresh_awake(self) -> None:
-        self.btn_awake.setText(("聆听中\n⌥S" if self._awake else "已休眠\n⌥S"))
+        muted = "静音" in str(getattr(self, "_status_text", ""))
+        if muted:
+            self.btn_awake.setText("已静音\n⌥S")
+        else:
+            self.btn_awake.setText(("聆听中\n⌥S" if self._awake else "已休眠\n⌥S"))
+        quick = getattr(self, "btn_quick_sleep", None)
+        if quick is not None:
+            quick.setText("取消静音" if muted else ("休眠" if self._awake else "唤醒"))
 
     def _refresh_toggles(self) -> None:
         voice = bool(getattr(CONFIG, "voice_reply", False))
@@ -1975,7 +3864,11 @@ class DeepDiveHub(QWidget):
     def _refresh_state(self) -> None:
         self._refresh_awake()
         self._refresh_toggles()
+        self._refresh_call_button()
         self.btn_pause.setText("继续" if self._paused else "暂停")
+        quick_pause = getattr(self, "btn_quick_pause", None)
+        if quick_pause is not None:
+            quick_pause.setText("继续" if self._paused else "暂停")
         self.btn_pause.setEnabled(self._busy)
         self.btn_stop.setEnabled(self._busy)
         self.btn_pen.setChecked(self._pen)
@@ -1986,69 +3879,115 @@ class DeepDiveHub(QWidget):
     def _apply_theme(self) -> None:
         if _is_light():
             self.setStyleSheet(
-                "QWidget { font-family: \"PingFang SC\"; }"
-                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,238), stop:0.55 rgba(250,248,255,206), stop:1 rgba(255,252,255,222)); border: 1px solid rgba(255,255,255,238); border-radius: 18px; }"
+                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
+                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,252), stop:0.55 rgba(250,248,255,246), stop:1 rgba(255,252,255,250)); border: 1px solid rgba(255,255,255,250); border-radius: 18px; }"
                 "QFrame#statCard { background: rgba(255,255,255,200); border: 1px solid rgba(255,255,255,235); border-radius: 12px; }"
-                "QLabel#statLabel { font-size: 10px; color: #7a8196; background: transparent; }"
-                "QLabel#statValue { font-size: 18px; font-weight: 700; color: #1c1e26; background: transparent; }"
+                "QLabel#statLabel { font-size: 9px; color: #7a8196; background: transparent; }"
+                "QLabel#statValue { font-size: 15px; font-weight: 700; color: #1c1e26; background: transparent; }"
                 "QLabel#logo { background: transparent; }"
-                "QLabel#title { font-size: 19px; font-weight: 600; color: #1c1e26; background: transparent; }"
-                "QLabel#subtitle { font-size: 11px; color: #7a8196; background: transparent; }"
-                "QLabel#status { font-size: 12px; font-weight: 500; color: #2f3442; background: rgba(30,20,52,10); border-radius: 12px; padding: 5px 11px; }"
-                "QLabel#section { font-size: 11px; font-weight: 500; color: #868da2; padding-left: 2px; background: transparent; }"
-                "QLabel#note { font-size: 11px; color: #7f869c; background: transparent; padding: 2px 2px 6px 2px; }"
-                "QLabel#hint { font-size: 10px; color: #9399ab; background: transparent; }"
-                "QFrame#tabBar { background: rgba(30,20,52,8); border-radius: 12px; }"
-                "QPushButton { outline: none; border: none; color: #1c1e26; font-family: \"PingFang SC\"; }"
-                "QPushButton#tab { background: transparent; border-radius: 9px; font-size: 13px; font-weight: 500; color: #7e859a; }"
+                "QLabel#title { font-size: 14px; font-weight: 600; color: #1c1e26; background: transparent; }"
+                "QLabel#subtitle { font-size: 10px; color: #7a8196; background: transparent; }"
+                "QLabel#status { font-size: 10px; font-weight: 500; color: #2f3442; background: rgba(30,20,52,10); border-radius: 10px; padding: 3px 8px; }"
+                "QPushButton#hubPanelBtn { background: rgba(255,255,255,200); border: 1px solid rgba(30,20,52,18); border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 500; color: #5b6175; }"
+                "QPushButton#hubPanelBtn:hover { background: #f1edff; border-color: #b6a0ff; color: #5c3fd6; }"
+                "QPushButton#quickBtn { background: rgba(255,255,255,200); border: 1px solid rgba(30,20,52,16); border-radius: 8px; font-size: 10px; font-weight: 500; color: #3a3f4f; }"
+                "QPushButton#quickBtn:hover { background: #f1edff; border-color: #b6a0ff; color: #5c3fd6; }"
+                "QPushButton#quickBtn:pressed { background: #ddd3ff; border-color: #9f86ff; color: #4d33c4; }"
+                "QPushButton#quickDanger { background: rgba(255,245,245,210); border: 1px solid rgba(210,69,59,24); border-radius: 8px; font-size: 10px; font-weight: 500; color: #d2453b; }"
+                "QPushButton#quickDanger:hover { background: rgba(210,69,59,24); border-color: rgba(210,69,59,70); color: #b93a31; }"
+                "QPushButton#quickDanger:pressed { background: rgba(210,69,59,48); border-color: rgba(210,69,59,95); color: #8f2a23; }"
+                "QLabel#section { font-size: 9px; font-weight: 500; color: #868da2; padding-left: 2px; background: transparent; }"
+                "QLabel#note { font-size: 9px; color: #7f869c; background: transparent; padding: 2px 2px 6px 2px; }"
+                "QLabel#hint { font-size: 9px; color: #7f869c; background: transparent; }"
+                "QFrame#tabBar { background: rgba(30,20,52,8); border-radius: 10px; }"
+                "QPushButton { outline: none; border: none; color: #1c1e26; font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
+                "QPushButton#tab { background: transparent; border-radius: 8px; font-size: 11px; font-weight: 500; color: #7e859a; }"
                 "QPushButton#tab:hover { color: #3a3f4f; }"
-                "QPushButton#tab:checked { background: #ffffff; color: #1c1e26; border: 1px solid rgba(30,20,52,16); }"
-                "QPushButton#settingRow { background: rgba(250,248,255,170); border: 1px solid rgba(255,255,255,220); border-radius: 12px; padding: 4px 14px; font-size: 13px; font-weight: 500; color: #1c1e26; text-align: left; }"
+"QPushButton#tab:pressed { color: #1c1e26; background: rgba(30,20,52,10); }"
+                "QPushButton#tab:checked { background: #ffffff; color: #1c1e26; border: 1px solid rgba(30,20,52,16); font-weight: 600; }"
+                "QPushButton#settingRow { background: rgba(250,248,255,205); border: 1px solid rgba(255,255,255,235); border-radius: 10px; padding: 3px 12px; font-size: 11px; font-weight: 500; color: #1c1e26; text-align: left; }"
                 "QPushButton#settingRow:hover { background: rgba(255,255,255,225); border-color: rgba(124,92,255,120); }"
-                "QPushButton#tile { background: rgba(255,255,255,215); border: 1px solid #e0e5ef; border-radius: 12px; padding: 6px; font-size: 13px; font-weight: 500; color: #242735; }"
+                "QFrame#insightCard, QFrame#settingsGroup, QFrame#listCard { background: rgba(250,248,255,170); border: 1px solid rgba(30,20,52,14); border-radius: 11px; }"
+                "QFrame#dangerCard { background: rgba(210,69,59,10); border: 1px solid rgba(210,69,59,32); border-radius: 11px; }"
+                "QFrame#rowSep { background: rgba(30,20,52,10); border: none; }"
+                "QLabel#insightTitle { font-size: 10px; font-weight: 600; color: #3a3f4f; background: transparent; }"
+                "QLabel#insightHint { font-size: 9px; color: #8a90a4; background: transparent; }"
+                "QLabel#miniStatLabel { font-size: 8px; color: #8a90a4; background: transparent; }"
+                "QLabel#miniStatValue { font-size: 13px; font-weight: 700; color: #1c1e26; background: transparent; }"
+                "QPushButton#callBtn { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #7c5cff, stop:1 #9d7bff); border: none; border-radius: 9px; font-size: 11px; font-weight: 500; color: #ffffff; }"
+                "QPushButton#callBtn:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #6a4ae6, stop:1 #8b66ff); }"
+                "QPushButton#callBtn:pressed { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #5c3fd6, stop:1 #7a55f0); }"
+                "QPushButton#callBtn:pressed { background: #5c3fd6; }"
+                "QPushButton#tile { background: rgba(255,255,255,215); border: 1px solid #e0e5ef; border-radius: 12px; padding: 6px; font-size: 12px; font-weight: 500; color: #242735; }"
                 "QPushButton#tile:hover { background: #f1edff; border-color: #b6a0ff; }"
                 "QPushButton#tile:checked { background: #eee8ff; border-color: #a892ff; color: #6a4ae6; }"
                 "QFrame#group { background: rgba(30,20,52,8); border: 1px solid rgba(30,20,52,14); border-radius: 12px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 4px 10px; font-size: 13px; font-weight: 500; color: #363b4a; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 500; color: #363b4a; }"
                 "QPushButton#groupbtn:hover { background: rgba(30,20,52,12); color: #11131a; }"
+                "QPushButton#groupbtn:pressed { background: rgba(30,20,52,26); color: #11131a; }"
                 "QPushButton#groupbtn:disabled { color: #b3b8c7; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #2b2f3c; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #2b2f3c; }"
                 "QPushButton#row:hover { background: rgba(30,20,52,12); color: #11131a; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #d2453b; }"
+                "QPushButton#row:pressed { background: rgba(30,20,52,24); color: #11131a; }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #d2453b; }"
                 "QPushButton#rowQuit:hover { background: rgba(210,69,59,24); }"
+                "QPushButton#rowQuit:pressed { background: rgba(210,69,59,42); }"
             )
         else:
             self.setStyleSheet(
-                "QWidget { font-family: \"PingFang SC\"; }"
-                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(58,54,78,226), stop:0.55 rgba(30,28,42,214), stop:1 rgba(40,36,56,220)); border: 1px solid rgba(255,255,255,36); border-radius: 18px; }"
+                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
+                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(52,49,70,248), stop:0.55 rgba(30,28,42,242), stop:1 rgba(40,36,56,246)); border: 1px solid rgba(255,255,255,46); border-radius: 18px; }"
                 "QFrame#statCard { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,26); border-radius: 12px; }"
-                "QLabel#statLabel { font-size: 10px; color: #a7adc0; background: transparent; }"
-                "QLabel#statValue { font-size: 18px; font-weight: 700; color: #f2f3f7; background: transparent; }"
+                "QLabel#statLabel { font-size: 9px; color: #a7adc0; background: transparent; }"
+                "QLabel#statValue { font-size: 15px; font-weight: 700; color: #f2f3f7; background: transparent; }"
                 "QLabel#logo { background: transparent; }"
-                "QLabel#title { font-size: 19px; font-weight: 600; color: #f2f3f7; background: transparent; }"
-                "QLabel#subtitle { font-size: 11px; color: #8b91a2; background: transparent; }"
-                "QLabel#status { font-size: 12px; font-weight: 500; color: #e4e6ee; background: rgba(255,255,255,14); border-radius: 12px; padding: 5px 11px; }"
-                "QLabel#section { font-size: 11px; font-weight: 500; color: #858b9c; padding-left: 2px; background: transparent; }"
-                "QLabel#note { font-size: 11px; color: #7f8698; background: transparent; padding: 2px 2px 6px 2px; }"
-                "QLabel#hint { font-size: 10px; color: #6f7484; background: transparent; }"
-                "QFrame#tabBar { background: rgba(255,255,255,8); border-radius: 12px; }"
-                "QPushButton { outline: none; border: none; color: #dfe2ea; font-family: \"PingFang SC\"; }"
-                "QPushButton#tab { background: transparent; border-radius: 9px; font-size: 13px; font-weight: 500; color: #8b91a2; }"
+                "QLabel#title { font-size: 14px; font-weight: 600; color: #f2f3f7; background: transparent; }"
+                "QLabel#subtitle { font-size: 10px; color: #8b91a2; background: transparent; }"
+                "QLabel#status { font-size: 10px; font-weight: 500; color: #e4e6ee; background: rgba(255,255,255,14); border-radius: 10px; padding: 3px 8px; }"
+                "QPushButton#hubPanelBtn { background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 500; color: #c9cdd8; }"
+                "QPushButton#hubPanelBtn:hover { background: rgba(124,92,255,48); border-color: rgba(166,144,255,120); color: #ffffff; }"
+                "QPushButton#quickBtn { background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 8px; font-size: 10px; font-weight: 500; color: #cfd3dd; }"
+                "QPushButton#quickBtn:hover { background: rgba(124,92,255,48); border-color: rgba(166,144,255,120); color: #ffffff; }"
+                "QPushButton#quickBtn:pressed { background: rgba(124,92,255,72); border-color: rgba(188,172,255,170); color: #ffffff; }"
+                "QPushButton#quickDanger { background: rgba(229,103,95,18); border: 1px solid rgba(229,103,95,48); border-radius: 8px; font-size: 10px; font-weight: 500; color: #f06b63; }"
+                "QPushButton#quickDanger:hover { background: rgba(229,103,95,40); border-color: rgba(229,103,95,90); color: #ff8a82; }"
+                "QPushButton#quickDanger:pressed { background: rgba(229,103,95,64); border-color: rgba(229,103,95,120); color: #ffb0aa; }"
+                "QLabel#section { font-size: 9px; font-weight: 500; color: #858b9c; padding-left: 2px; background: transparent; }"
+                "QLabel#note { font-size: 9px; color: #7f8698; background: transparent; padding: 2px 2px 6px 2px; }"
+                "QLabel#hint { font-size: 9px; color: #8a90a4; background: transparent; }"
+                "QFrame#tabBar { background: rgba(255,255,255,8); border-radius: 10px; }"
+                "QPushButton { outline: none; border: none; color: #dfe2ea; font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
+                "QPushButton#tab { background: transparent; border-radius: 8px; font-size: 11px; font-weight: 500; color: #8b91a2; }"
                 "QPushButton#tab:hover { color: #c9cdd8; }"
-                "QPushButton#tab:checked { background: #2f3138; color: #f3f4f8; border: 1px solid rgba(255,255,255,16); }"
-                "QPushButton#settingRow { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 12px; padding: 4px 14px; font-size: 13px; font-weight: 500; color: #e4e6ee; text-align: left; }"
+"QPushButton#tab:pressed { color: #ffffff; background: rgba(255,255,255,18); }"
+                "QPushButton#tab:checked { background: #3a3d47; color: #f7f8fb; border: 1px solid rgba(255,255,255,22); font-weight: 600; }"
+                "QPushButton#settingRow { background: rgba(255,255,255,24); border: 1px solid rgba(255,255,255,36); border-radius: 10px; padding: 3px 12px; font-size: 11px; font-weight: 500; color: #e4e6ee; text-align: left; }"
                 "QPushButton#settingRow:hover { background: rgba(255,255,255,30); border-color: rgba(200,184,255,90); color: #ffffff; }"
-                "QPushButton#tile { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 12px; padding: 6px; font-size: 13px; font-weight: 500; color: #e8eaf1; }"
+                "QFrame#insightCard, QFrame#settingsGroup, QFrame#listCard { background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,22); border-radius: 11px; }"
+                "QFrame#dangerCard { background: rgba(229,103,95,14); border: 1px solid rgba(229,103,95,40); border-radius: 11px; }"
+                "QFrame#rowSep { background: rgba(255,255,255,14); border: none; }"
+                "QLabel#insightTitle { font-size: 10px; font-weight: 600; color: #dfe2ea; background: transparent; }"
+                "QLabel#insightHint { font-size: 9px; color: #8a90a4; background: transparent; }"
+                "QLabel#miniStatLabel { font-size: 8px; color: #8a90a4; background: transparent; }"
+                "QLabel#miniStatValue { font-size: 13px; font-weight: 700; color: #f2f3f7; background: transparent; }"
+                "QPushButton#callBtn { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #7c5cff, stop:1 #9d7bff); border: none; border-radius: 9px; font-size: 11px; font-weight: 500; color: #ffffff; }"
+                "QPushButton#callBtn:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #6a4ae6, stop:1 #8b66ff); }"
+                "QPushButton#callBtn:pressed { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #5c3fd6, stop:1 #7a55f0); }"
+                "QPushButton#callBtn:pressed { background: #5c3fd6; }"
+                "QPushButton#tile { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 12px; padding: 6px; font-size: 12px; font-weight: 500; color: #e8eaf1; }"
                 "QPushButton#tile:hover { background: rgba(255,255,255,32); border-color: rgba(255,255,255,46); color: #ffffff; }"
                 "QPushButton#tile:checked { background: rgba(124,92,255,40); border-color: rgba(166,144,255,140); color: #dbe8ff; }"
                 "QFrame#group { background: #22232a; border: 1px solid rgba(255,255,255,12); border-radius: 12px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 9px; padding: 4px 10px; font-size: 13px; font-weight: 500; color: #c9cdd8; }"
+                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 500; color: #c9cdd8; }"
                 "QPushButton#groupbtn:hover { background: rgba(255,255,255,14); color: #ffffff; }"
+                "QPushButton#groupbtn:pressed { background: rgba(255,255,255,28); color: #ffffff; }"
                 "QPushButton#groupbtn:disabled { color: #555b69; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #d9dce5; }"
+                "QPushButton#row { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #d9dce5; }"
                 "QPushButton#row:hover { background: rgba(255,255,255,12); color: #ffffff; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 4px 12px; border-radius: 10px; font-size: 14px; color: #e5675f; }"
+                "QPushButton#row:pressed { background: rgba(255,255,255,26); color: #ffffff; }"
+                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #e5675f; }"
                 "QPushButton#rowQuit:hover { background: rgba(255,90,80,26); }"
+                "QPushButton#rowQuit:pressed { background: rgba(255,90,80,44); }"
             )
         self._paint_status()
         for w in (getattr(self, "btn_voice", None), getattr(self, "btn_appearance", None)):
@@ -2211,6 +4150,7 @@ class CommandDockWindow(QWidget):
         self._awake = bool(getattr(CONFIG, "start_awake", True))
         self._visible_pref = bool(getattr(CONFIG, "show_control_bar", True))
         self._show_status = bool(getattr(CONFIG, "show_status", True))
+        self._temp_show = False
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setWindowTitle("DeepDive Dock")
@@ -2291,6 +4231,9 @@ class CommandDockWindow(QWidget):
                     self.edit.clearFocus()
                     self.clearFocus()
                     self.bridge.text_input_visibility.emit(False)
+                    if getattr(self, "_temp_show", False):
+                        self._temp_show = False
+                        self.hide()
                     return True
                 if event.key() in (Qt.Key_Return, Qt.Key_Enter):
                     self._submit()
@@ -2312,10 +4255,13 @@ class CommandDockWindow(QWidget):
         except Exception:
             pass
         self.bridge.emit_text(text)
+        if getattr(self, "_temp_show", False):
+            self._temp_show = False
+            self.hide()
 
     def show_input(self) -> None:
         if not self._visible_pref:
-            return
+            self._temp_show = True
         self.show()
         self._place()
         self.raise_()
@@ -2346,7 +4292,7 @@ class CommandDockWindow(QWidget):
     def _on_status(self, text: str) -> None:
         self._status_text = text or ""
         main = self._status_text.split("(")[0].split("（")[0]
-        self._awake = not ("休眠" in main or "sleep" in main.lower())
+        self._awake = not ("休眠" in main or "sleep" in main.lower() or "静音" in main)
         self._paint_status()
         self.btn_listen.setText("休眠" if self._awake else "唤醒")
 
@@ -2411,8 +4357,10 @@ class CommandDockWindow(QWidget):
                 "QLineEdit#dockEdit { background: transparent; border: none; color: #1c1e26; font-size: 14px; padding: 0 4px; }"
                 "QPushButton#dockBtn { background: rgba(30,20,52,10); color: #363b4a; border: 1px solid rgba(30,20,52,20); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
                 "QPushButton#dockBtn:hover { background: rgba(30,20,52,18); color: #11131a; }"
+                "QPushButton#dockBtn:pressed { background: rgba(30,20,52,32); border-color: rgba(30,20,52,48); color: #0b0c10; }"
                 "QPushButton#dockStop { background: #e5484d; color: #ffffff; border: none; border-radius: 9px; font-size: 13px; font-weight: 600; }"
                 "QPushButton#dockStop:hover { background: #d93a40; }"
+                "QPushButton#dockStop:pressed { background: #b92e34; }"
             )
             ph = QColor(120, 128, 148)
         else:
@@ -2423,8 +4371,10 @@ class CommandDockWindow(QWidget):
                 "QLineEdit#dockEdit { background: transparent; border: none; color: #eef0f5; font-size: 14px; padding: 0 4px; }"
                 "QPushButton#dockBtn { background: rgba(255,255,255,8); color: #cfd3dd; border: 1px solid rgba(255,255,255,18); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
                 "QPushButton#dockBtn:hover { background: rgba(255,255,255,16); color: #ffffff; }"
+                "QPushButton#dockBtn:pressed { background: rgba(255,255,255,34); border-color: rgba(255,255,255,52); color: #ffffff; }"
                 "QPushButton#dockStop { background: #e5484d; color: #ffffff; border: none; border-radius: 9px; font-size: 13px; font-weight: 600; }"
                 "QPushButton#dockStop:hover { background: #f25b60; }"
+                "QPushButton#dockStop:pressed { background: #c83a40; }"
             )
             ph = QColor(122, 128, 148)
         try:
@@ -2513,7 +4463,7 @@ class PermissionGuideWindow(QWidget):
             self._row_btn[key] = btn
             lay.addWidget(row)
 
-        note = QLabel("授权状态会自动刷新；若列表中没有 DeepDive / Python，点列表下方「+」添加当前终端或 Python 后开启。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
+        note = QLabel("授权状态会自动刷新；通过 dist/DeepDive.app 启动时请授权列表中的 DeepDive（终端直接启动则显示为终端 / Python）。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
         note.setObjectName("permNote")
         note.setWordWrap(True)
         lay.addWidget(note)

@@ -43,6 +43,7 @@
   - 「不对 / 改成… / 换一个 / 点错了」→ `live_steering`，当前步骤立刻中断并在下一步修正
   - 「然后打开… / 顺便…」→ 当前任务结束后排队执行
 - **声音与文字同权**：`⌥T` 打开文字输入条，Enter 发送；↑/↓ 可回溯最近 50 条文字指令（未发送草稿会保留）；和语音共享同一任务队列与打断规则。
+- **语音通话模式（Call 气泡）**：Hub「操作」页点击「语音通话 · 和 DeepDive 对话」弹出紧凑通话卡片（头像、计时、字幕、静音/挂断、文字输入）。日常闲聊默认走 `/api/chat` 纯文本快速路径（不截屏、不读 AX），明确的桌面操作指令仍走看屏 Agent；通话中朗读回复时保持可打断（声纹已校准时按主人声纹判定，否则用回声能量门限），说话即可打断 `say` 继续对话；`Esc` 打断当前回复，双击 `Esc` 或「挂断」结束通话。调试可用 `DEEPDIVE_SHOW_CALL=1` 启动即进入通话。
 - **实时字幕反馈**：说话过程中状态胶囊显示流式半句（`正在听：…`），模型回复 `speak` 时底部弹出字幕 Toast，不用等语音播报。
 - **句末前提前首步**：仅在**已校准主人声纹（或显式关闭声纹锁）**、连续两个半句都给出明确「打开 已知应用」时，直接提前打开该应用（低风险、可逆，不经过模型）；若最终识别到「不对 / 换成… / 其他应用」或停止/清除，立即把前台恢复为之前的应用并记录撤销；若最终句确认或继续说「然后…」，则把 `early_opened` 提示交给规划模型，避免重复打开。该提前动作只限常见的 `open_app` 白名单别名，不执行输入、点击、发送等任何其他操作。
 
@@ -164,7 +165,7 @@ cp .env.example .env
 
 ### 系统权限（首次运行必须授予）
 
-「系统设置 → 隐私与安全性」中给运行 DeepDive 的终端 / Python 授予：
+「系统设置 → 隐私与安全性」中给运行 DeepDive 的应用授予（双击 `/Applications/DeepDive.app` 时列表里显示为 **DeepDive**；用 `./scripts/start.sh` 从终端启动时可能归属终端 / Python）：
 
 1. **屏幕录制**：否则无法截屏（会弹出提示卡片）
 2. **辅助功能（Accessibility）**：AX 控件树、全局快捷键、鼠标键盘控制、鼠标接管检测
@@ -277,11 +278,11 @@ deepdive/
 ## 打包为 macOS `.app`
 
 ```bash
-./scripts/build_app.sh            # 生成 dist/DeepDive.app
-open dist/DeepDive.app            # 启动本地网关 + 客户端（LSUIElement，无 Dock 图标）
+./scripts/build_app.sh            # 默认直接构建到 /Applications/DeepDive.app（无写权限或 DEEPDIVE_NO_INSTALL=1 时输出 dist）
+open /Applications/DeepDive.app   # 启动本地网关 + 客户端（LSUIElement，无 Dock 图标）
 ```
 
-`.app` 使用固定 bundle id `com.deepdive.client` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。构建脚本会从 `deepdive/__init__.py` 自动同步版本号，并用 Pillow + `iconutil` 生成 `AppIcon.icns` 应用图标（缺少工具时自动跳过）；`LSApplicationCategoryType` 标记为效率类应用。启动器写入仓库绝对路径后会 `exec` 进入 Python（由 `scripts/app_entry.py` 拉起/复用本地网关并在同一进程运行 Qt/NSApplication），Finder 双击、重复点击都不会再出现“没有响应”，也可以把 `.app` 拖到「应用程序」目录；pynput 监听器延迟到 NSApplication 启动完成后才启动，避免首次启动的 Carbon/AppKit 线程竞态。当前 `.app` 仍包装本地 checkout 与 `.venv`，移动仓库后需重新运行 `build_app.sh`；独立分发仍需 PyInstaller/py2app 冻结构建。
+`.app` 使用固定 bundle id `com.deepdive.client` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。构建脚本会从 `deepdive/__init__.py` 自动同步版本号，并直接使用 `deepdive/client/assets/DeepDive.icns`（源文件 `design/logo/DeepDive.icns`）作为 `AppIcon.icns` 应用图标；`LSApplicationCategoryType` 标记为效率类应用。启动器写入仓库绝对路径后会 `exec` 进入 Python（由 `scripts/app_entry.py` 拉起/复用本地网关并在同一进程运行 Qt/NSApplication），Finder 双击、重复点击都不会再出现“没有响应”，默认构建直接输出到 `/Applications/DeepDive.app`，不再同时保留 `dist` 副本，避免 Finder/Spotlight 出现两个同名应用（`DEEPDIVE_NO_INSTALL=1` 时输出到 `dist`）；pynput 监听器延迟到 NSApplication 启动完成后才启动，避免首次启动的 Carbon/AppKit 线程竞态。`.app` 的启动器是打包时编译的原生 Mach-O 可执行文件（链接 `.venv` 的 libpython 并在进程内运行，不再 `exec` 到 Homebrew 的 Python.app 桩），因此 LaunchServices / RunningBoard / TCC 会把进程识别为 `com.deepdive.client`（DeepDive.app），菜单栏状态项可正常显示、屏幕录制等授权也归属 DeepDive；`Contents/pyvenv.cfg` 与指向 `.venv/lib` 的 `Contents/lib` 让应用继续使用本地虚拟环境。当前 `.app` 仍包装本地 checkout 与 `.venv`，移动仓库后需重新运行 `build_app.sh`；独立分发仍需 PyInstaller/py2app 冻结构建。
 
 ## 已知限制 / 路线图
 
