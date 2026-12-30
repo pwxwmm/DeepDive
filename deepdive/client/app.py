@@ -21,6 +21,8 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .. import __version__
+from ..agent import create_desktop_runtime
+from ..agent.verifier import requires_visual_verification
 from ..config import CONFIG, save_prefs
 from ..planner import coerce_bool, validate_actions
 from ..prompts import is_annotate_only
@@ -50,7 +52,7 @@ if sys.platform == "win32":  # experimental Windows backend (vision-only, no UIA
     )
 else:
     from .ax import collect_context, frontmost_app, frontmost_title, is_trusted, list_open_windows
-    from .capture import capture_jpeg, get_screen_origin, get_screen_size
+    from .capture import capture_jpeg, get_screen_origin, get_screen_size, visual_effect_observed
     from .executor import APP_ALIASES, MacExecutor
 from .hotkeys import GlobalHotkeys, MouseTakeoverMonitor, prepare_darwin_keyboard_context
 from .memory import MemoryStore
@@ -134,7 +136,43 @@ def is_filler_text(text: str) -> bool:
     return len(s) <= 4 and (s in FILLER_WORDS or len(s) <= 1)
 
 
-EARLY_ACTION_ZONES = ("owner", "disabled")
+def should_gate_before_capture(meta: dict[str, Any] | None) -> bool:
+    """Reject ambiguous overheard speech locally, before any screenshot or AX read.
+
+    Address attribution must not be delegated to a remote multimodal model when
+    the local audio pipeline already knows that the utterance is uncertain.
+    Explicit text input and recent, clearly addressed turns use ``force``.
+    """
+    return str((meta or {}).get("addressee_hint") or "") == "uncertain"
+
+
+def resolve_interaction_mode(
+    text: str,
+    configured: str,
+    *,
+    call_active: bool = False,
+    force_view: bool = False,
+) -> str:
+    """Resolve a task into chat / read-only vision / full control.
+
+    Chat is an explicit no-screen boundary. View permits screenshots and AX but
+    strips every control action. Control preserves the original planner route.
+    A pen/ring gesture can grant one read-only view task without changing the
+    persisted default.
+    """
+    if force_view:
+        return "annotate"
+    mode = str(configured or "chat").strip().lower()
+    if mode == "chat":
+        return "chat"
+    if call_active and not call_needs_vision(text):
+        return "chat"
+    if mode == "view":
+        return "annotate"
+    return "annotate" if is_annotate_only(text) else "control"
+
+
+EARLY_ACTION_ZONES = ("owner",)
 EARLY_CONTINUATION_PREFIXES = (
     "然后", "接着", "再", "顺便", "并", "输入", "计算", "按", "帮我", "把", "开始", "下一步", "算",
 )
@@ -530,6 +568,9 @@ class DeepDiveController:
             on_annotate=self._on_annotate,
             on_draw=self._on_draw,
         )
+        # Product-native agent runtime: model output can only call registered
+        # tools after the active profile and local permission policy allow it.
+        self.agent_runtime = create_desktop_runtime(self.executor)
 
         self.event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.task_q: queue.Queue[tuple[str, str, Any]] = queue.Queue()
@@ -543,6 +584,7 @@ class DeepDiveController:
         self._paused = threading.Event()
         self._task_gen = 0
         self._plan_token = 0
+        self._active_run_id = ""
         self._confirm_flag = threading.Event()
         self._reject_flag = threading.Event()
         self._pending_auth: PendingAuth | None = None
@@ -633,6 +675,10 @@ class DeepDiveController:
             self.bridge.settings_changed.connect(lambda d: self.event_q.put(("settings", dict(d))))
         if hasattr(self.bridge, "hub_action"):
             self.bridge.hub_action.connect(self._on_hub_action)
+        if hasattr(self.bridge, "memory_refresh_requested"):
+            self.bridge.memory_refresh_requested.connect(lambda: self.event_q.put(("memory_ui_refresh", None)))
+        if hasattr(self.bridge, "memory_delete_requested"):
+            self.bridge.memory_delete_requested.connect(lambda event_id: self.event_q.put(("memory_delete", int(event_id))))
         if hasattr(self.bridge, "toggle_pen_requested"):
             self.bridge.toggle_pen_requested.connect(lambda: self.event_q.put(("pen", None)))
         threading.Thread(target=self._startup_checks, name="dd-startup", daemon=True).start()
@@ -809,6 +855,51 @@ class DeepDiveController:
     def _on_draw(self, data: dict[str, Any]) -> None:
         self.bridge.show_drawing(data)
 
+    @staticmethod
+    def _agent_batch_tool(actions: list[dict[str, Any]]) -> str:
+        has_control = any(a.get("act") not in DISPLAY_ACTIONS for a in actions)
+        return "desktop.execute_batch" if has_control else "overlay.render"
+
+    def _terminate_agent_run(self, run_id: str, outcome: str, *, cancel: bool = True) -> None:
+        if not run_id:
+            return
+        try:
+            if cancel:
+                self.agent_runtime.cancel_run(run_id)
+            self.agent_runtime.finish_run(run_id, outcome, timeout_s=2.0)
+        except Exception:
+            pass
+        if self._active_run_id == run_id:
+            self._active_run_id = ""
+
+    def _agent_execute_batch(
+        self,
+        state: dict[str, Any],
+        actions: list[dict[str, Any]],
+        sw: int,
+        sh: int,
+        *,
+        confirmed: bool = False,
+    ) -> list[dict[str, Any]]:
+        run_id = str(state.get("agent_run_id") or "")
+        tool_name = self._agent_batch_tool(actions)
+        try:
+            result = self.agent_runtime.call(
+                run_id,
+                tool_name,
+                {"actions": actions, "w": sw, "h": sh},
+                confirmed=confirmed,
+            )
+            if isinstance(result.data, list) and result.data:
+                return list(result.data)
+            error = result.error or "execution failed"
+        except Exception as e:
+            error = f"{type(e).__name__}: {str(e)[:100]}"
+        return [
+            {"act": str(a.get("act") or "?"), "ok": False, "error": error[:140]}
+            for a in actions
+        ]
+
     def _telemetry_safe(self, event: dict[str, Any]) -> None:
         try:
             self.telemetry.record(event)
@@ -848,18 +939,78 @@ class DeepDiveController:
             day_keys.append((dt.tm_year, dt.tm_mon, dt.tm_mday))
             day_labels.append("今" if offset == 0 else str(dt.tm_mday))
         day_counts = {k: 0 for k in day_keys}
+        day_uploads = {k: 0.0 for k in day_keys}
+        day_latencies: dict[tuple[int, int, int], list[float]] = {k: [] for k in day_keys}
+        outcomes = {"completed": 0, "unverified": 0, "failed": 0, "cancelled": 0, "other": 0}
+        today_latencies: list[float] = []
+
+        def outcome_bucket(value: Any) -> str:
+            outcome = str(value or "")
+            if outcome == "completed":
+                return "completed"
+            if outcome == "completed_unverified":
+                return "unverified"
+            if outcome in ("cancelled", "rejected"):
+                return "cancelled"
+            if outcome in (
+                "action_failed", "verification_failed", "model_error", "capture_error",
+                "rejected_invalid", "stale_observation", "max_steps",
+            ):
+                return "failed"
+            return "other"
+
         for e in events:
-            if not isinstance(e, dict) or e.get("event") != "task":
+            if not isinstance(e, dict):
                 continue
             try:
-                dt = time.localtime(float(e.get("ts") or 0.0))
+                ts = float(e.get("ts") or 0.0)
+                dt = time.localtime(ts)
                 key = (dt.tm_year, dt.tm_mon, dt.tm_mday)
-                if key in day_counts:
-                    day_counts[key] += 1
+                if e.get("event") == "task":
+                    if key in day_counts:
+                        day_counts[key] += 1
+                        day_uploads[key] += float(e.get("upload_bytes") or 0.0)
+                    if ts >= today0:
+                        outcomes[outcome_bucket(e.get("outcome"))] += 1
+                elif e.get("event") == "step" and key in day_latencies:
+                    raw_ms = e.get("gateway_ms") if e.get("gateway_ms") is not None else e.get("plan_ms")
+                    if raw_ms is None:
+                        continue
+                    ms = float(raw_ms)
+                    if ms >= 0:
+                        day_latencies[key].append(ms)
+                        if ts >= today0:
+                            today_latencies.append(ms)
             except Exception:
                 continue
-        trend = [{"label": day_labels[i], "tasks": day_counts[day_keys[i]]} for i in range(7)]
-        return {"tasks": len(tasks), "requests": reqs, "upload_bytes": up_bytes, "trend": trend}
+
+        def pct(values: list[float], q: float) -> float:
+            if not values:
+                return 0.0
+            vals = sorted(values)
+            pos = (len(vals) - 1) * q
+            lo = int(pos)
+            hi = min(len(vals) - 1, lo + 1)
+            return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
+
+        trend = [
+            {
+                "label": day_labels[i],
+                "tasks": day_counts[day_keys[i]],
+                "upload_bytes": day_uploads[day_keys[i]],
+                "plan_ms": round(pct(day_latencies[day_keys[i]], 0.50), 1),
+            }
+            for i in range(7)
+        ]
+        return {
+            "tasks": len(tasks),
+            "requests": reqs,
+            "upload_bytes": up_bytes,
+            "trend": trend,
+            "outcomes": outcomes,
+            "plan_p50_ms": round(pct(today_latencies, 0.50), 1),
+            "plan_p95_ms": round(pct(today_latencies, 0.95), 1),
+        }
 
     def _emit_usage_stats(self) -> None:
         fn = getattr(self.bridge, "notify_usage_stats", None)
@@ -931,6 +1082,10 @@ class DeepDiveController:
                     self._handle_user_text("查看记忆", None, "text")
                 elif kind == "memory_reset":
                     self._handle_user_text("清除记忆", None, "text")
+                elif kind == "memory_ui_refresh":
+                    self._emit_memory_records()
+                elif kind == "memory_delete":
+                    self._delete_memory_event(int(payload))
                 elif kind == "voice_reply":
                     self._set_voice_reply(bool(payload))
                 elif kind == "settings":
@@ -1103,6 +1258,31 @@ class DeepDiveController:
         return None
 
     def _fire_early_open(self, target: str, partial_text: str, zone: str) -> None:
+        # Defense in depth: early first-step is a control-mode convenience for
+        # a calibrated owner, never allowed in chat/view/meeting/call contexts.
+        in_call_app = False
+        try:
+            in_call_app = bool(detect_call_app())
+        except Exception:
+            in_call_app = True
+        if (
+            str(getattr(CONFIG, "interaction_mode", "chat")) != "control"
+            or zone not in EARLY_ACTION_ZONES
+            or self.call_active
+            or in_call_app
+        ):
+            self._telemetry_safe(
+                {
+                    "event": "early_action",
+                    "phase": "blocked",
+                    "outcome": "blocked",
+                    "action": "open_app",
+                    "target": target,
+                    "zone": zone,
+                    "trigger": "stable_partial",
+                }
+            )
+            return
         prev = ""
         try:
             prev = str(frontmost_app().get("app") or "")
@@ -1170,8 +1350,23 @@ class DeepDiveController:
                 self.bridge.set_status(f"正在听：{text[-18:]}")
             return
         self.bridge.set_status(f"正在听：{text[-18:]}")
-        # Stable low-risk early first step: only a calibrated owner (or explicitly
-        # disabled voiceprint) saying a clear leading "打开 X" clause twice in a row.
+        # Stable low-risk early first step: only in explicit control mode, a
+        # calibrated owner in no meeting/call app, saying a clear leading
+        # "打开 X" clause twice in a row.
+        in_call_app = False
+        try:
+            in_call_app = bool(detect_call_app())
+        except Exception:
+            in_call_app = True
+        if (
+            str(getattr(CONFIG, "interaction_mode", "chat")) != "control"
+            or zone not in EARLY_ACTION_ZONES
+            or self.call_active
+            or in_call_app
+        ):
+            self._partial_prev_intent = None
+            self._partial_intent_count = 0
+            return
         intent = extract_quick_open_intent(text)
         if intent is None:
             self._partial_prev_intent = None
@@ -1221,7 +1416,11 @@ class DeepDiveController:
             or self._pending_auth is not None
         )
 
-    def _clear_pending_confirm(self, invalidate: bool = True) -> None:
+    def _clear_pending_confirm(self, invalidate: bool = True, run_outcome: str = "cancelled") -> None:
+        pstate = self._pending_confirm_state
+        run_id = str((pstate or {}).get("agent_run_id") or "")
+        if run_id:
+            self._terminate_agent_run(run_id, run_outcome)
         self.pending_sensitive = None
         self._pending_confirm_state = None
         self._pending_auth = None
@@ -1265,7 +1464,7 @@ class DeepDiveController:
                     "error": status[:60],
                 }
             )
-        self._clear_pending_confirm(invalidate=True)
+        self._clear_pending_confirm(invalidate=True, run_outcome="rejected")
         clear_confirm = getattr(self.bridge, "clear_confirm", None)
         if clear_confirm is None:
             self.bridge.clear_annotations()
@@ -1352,6 +1551,7 @@ class DeepDiveController:
             self._last_ai_said = ""
             self._last_mouse_pos = None
             self.bridge.clear_annotations()
+            self._emit_memory_records()
             self.bridge.set_status("已清除记忆与上下文")
             show_toast = getattr(self.bridge, "show_toast", None)
             if show_toast is not None:
@@ -1503,9 +1703,16 @@ class DeepDiveController:
                 self._confirm_flag.set()
                 self.bridge.set_status("正在复核确认…")
                 return
-            self.bridge.set_status("等待确认：请点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
+            if zone in ("disabled", "unavailable", "learning", "uncalibrated", "uncertain", "short"):
+                self.bridge.set_status("当前语音无法安全验证身份，请点击「确认执行」；Esc /「取消」拒绝")
+            else:
+                self.bridge.set_status("等待确认：请点击「确认执行」或说「确认」，Esc / 「取消」拒绝")
             return
         meta = self._build_addressee_meta(text, zone)
+        if self.pen_mode:
+            # Drawing/circling is an explicit, one-task request to look at the
+            # screen even when the persisted default is chat-only.
+            meta["force_view"] = True
         if early_opened:
             meta["early_opened"] = list(early_opened)
         # Voiceprint self-calibration is deferred until the planner verifies this
@@ -1856,7 +2063,12 @@ class DeepDiveController:
                 self.task_q.get_nowait()
         except queue.Empty:
             pass
-        self._clear_pending_confirm(invalidate=False)
+        if self._active_run_id:
+            try:
+                self.agent_runtime.cancel_run(self._active_run_id)
+            except Exception:
+                pass
+        self._clear_pending_confirm(invalidate=False, run_outcome="cancelled")
         self.bridge.clear_annotations()
         self.bridge.set_status("已停止")
         if reason:
@@ -1934,6 +2146,8 @@ class DeepDiveController:
                     try:
                         self._execute_confirmed()
                     except Exception as e:
+                        if self._active_run_id:
+                            self._terminate_agent_run(self._active_run_id, "error")
                         self._show_task_error(e)
                     finally:
                         self._finish_busy()
@@ -1953,6 +2167,8 @@ class DeepDiveController:
                 else:
                     self._run_task(text, meta or {})
             except Exception as e:
+                if self._active_run_id:
+                    self._terminate_agent_run(self._active_run_id, "error")
                 self._show_task_error(e)
             finally:
                 self._finish_busy()
@@ -2031,9 +2247,37 @@ class DeepDiveController:
                 window=str(state.get("last_title", "")),
                 summary=str(summary)[:300],
                 actions=actions_txt,
+                thumbnail=state.get("memory_thumbnail") if CONFIG.memory_thumbnails else None,
             )
         except Exception:
             pass
+
+    def _emit_memory_records(self) -> None:
+        notify = getattr(self.bridge, "notify_memory_records", None)
+        if notify is None:
+            return
+        try:
+            list_fn = getattr(self.memory, "list_events", None)
+            records = list(list_fn(limit=30)) if callable(list_fn) else []
+        except Exception:
+            records = []
+        try:
+            notify(records)
+        except Exception:
+            pass
+
+    def _delete_memory_event(self, event_id: int) -> bool:
+        delete_fn = getattr(self.memory, "delete_event", None)
+        if not callable(delete_fn):
+            return False
+        try:
+            deleted = bool(delete_fn(int(event_id)))
+        except Exception:
+            deleted = False
+        self.bridge.set_status("已删除这条记忆及缩略图" if deleted else "未找到这条记忆")
+        if deleted:
+            self._emit_memory_records()
+        return deleted
 
     def _finalize_task(self, state: dict[str, Any], gen: int, token: int) -> None:
         try:
@@ -2057,6 +2301,27 @@ class DeepDiveController:
                 }
             )
             self.bridge.set_status("任务未完成（步数上限）")
+        run_id = str(state.get("agent_run_id") or "")
+        if run_id:
+            outcome_text = str(state.get("outcome") or "unknown")
+            try:
+                if outcome_text == "cancelled":
+                    self.agent_runtime.cancel_run(run_id)
+                self.agent_runtime.finish_run(run_id, outcome_text)
+            except Exception:
+                pass
+            if self._active_run_id == run_id:
+                self._active_run_id = ""
+        if state.get("consume_pen_mode") and self.pen_mode:
+            self.pen_mode = False
+            setter = getattr(self.bridge, "set_pen_mode", None)
+            if setter is not None:
+                try:
+                    setter(False)
+                except Exception:
+                    pass
+        if state.get("redact_memory"):
+            state.pop("memory_thumbnail", None)
         self._record_memory(state, gen, token)
         self._telemetry_safe(
             {
@@ -2070,6 +2335,7 @@ class DeepDiveController:
                 "error": str(state.get("last_error") or "")[:80],
             }
         )
+        self._emit_memory_records()
         self._emit_usage_stats()
 
     def _execute_confirmed(self) -> None:
@@ -2113,7 +2379,7 @@ class DeepDiveController:
                     "wait_ms": round((time.monotonic() - auth.created) * 1000.0, 1),
                 }
             )
-            self._clear_pending_confirm(invalidate=True)
+            self._clear_pending_confirm(invalidate=True, run_outcome="rejected")
             self.bridge.clear_annotations()
             self.bridge.set_status("确认动作校验失败，已取消")
             return
@@ -2138,9 +2404,20 @@ class DeepDiveController:
                 pass
 
         sw, sh = get_screen_size()
+        # Fresh pre-action baseline: never compare against the planning frame
+        # from before confirmation, which may be seconds old and unrelated.
+        confirm_before_jpeg = b""
+        if requires_visual_verification(actions):
+            try:
+                _pre_b64, _pre_sw, _pre_sh, confirm_before_jpeg = capture_jpeg(
+                    before=self.bridge.hide_overlay,
+                    after=self.bridge.show_overlay,
+                )
+            except Exception:
+                confirm_before_jpeg = b""
         self.bridge.set_status("DeepDive 执行已确认操作…")
         t_exec = time.monotonic()
-        results = self.executor.execute_batch(actions, sw, sh)
+        results = self._agent_execute_batch(pstate, actions, sw, sh, confirmed=True)
         exec_ms = (time.monotonic() - t_exec) * 1000.0
         desc = ", ".join(f"{r['act']}:{'ok' if r['ok'] else r.get('error', 'failed')}" for r in results)
         pstate["hist"].append("确认执行: " + desc)
@@ -2181,6 +2458,44 @@ class DeepDiveController:
             self._finalize_task(pstate, auth.task_gen, auth.plan_token)
             return
         if pstate.get("was_done", True):
+            control_actions = [a for a in actions if a.get("act") not in DISPLAY_ACTIONS]
+            if control_actions and requires_visual_verification(actions):
+                # Confirmed actions follow the same completed/unverified contract
+                # as ordinary actions; authorization is not proof of effect.
+                end = time.monotonic() + 0.30
+                while time.monotonic() < end and not self._stop_requested.is_set():
+                    time.sleep(0.03)
+                try:
+                    _b64, _sw, _sh, post_jpeg = capture_jpeg(
+                        before=self.bridge.hide_overlay,
+                        after=self.bridge.show_overlay,
+                    )
+                    verdict = self.agent_runtime.delegate_verifier(
+                        str(pstate.get("agent_run_id") or ""),
+                        before_jpeg=confirm_before_jpeg,
+                        after_jpeg=post_jpeg,
+                        actions=actions,
+                    )
+                    observed = verdict.verified
+                except Exception:
+                    observed = False
+                if not observed:
+                    pstate["outcome"] = "completed_unverified"
+                    pstate["last_error"] = "confirmed action executed but effect was not observed"
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 420,
+                            "title": "已执行，但结果未验证",
+                            "text": "确认后的动作已执行，但没有观察到明确的界面变化。请检查目标应用。",
+                            "circle": False,
+                            "duration_ms": 10000,
+                        }
+                    )
+                    self.bridge.set_status("已执行 · 结果未验证")
+                    self._commit_history(pstate)
+                    self._finalize_task(pstate, auth.task_gen, auth.plan_token)
+                    return
             pstate["outcome"] = "completed"
             self._commit_history(pstate)
             self._finalize_task(pstate, auth.task_gen, auth.plan_token)
@@ -2204,6 +2519,10 @@ class DeepDiveController:
     def _run_task(self, text: str, meta: dict[str, Any] | None = None) -> None:
         meta = dict(meta or {})
         voice_emb = meta.pop("_emb", None)
+        if self._has_pending_confirm():
+            self._clear_pending_confirm(invalidate=False, run_outcome="cancelled")
+        elif self._active_run_id:
+            self._terminate_agent_run(self._active_run_id, "cancelled")
         self.pending_sensitive = None
         self._pending_confirm_state = None
         self._pending_auth = None
@@ -2216,10 +2535,22 @@ class DeepDiveController:
         token = self._plan_token
         if self.call_active:
             self._notify_call_transcript("user", text)
+        task_mode = resolve_interaction_mode(
+            text,
+            str(getattr(CONFIG, "interaction_mode", "chat")),
+            call_active=self.call_active,
+            force_view=bool(meta.get("force_view")),
+        )
+        profile_name = "view" if task_mode == "annotate" else task_mode
+        agent_run_id = self.agent_runtime.begin_run(profile_name, text)
+        self._active_run_id = agent_run_id
         state: dict[str, Any] = {
             "text": text,
             "meta": meta,
-            "mode": "annotate" if is_annotate_only(text) else "control",
+            "mode": task_mode,
+            "agent_run_id": agent_run_id,
+            "consume_pen_mode": bool(meta.get("force_view")),
+            "requires_call": bool(self.call_active),
             "hist": list(self.history[-5:]),
             "plan": [],
             "completed": [],
@@ -2246,7 +2577,28 @@ class DeepDiveController:
             "voiceprint_epoch": self._voiceprint_epoch,
         }
         try:
-            if self.call_active and not call_needs_vision(text):
+            if should_gate_before_capture(meta):
+                # Hard privacy boundary: no capture_jpeg / collect_context / model
+                # request has happened at this point in the task lifecycle.
+                state["outcome"] = "not_addressed_local"
+                state["last_summary"] = "未明确呼叫，已在本机忽略"
+                self.bridge.set_status("未明确叫我 · 已忽略（未看屏）")
+                self._telemetry_safe(
+                    {
+                        "event": "step",
+                        "task_id": gen,
+                        "plan_token": token,
+                        "step": 0,
+                        "outcome": "not_addressed_local",
+                        "frame_id": 0,
+                        "frame_bytes": 0,
+                        "upload_bytes": 0,
+                        "capture_ms": 0.0,
+                        "context_ms": 0.0,
+                    }
+                )
+                self._finalize_task(state, gen, token)
+            elif state.get("mode") == "chat":
                 self._run_call_chat(state, gen, token)
             else:
                 self._plan_loop(state, start_step=1)
@@ -2326,7 +2678,12 @@ class DeepDiveController:
         try:
             resp = self._request_chat_cancellable(payload, token, gen, timeout=35.0)
         except Exception as e:
-            if self._stop_requested.is_set() or gen != self._task_gen or token != self._plan_token or not self.call_active:
+            if (
+                self._stop_requested.is_set()
+                or gen != self._task_gen
+                or token != self._plan_token
+                or (state.get("requires_call") and not self.call_active)
+            ):
                 state["outcome"] = "cancelled"
                 self._finalize_task(state, gen, token)
                 return
@@ -2343,7 +2700,7 @@ class DeepDiveController:
             or self._stop_requested.is_set()
             or gen != self._task_gen
             or token != self._plan_token
-            or not self.call_active
+            or (state.get("requires_call") and not self.call_active)
         ):
             state["outcome"] = "cancelled"
             self._finalize_task(state, gen, token)
@@ -2366,7 +2723,19 @@ class DeepDiveController:
         )
         self.call_chat_history = self.call_chat_history[-16:]
         self._notify_call_transcript("assistant", reply)
-        self._speak(reply)
+        if self.call_active or CONFIG.voice_reply:
+            self._speak(reply)
+        if not self.call_active:
+            self.bridge.show_callout(
+                {
+                    "x": 500,
+                    "y": 350,
+                    "title": "DeepDive · 对话模式（未看屏）",
+                    "text": reply[:500],
+                    "circle": False,
+                    "duration_ms": 10000,
+                }
+            )
         self.bridge.set_status(self._call_idle_status())
         self._finalize_task(state, gen, token)
 
@@ -2517,6 +2886,13 @@ class DeepDiveController:
             step_metrics["capture_ms"] = round((time.monotonic() - t_cap) * 1000.0, 1)
             frame_bytes = len(jpeg_bytes) if jpeg_bytes is not None else len(frame_b64)
             self._frame_seq += 1
+            # Retained only in memory for local post-action comparison; never
+            # persisted with task memory and never included in an extra request.
+            state["last_frame_jpeg"] = jpeg_bytes
+            if bool(getattr(CONFIG, "memory_thumbnails", False)):
+                # Reuse the already captured frame; no additional screenshot is
+                # taken for memory. Sensitive/redacted tasks discard it below.
+                state["memory_thumbnail"] = jpeg_bytes
             step_metrics.update(
                 frame_id=self._frame_seq,
                 frame_bytes=int(frame_bytes),
@@ -2752,17 +3128,53 @@ class DeepDiveController:
                     ctx = dict(fresh_ctx)
                     ctx["mode"] = mode
 
-            # Authorization gate: model `sensitive` OR independent local risk assessment.
+            # Native agent authorization gate: model `sensitive` OR independent
+            # local risk reasons become an `ask` decision from the active profile.
             local_reasons = assess_risk(actions, ctx, text) if actions else []
             model_sensitive = coerce_bool(resp.get("sensitive", False), False)
-            if actions and (model_sensitive or local_reasons):
+            risk_reasons = list(local_reasons)
+            if model_sensitive and not risk_reasons:
+                risk_reasons = ["模型标记为高风险操作"]
+            if model_sensitive:
+                # Even a sensitive turn with no actions must not persist an image.
+                state["redact_memory"] = True
+                state.pop("memory_thumbnail", None)
+            batch_tool = self._agent_batch_tool(actions) if actions else ""
+            permission = (
+                self.agent_runtime.authorize(
+                    str(state.get("agent_run_id") or ""),
+                    batch_tool,
+                    reasons=risk_reasons,
+                    confirmed=False,
+                )
+                if actions
+                else None
+            )
+            if actions and permission is not None and permission.effect == "deny":
+                state["outcome"] = "permission_denied"
+                state["last_error"] = permission.reason[:120]
+                hist.append(f"步骤{step}: 本地权限拒绝 {batch_tool}")
+                self.bridge.show_callout(
+                    {
+                        "x": 500,
+                        "y": 380,
+                        "title": "当前模式不允许此操作",
+                        "text": permission.reason[:160],
+                        "circle": False,
+                        "duration_ms": 9000,
+                    }
+                )
+                self.bridge.set_status("当前模式不允许此操作")
+                emit_step("permission_denied", note=permission.reason[:80])
+                break
+            if actions and permission is not None and permission.effect == "ask":
                 if self._stop_requested.is_set() or gen != self._task_gen:
                     emit_step("cancelled")
                     break
                 if token != self._plan_token:
                     emit_step("superseded")
                     continue
-                reasons = local_reasons or ["模型标记为高风险操作"]
+                reasons = risk_reasons or [permission.reason]
                 auth = PendingAuth(actions, ctx, reasons, token, gen, self.confirm_ttl)
                 self.pending_sensitive = actions
                 self._pending_confirm_state = state
@@ -2801,13 +3213,24 @@ class DeepDiveController:
                 return
 
             speak = str(resp.get("speak") or "").strip()
-            if speak:
+            done_flag = coerce_bool(resp.get("done", True), True)
+            # A model writes its reply before the action has actually happened.
+            # Defer completion language until local post-action verification has
+            # finished, otherwise a failed click can still announce "已完成".
+            defer_speak = bool(speak and actions and has_control_action and done_flag)
+
+            def present_speak() -> None:
+                if not speak:
+                    return
                 if self.call_active:
                     self._notify_call_transcript("assistant", speak)
                 self.bridge.set_status(speak[:28])
                 self.bridge.show_toast(speak, 3500)
                 if CONFIG.voice_reply or self.call_active:
                     self._speak(speak)
+
+            if speak and not defer_speak:
+                present_speak()
 
             if actions:
                 if self._paused.is_set():
@@ -2829,8 +3252,19 @@ class DeepDiveController:
                     state["repeat_count"] = 1
                 if int(state.get("repeat_count", 0)) >= 3:
                     state["stuck_hint"] = "连续多次相同动作未完成，请立即换策略或结束。"
+                pre_action_jpeg = b""
+                if has_control_action and requires_visual_verification(actions) and not target_apps_from_actions(actions):
+                    try:
+                        _pre_b64, _pre_sw, _pre_sh, pre_action_jpeg = capture_jpeg(
+                            before=self.bridge.hide_overlay,
+                            after=self.bridge.show_overlay,
+                        )
+                    except Exception:
+                        pre_action_jpeg = b""
+                    step_metrics["pre_action_baseline"] = bool(pre_action_jpeg)
                 t_exec = time.monotonic()
-                results = self.executor.execute_batch(actions, sw, sh)
+                results = self._agent_execute_batch(state, actions, sw, sh)
+                step_metrics["agent_tool"] = batch_tool
                 step_metrics["execute_ms"] = round((time.monotonic() - t_exec) * 1000.0, 1)
                 step_metrics["action_count"] = len(actions)
                 step_metrics["actions"] = [str(a.get("act", "")) for a in actions]
@@ -2869,7 +3303,6 @@ class DeepDiveController:
                 # Steering arrived during execution: discard this revision's `done` and re-plan.
                 emit_step("superseded")
                 continue
-            done_flag = coerce_bool(resp.get("done", True), True)
             # Guard against no-progress loops: a model turn that returns neither
             # actions nor done is a clarification/stall, not something to retry
             # max_steps times (which used to burn ~10 identical uploads/requests).
@@ -2920,7 +3353,7 @@ class DeepDiveController:
                     }
                 )
             verify_targets = target_apps_from_actions(actions) if actions else []
-            need_settle = bool(actions) and (not done_flag or bool(verify_targets))
+            need_settle = bool(actions) and (not done_flag or bool(verify_targets) or has_control_action)
             if need_settle:
                 t_settle = time.monotonic()
                 settle_reason = "timeout"
@@ -3030,6 +3463,63 @@ class DeepDiveController:
                     self.bridge.set_status("操作未完成：目标应用未出现")
                     emit_step("verification_failed", note="target app did not appear")
                     break
+            if done_flag and has_control_action and not verify_targets and requires_visual_verification(actions):
+                # Generic clicks/typing previously went straight to `completed`
+                # even when executor.ok was true but the UI had not changed.
+                # Observe one fresh local frame and never upload this extra frame.
+                t_verify = time.monotonic()
+                try:
+                    _post_b64, _post_sw, _post_sh, post_jpeg = capture_jpeg(
+                        before=self.bridge.hide_overlay,
+                        after=self.bridge.show_overlay,
+                    )
+                    verdict = self.agent_runtime.delegate_verifier(
+                        str(state.get("agent_run_id") or ""),
+                        before_jpeg=pre_action_jpeg,
+                        after_jpeg=post_jpeg,
+                        actions=actions,
+                    )
+                    observed, mean_delta, changed_ratio = (
+                        verdict.verified,
+                        verdict.mean_delta,
+                        verdict.changed_ratio,
+                    )
+                    step_metrics["verification_method"] = "local_screen_diff_subagent"
+                    step_metrics["verification_reason"] = verdict.reason
+                    step_metrics["visual_mean_delta"] = round(mean_delta, 3)
+                    step_metrics["visual_changed_ratio"] = round(changed_ratio, 5)
+                    step_metrics["verified"] = bool(observed)
+                except Exception as e:
+                    observed = False
+                    step_metrics["verification_method"] = "local_screen_diff"
+                    step_metrics["verification_error"] = str(e)[:80]
+                    step_metrics["verified"] = False
+                step_metrics["verify_ms"] = round((time.monotonic() - t_verify) * 1000.0, 1)
+                if self._stop_requested.is_set() or gen != self._task_gen:
+                    emit_step("cancelled")
+                    break
+                if token != self._plan_token:
+                    emit_step("superseded")
+                    continue
+                if not observed:
+                    state["outcome"] = "completed_unverified"
+                    state["last_error"] = "action executed but no observable screen change"
+                    hist.append(f"步骤{step}: 动作已执行，但未观察到明确的界面变化")
+                    self.bridge.show_callout(
+                        {
+                            "x": 500,
+                            "y": 420,
+                            "title": "已执行，但结果未验证",
+                            "text": "没有观察到明确的界面变化。请检查目标应用，或让我重试；不会把这次操作标记为已验证完成。",
+                            "circle": False,
+                            "duration_ms": 10000,
+                        }
+                    )
+                    self.bridge.set_status("已执行 · 结果未验证")
+                    emit_step("completed_unverified", verified=False)
+                    break
+            if defer_speak:
+                present_speak()
             if done_flag:
                 state["outcome"] = "completed"
                 emit_step("completed")

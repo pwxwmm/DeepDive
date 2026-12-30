@@ -15,8 +15,8 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 
-from .. import __version__
-from ..config import CONFIG, apply_model_config, model_config_path, save_model_config
+from .. import __version__, keychain
+from ..config import CONFIG, apply_model_config, load_model_config, model_config_path, save_model_config
 from ..planner import ModelError, aclose_async_client, chat_completions_url, chat_reply_async, plan_step_async, reset_capability_cache
 from ..protocol import ChatRequest, ModelConfigUpdate, ModelListRequest, PlanRequest
 
@@ -66,13 +66,25 @@ def _model_config_payload() -> dict[str, Any]:
         has_file = model_config_path(CONFIG).is_file()
     except Exception:
         has_file = False
-    source = "model.json" if has_file else ("env" if CONFIG.api_base else "none")
+    stored = load_model_config()
+    credential_storage = str(stored.get("credential_storage") or "file")
+    if has_file and ("api_base" in stored or "model" in stored):
+        source = "model.json"
+    elif credential_storage == "keychain":
+        source = "keychain"
+    elif CONFIG.api_base:
+        source = "env"
+    else:
+        source = "none"
+    if credential_storage == "keychain" and not keychain.available():
+        credential_storage = "file"
     return {
         "api_base": CONFIG.api_base,
         "model": CONFIG.model,
         "api_key_configured": bool(key),
         "api_key_hint": hint,
         "source": source,
+        "credential_storage": credential_storage,
         "cache_path": str(model_config_path(CONFIG)),
     }
 

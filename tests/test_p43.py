@@ -269,7 +269,7 @@ def test_hub_header_has_visible_control_panel_button(monkeypatch):
     hub = DeepDiveHub(bridge)
     requested: list[int] = []
     bridge.model_config_requested.connect(lambda: requested.append(1))
-    assert hub.btn_control.text() == "控制面板"
+    assert hub.btn_control.text() == "设置"
     assert hub.btn_control.isVisibleTo(hub)
     hub.btn_control.click()
     assert requested == [1]

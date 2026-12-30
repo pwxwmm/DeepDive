@@ -23,6 +23,14 @@ def test_gateway_model_config_api_persists_and_redacts(monkeypatch, tmp_path):
     monkeypatch.setattr(CONFIG, "api_base", "https://old.example/v1")
     monkeypatch.setattr(CONFIG, "api_key", "sk-old-secret-9999")
     monkeypatch.setattr(CONFIG, "model", "old-model")
+    secrets: dict[str, str] = {}
+    monkeypatch.setattr(server_mod.keychain, "available", lambda: True)
+    monkeypatch.setattr(server_mod.keychain, "load_secret", lambda: secrets.get("api_key", ""))
+    monkeypatch.setattr(
+        server_mod.keychain,
+        "save_secret",
+        lambda value: secrets.__setitem__("api_key", value) or True,
+    )
     client = TestClient(server_mod.app)
 
     r = client.get("/api/model")
@@ -56,7 +64,10 @@ def test_gateway_model_config_api_persists_and_redacts(monkeypatch, tmp_path):
     assert cfg_file.is_file()
     assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
     stored = json.loads(cfg_file.read_text(encoding="utf-8"))
-    assert stored["api_key"] == "sk-new-secret-123456"
+    assert stored["api_key"] == ""
+    assert stored["credential_storage"] == "keychain"
+    assert secrets["api_key"] == "sk-new-secret-123456"
+    assert "sk-new-secret" not in cfg_file.read_text(encoding="utf-8")
     assert load_model_config(cfg_file)["model"] == "deepseek-v4.1-flash"
 
     # Leaving api_key empty keeps the existing key while updating endpoint/model.

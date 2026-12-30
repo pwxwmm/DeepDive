@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import keychain as _keychain
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -97,7 +99,8 @@ class Config:
     )
 
     # client behavior
-    start_awake: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_START_AWAKE", True))
+    # Privacy-safe first launch: microphone stays asleep until explicit opt-in.
+    start_awake: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_START_AWAKE", False))
     voice_reply: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_VOICE_REPLY", False))
     voiceprint_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_VOICEPRINT", True))
     jpeg_quality: int = field(default_factory=lambda: _env_int("DEEPDIVE_JPEG_QUALITY", 72, 20, 95))
@@ -109,6 +112,10 @@ class Config:
     show_status: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_STATUS", True))
     show_control_bar: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_SHOW_CONTROL_BAR", True))
     appearance: str = field(default_factory=lambda: (os.environ.get("DEEPDIVE_APPEARANCE", "auto") or "auto").strip().lower())
+    theme_name: str = field(default_factory=lambda: (os.environ.get("DEEPDIVE_THEME", "violet") or "violet").strip().lower())
+    interaction_mode: str = field(
+        default_factory=lambda: (os.environ.get("DEEPDIVE_INTERACTION_MODE", "chat") or "chat").strip().lower()
+    )
     light_theme: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_LIGHT_THEME", False))
     max_steps: int = field(default_factory=lambda: _env_int("DEEPDIVE_MAX_STEPS", 10, 1, 50))
     tts_voice: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_TTS_VOICE", ""))
@@ -118,6 +125,8 @@ class Config:
     metrics_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_METRICS", True))
     metrics_max_mb: float = field(default_factory=lambda: _env_float("DEEPDIVE_METRICS_MAX_MB", 5.0, 0.05, 200.0))
     memory_enabled: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_MEMORY_ENABLED", True))
+    # Optional local JPEG thumbnails; disabled until the user explicitly opts in.
+    memory_thumbnails: bool = field(default_factory=lambda: _env_bool("DEEPDIVE_MEMORY_THUMBNAILS", False))
     memory_days: float = field(default_factory=lambda: _env_float("DEEPDIVE_MEMORY_DAYS", 7.0, 0.1, 3650.0))
     confirm_ttl: float = field(default_factory=lambda: _env_float("DEEPDIVE_CONFIRM_TTL", 30.0, 1.5, 600.0))
     private_apps: str = field(default_factory=lambda: os.environ.get("DEEPDIVE_PRIVATE_APPS", ""))
@@ -151,13 +160,20 @@ PREF_SPECS: dict[str, tuple[str, str, float | None, float | None]] = {
     "image_max_width": ("DEEPDIVE_IMAGE_MAX_WIDTH", "int", 800, 2560),
     "jpeg_quality": ("DEEPDIVE_JPEG_QUALITY", "int", 20, 95),
     "memory_enabled": ("DEEPDIVE_MEMORY_ENABLED", "bool", None, None),
+    "memory_thumbnails": ("DEEPDIVE_MEMORY_THUMBNAILS", "bool", None, None),
+    "interaction_mode": ("DEEPDIVE_INTERACTION_MODE", "choice", None, None),
+    "theme_name": ("DEEPDIVE_THEME", "choice", None, None),
     "show_status": ("DEEPDIVE_SHOW_STATUS", "bool", None, None),
     "show_control_bar": ("DEEPDIVE_SHOW_CONTROL_BAR", "bool", None, None),
     "appearance": ("DEEPDIVE_APPEARANCE", "choice", None, None),
     "light_theme": ("DEEPDIVE_LIGHT_THEME", "bool", None, None),
 }
 
-PREF_CHOICES: dict[str, tuple[str, ...]] = {"appearance": ("auto", "light", "dark")}
+PREF_CHOICES: dict[str, tuple[str, ...]] = {
+    "appearance": ("auto", "light", "dark"),
+    "interaction_mode": ("chat", "view", "control"),
+    "theme_name": ("graphite", "violet", "sage", "ocean", "sand", "rose"),
+}
 
 
 def _parse_bool(value: object) -> bool:
@@ -282,20 +298,36 @@ def model_config_path(cfg: Config | None = None) -> Path:
 
 def load_model_config(path: Path | None = None) -> dict[str, str]:
     p = Path(path) if path is not None else model_config_path()
+    keychain_mode = path is None and _keychain.available()
+    raw: object = None
     try:
-        if not p.is_file():
-            return {}
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return {}
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        raw = None
+    if isinstance(raw, dict):
         out: dict[str, str] = {}
         for key in ("api_base", "api_key", "model"):
             if key in raw and raw[key] is not None:
                 val = str(raw[key])
                 out[key] = val.rstrip("/") if key == "api_base" else val
+        # The default production store uses Keychain. Explicit paths retain the
+        # legacy portable-file behavior for fixtures/import/export utilities.
+        if keychain_mode:
+            secret = _keychain.load_secret()
+            if secret:
+                out["api_key"] = secret
+            out["credential_storage"] = "keychain" if secret else "file"
+        else:
+            out["credential_storage"] = "file"
         return out
-    except Exception:
-        return {}
+    if keychain_mode:
+        # A saved Keychain credential remains usable even if model.json is
+        # missing, moved or corrupted (the non-secret file can be re-saved).
+        secret = _keychain.load_secret()
+        if secret:
+            return {"api_key": secret, "credential_storage": "keychain"}
+    return {}
 
 
 def apply_model_config(cfg: Config | None = None, path: Path | None = None) -> list[str]:
@@ -310,15 +342,25 @@ def apply_model_config(cfg: Config | None = None, path: Path | None = None) -> l
             val = val.rstrip("/")
         setattr(target, key, val)
         applied.append(key)
+    if path is None and data.get("api_key") and data.get("credential_storage") == "file":
+        # One-time migration from the former plaintext model.json format. If
+        # Keychain fails, save_model_config leaves the existing file untouched.
+        save_model_config(data)
     return applied
 
 
 def save_model_config(data: dict[str, str], path: Path | None = None) -> bool:
     p = Path(path) if path is not None else model_config_path()
+    api_key = str(data.get("api_key", "") or "")
+    use_keychain = path is None and _keychain.available()
+    if use_keychain and api_key and not _keychain.save_secret(api_key):
+        # Never silently downgrade a requested Keychain save to plaintext.
+        return False
     payload = {
         "api_base": str(data.get("api_base", "") or "").rstrip("/"),
-        "api_key": str(data.get("api_key", "") or ""),
+        "api_key": "" if use_keychain else api_key,
         "model": str(data.get("model", "") or ""),
+        "credential_storage": "keychain" if use_keychain else "file",
     }
     try:
         p.parent.mkdir(parents=True, exist_ok=True)

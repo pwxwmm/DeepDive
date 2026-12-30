@@ -230,8 +230,12 @@ class AdaptiveVoiceprintLock:
             return False
 
     def evaluate(self, audio_f32: np.ndarray, sample_rate: int = SAMPLE_RATE) -> tuple[bool, str, float | None, float, np.ndarray | None]:
-        if not self.enabled or self._extractor is None:
+        if not self.enabled:
             return True, "disabled", None, 0.0, None
+        if self._extractor is None:
+            # Listening and ordinary chat may continue, but sensitive voice
+            # confirmation must fail closed when the safety model is unavailable.
+            return True, "unavailable", None, 0.0, None
         if audio_f32.size < int(0.55 * sample_rate):
             return True, "short", None, 0.0, None
         emb, ms = self.compute_embedding(audio_f32, sample_rate)

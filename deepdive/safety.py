@@ -49,7 +49,15 @@ def _strip_negated(text: str) -> str:
 
 
 def is_trusted_confirm_zone(zone: str) -> bool:
-    return zone in ("owner", "text", "disabled")
+    """Whether a confirmation phrase comes from a demonstrably trusted source.
+
+    Typed confirmations and a calibrated owner voice are accepted.  Explicitly
+    disabling voiceprints disables an *optional convenience*, not the safety
+    boundary: high-risk actions then require the native confirmation button.
+    ``unavailable`` deliberately differs from ``disabled`` so a missing/broken
+    extractor can never silently turn into a fail-open authorization.
+    """
+    return zone in ("owner", "text")
 
 
 def is_strict_confirm(text: str, zone: str = "text") -> bool:

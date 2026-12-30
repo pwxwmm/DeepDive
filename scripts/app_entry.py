@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Entry point for DeepDive.app: ensure the local gateway, then run the client in-process.
+"""Entry point for DeepDive.app: ensure the local gateway, then run the client.
 
-Runs directly as the bundle executable's Python process (via `exec`), so macOS
-LaunchServices talks to a real NSApplication instead of a bash parent script.
+Development bundle: native launcher loads repo Python and this script.
+Frozen release: PyInstaller executes this module from a self-contained .app and
+spawns the same signed executable with ``--deepdive-gateway`` for the gateway
+child process, so the client still never receives the model API key.
 """
 from __future__ import annotations
 
@@ -13,7 +15,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+FROZEN = bool(getattr(sys, "frozen", False))
+ROOT = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[1]
 
 
 def _env_value(key: str, default: str = "") -> str:
@@ -45,6 +48,18 @@ def _healthy(url: str, timeout: float = 1.0) -> bool:
         return False
 
 
+def _gateway_command() -> list[str]:
+    if FROZEN:
+        return [sys.executable, "--deepdive-gateway"]
+    return [str(ROOT / "scripts" / "run_gateway.sh")]
+
+
+def _gateway_cwd() -> str:
+    if FROZEN:
+        return str(Path(sys.executable).resolve().parent)
+    return str(ROOT)
+
+
 def main() -> int:
     host = _env_value("DEEPDIVE_GATEWAY_HOST", "127.0.0.1") or "127.0.0.1"
     port = _env_value("DEEPDIVE_GATEWAY_PORT", "8151") or "8151"
@@ -62,9 +77,11 @@ def main() -> int:
             log = open(log_path, "ab")
         except Exception:
             log = subprocess.DEVNULL  # type: ignore[assignment]
+        # The gateway child starts before CLIENT_ONLY is set, so only it reads
+        # the saved model credential; the UI client never holds the API key.
         gw_proc = subprocess.Popen(
-            [str(ROOT / "scripts" / "run_gateway.sh")],
-            cwd=str(ROOT),
+            _gateway_command(),
+            cwd=_gateway_cwd(),
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -84,9 +101,10 @@ def main() -> int:
     os.environ["DEEPDIVE_CLIENT_ONLY"] = "1"
     if gw_proc is not None:
         os.environ["DEEPDIVE_GATEWAY_PID"] = str(gw_proc.pid)
-    root_str = str(ROOT)
-    if root_str not in sys.path:
-        sys.path.insert(0, root_str)
+    if not FROZEN:
+        root_str = str(ROOT)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
 
     from deepdive.client.app import main as client_main
 

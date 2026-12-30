@@ -259,6 +259,25 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
                     a.pop(f, None)
         if "shape" in a:
             a["shape"] = str(a["shape"] or "").strip().lower()
+        if "points" in a:
+            pts: list[dict[str, Any]] = []
+            if isinstance(a["points"], (list, tuple)):
+                for point in a["points"][:32]:
+                    if not isinstance(point, dict):
+                        pts.append({"x": point, "y": None})
+                        continue
+                    p = dict(point)
+                    for axis in ("x", "y"):
+                        try:
+                            if not isinstance(p.get(axis), bool):
+                                p[axis] = int(float(p.get(axis)))
+                        except Exception:
+                            pass
+                    pts.append({"x": p.get("x"), "y": p.get("y")})
+            else:
+                a["points"] = []
+            if pts:
+                a["points"] = pts
         if "keys" in a:
             if isinstance(a["keys"], str):
                 a["keys"] = [k.strip() for k in a["keys"].split("+") if k.strip()]
@@ -290,7 +309,10 @@ _BASE_KEY_TOKENS = set("abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`") | {
     "home", "end", "pageup", "page_up", "pagedown", "page_down", "left", "right", "up", "down",
     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
 }
-_SHAPES = {"line", "arrow", "circle", "rect", "text", "highlight"}
+_SHAPES = {
+    "line", "arrow", "double_arrow", "circle", "ellipse", "rect", "triangle", "diamond", "star",
+    "check", "cross", "badge", "spotlight", "polyline", "freehand", "text", "highlight",
+}
 _CLICK_ACTS = {"click", "double_click", "right_click"}
 
 
@@ -454,11 +476,19 @@ def validate_actions(actions: Any, mode: str | None = None) -> list[str]:
             shape = str(a.get("shape", "")).lower()
             if shape not in _SHAPES:
                 errors.append(f"{tag}: invalid shape")
-            if shape in ("line", "arrow", "circle", "rect", "highlight"):
+            if shape in ("line", "arrow", "double_arrow", "circle", "ellipse", "rect", "triangle", "diamond", "star", "spotlight", "highlight"):
                 if not (_is_int(a.get("x2")) and _is_int(a.get("y2"))):
                     errors.append(f"{tag}: x2,y2 required for {shape}")
                 elif not (0 <= a["x2"] <= 1000 and 0 <= a["y2"] <= 1000):
                     errors.append(f"{tag}: x2/y2 out of range")
+            if shape in ("polyline", "freehand"):
+                points = a.get("points")
+                if not isinstance(points, list) or not points:
+                    errors.append(f"{tag}: points required for {shape}")
+                elif len(points) > 31:  # x,y is the first point; max total = 32
+                    errors.append(f"{tag}: too many points (maximum total 32)")
+                elif any(not isinstance(p, dict) or not _coord_ok(p) for p in points):
+                    errors.append(f"{tag}: every point needs normalized integer x,y")
             if shape == "text" and not str(a.get("text") or a.get("label") or "").strip():
                 errors.append(f"{tag}: text draw requires text/label")
 

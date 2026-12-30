@@ -626,10 +626,10 @@ def test_invalid_batch_is_rejected_without_execution(monkeypatch):
 def test_strict_confirm_phrases_and_zones():
     assert is_strict_confirm("确认", "owner") is True
     assert is_strict_confirm("确认执行。", "text") is True
-    assert is_strict_confirm("确认", "disabled") is True
+    assert is_strict_confirm("确认", "disabled") is False
     for bad in ("确认取消", "可以吗", "好的不要发", "继续讲解", "好的", "可以", "继续", "确定", "确认不发送", "不确认", "取消"):
         assert is_strict_confirm(bad, "owner") is False, bad
-    for zone in ("uncertain", "learning", "short", "stranger", "uncalibrated"):
+    for zone in ("uncertain", "learning", "short", "stranger", "uncalibrated", "unavailable"):
         assert is_strict_confirm("确认", zone) is False
     assert is_reject_text("取消")
     assert is_reject_text("好的不要发")

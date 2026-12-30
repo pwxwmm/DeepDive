@@ -313,6 +313,10 @@ def _make_controller(monkeypatch, client, ink_hook=None):
 
     import deepdive.client.app as app_mod
 
+    # Historical controller tests exercise the full planner. Focused P45+ tests
+    # explicitly cover the privacy-safe chat default and the three-mode switch.
+    monkeypatch.setattr(app_mod.CONFIG, "interaction_mode", "control")
+
     class FakeAudio:
         def __init__(self, *a, **k):
             self.awake = True

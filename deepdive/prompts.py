@@ -57,6 +57,14 @@ DEEPDIVE_STEP_SCHEMA: dict[str, Any] = {
                     "y": {"type": "integer"},
                     "x2": {"type": "integer"},
                     "y2": {"type": "integer"},
+                    "points": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                            "required": ["x", "y"],
+                        },
+                    },
                     "text": {"type": "string"},
                     "title": {"type": "string"},
                     "label": {"type": "string"},
@@ -71,7 +79,14 @@ DEEPDIVE_STEP_SCHEMA: dict[str, Any] = {
                     "ms": {"type": "integer"},
                     "circle": {"type": "boolean"},
                     "duration_ms": {"type": "integer"},
-                    "shape": {"type": "string", "enum": ["line", "arrow", "circle", "rect", "text", "highlight"]},
+                    "shape": {
+                        "type": "string",
+                        "enum": [
+                            "line", "arrow", "double_arrow", "circle", "ellipse", "rect", "triangle",
+                            "diamond", "star", "check", "cross", "badge", "spotlight", "polyline",
+                            "freehand", "text", "highlight",
+                        ],
+                    },
                     "color": {"type": "string"},
                     "bg_color": {"type": "string"},
                     "fg_color": {"type": "string"},
@@ -107,7 +122,7 @@ _SYSTEM_BASE = (
     '  Use key_down/key_up or mouse_down/mouse_up around moves/waits in ONE batch for simultaneous holds; pair all downs; release_all ends holds. Gesture duration_ms 1..5000, total continuous hold <6s, each batch <16s including waits.\n'
     '  {"act":"annotate","x":500,"y":500,"label":"短标记"}\n'
     '  {"act":"callout","x":500,"y":500,"title":"卡片标题","text":"必填60~180字干货讲解，基于屏幕真实内容写清是什么/怎么用/核心特点，绝不能写空话！","circle":true,"duration_ms":14000,"bg_color":"#181920","fg_color":"#ffffff"}\n'
-    '  {"act":"draw","shape":"arrow|line|circle|rect|text|highlight","x":400,"y":300,"x2":600,"y2":420,"color":"#ff3b30","text":"可选文字","duration_ms":12000}\n'
+    '  {"act":"draw","shape":"arrow|double_arrow|line|circle|ellipse|rect|triangle|diamond|star|check|cross|badge|spotlight|polyline|freehand|text|highlight","x":400,"y":300,"x2":600,"y2":420,"color":"#ff3b30","text":"可选文字","duration_ms":12000} polyline/freehand uses points:[{x,y},...] (max 32).\n'
     "Rules:\n"
     "1. SWITCH TO EXISTING MACOS APPS WITH `focus_window` FIRST! Always inspect `WINDOWS` (format: `App | WindowTitle`) before guessing. If the user mentions an app that is already running, focus it instead of opening a fake website.\n"
     "2. LIVE USER STEERING HAS HIGHEST PRIORITY: if `LIVE_USER_STEERING` is present, immediately obey the correction and abandon the wrong path.\n"
@@ -132,7 +147,7 @@ DEEPDIVE_SYSTEM_CONTROL = (
     _SYSTEM_BASE + "\nMODE: LIVE CONTROL — act fast with 1-4 batched actions when addressed=true."
 )
 DEEPDIVE_SYSTEM_ANNOTATE = (
-    _SYSTEM_BASE + "\nMODE: ANNOTATE-ONLY — DO NOT click or type! Only use `annotate`, `callout` and `speak`/`explanation` when addressed=true."
+    _SYSTEM_BASE + "\nMODE: ANNOTATE-ONLY — DO NOT click or type! Only use `annotate`, `callout`, `draw` and `speak`/`explanation` when addressed=true."
 )
 
 EXPLAIN_SYSTEM_PROMPT = (

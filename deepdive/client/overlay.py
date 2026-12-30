@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -56,6 +57,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import CONFIG, save_prefs
 from . import autostart, brand, permissions
+from .themes import THEME_LABELS, THEME_ORDER, palette as named_palette
 
 
 def _enable_native_shadow(widget: QWidget) -> None:
@@ -135,18 +137,34 @@ def _is_light() -> bool:
     return theme_is_light()
 
 
+def _palette() -> Any:
+    return named_palette(str(getattr(CONFIG, "theme_name", "violet") or "violet"))
+
+
 def _surface(alpha: int = 236) -> QColor:
-    return QColor(250, 248, 255, int(alpha)) if _is_light() else QColor(30, 28, 42, int(alpha))
+    color = QColor(_palette().surface(_is_light()))
+    color.setAlpha(max(0, min(255, int(alpha))))
+    return color
 
 
 def _ink(alpha: int = 255) -> QColor:
-    return QColor(28, 26, 38, int(alpha)) if _is_light() else QColor(245, 243, 255, int(alpha))
+    color = QColor(_palette().ink(_is_light()))
+    color.setAlpha(max(0, min(255, int(alpha))))
+    return color
 
 
 def _border(alpha: int = 46) -> QColor:
-    if _is_light():
-        return QColor(40, 30, 70, min(255, int(alpha) + 20))
-    return QColor(255, 245, 255, int(alpha))
+    color = QColor(_palette().border(_is_light()))
+    color.setAlpha(max(0, min(255, int(alpha) + (20 if _is_light() else 0))))
+    return color
+
+
+def _accent(alpha: int = 255, *, hover: bool = False) -> QColor:
+    light = _is_light()
+    value = _palette().accent_hover(light) if hover else _palette().accent(light)
+    color = QColor(value)
+    color.setAlpha(max(0, min(255, int(alpha))))
+    return color
 
 
 def _target_screen_geometry() -> Any:
@@ -264,6 +282,10 @@ class OverlayBridge(QObject):
     theme_changed = Signal(bool)
     hub_action = Signal(str)
     usage_stats = Signal(dict)
+    memory_refresh_requested = Signal()
+    memory_delete_requested = Signal(int)
+    memory_records = Signal(list)
+    interaction_mode_changed = Signal(str)
     call_state_changed = Signal(dict)
     call_transcript = Signal(dict)
     quit_requested = Signal()
@@ -373,6 +395,15 @@ class OverlayBridge(QObject):
 
     def notify_usage_stats(self, stats: dict[str, Any]) -> None:
         self._emit("usage_stats", dict(stats or {}))
+
+    def notify_memory_records(self, records: list[dict[str, Any]]) -> None:
+        self._emit("memory_records", list(records or []))
+
+    def request_memory_refresh(self) -> None:
+        self._emit("memory_refresh_requested")
+
+    def request_memory_delete(self, event_id: int) -> None:
+        self._emit("memory_delete_requested", int(event_id))
 
     def notify_call_state(self, state: dict[str, Any]) -> None:
         self._emit("call_state_changed", dict(state or {}))
@@ -821,28 +852,94 @@ class OverlayWindow(QWidget):
         pen = QPen(color, 4.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
+        rect = QRectF(min(x, ex), min(y, ey), max(2.0, abs(ex - x)), max(2.0, abs(ey - y)))
 
-        if shape in ("line", "arrow"):
+        def arrow_head(sx: float, sy: float, tx: float, ty: float) -> None:
+            if abs(tx - sx) + abs(ty - sy) < 0.5:
+                return
+            ang = math.atan2(ty - sy, tx - sx)
+            size = 12.0
+            p1 = QPointF(tx - size * math.cos(ang - 0.45), ty - size * math.sin(ang - 0.45))
+            p2 = QPointF(tx - size * math.cos(ang + 0.45), ty - size * math.sin(ang + 0.45))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(color))
+            painter.drawPolygon(QPolygonF([QPointF(tx, ty), p1, p2]))
+
+        if shape in ("line", "arrow", "double_arrow"):
             painter.drawLine(QPointF(x, y), QPointF(ex, ey))
-            if shape == "arrow":
-                ang = math.atan2(ey - y, ex - x)
-                size = 12.0
-                p1 = QPointF(ex - size * math.cos(ang - 0.45), ey - size * math.sin(ang - 0.45))
-                p2 = QPointF(ex - size * math.cos(ang + 0.45), ey - size * math.sin(ang + 0.45))
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(color))
-                painter.drawPolygon(QPolygonF([QPointF(ex, ey), p1, p2]))
-        elif shape == "circle":
-            if has_end:
-                rect = QRectF(min(x, ex), min(y, ey), abs(ex - x), abs(ey - y))
-            else:
-                rect = QRectF(x - 44.0, y - 44.0, 88.0, 88.0)
-            painter.drawEllipse(rect)
+            if shape in ("arrow", "double_arrow"):
+                arrow_head(x, y, ex, ey)
+            if shape == "double_arrow":
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawLine(QPointF(x, y), QPointF(ex, ey))
+                arrow_head(ex, ey, x, y)
+        elif shape in ("circle", "ellipse"):
+            painter.drawEllipse(rect if has_end else QRectF(x - 44.0, y - 44.0, 88.0, 88.0))
         elif shape == "rect":
-            rect = QRectF(min(x, ex), min(y, ey), max(24.0, abs(ex - x)), max(24.0, abs(ey - y)))
             painter.drawRoundedRect(rect, 8.0, 8.0)
+        elif shape == "triangle":
+            painter.drawPolygon(QPolygonF([
+                QPointF(rect.center().x(), rect.top()), QPointF(rect.right(), rect.bottom()), QPointF(rect.left(), rect.bottom()),
+            ]))
+        elif shape == "diamond":
+            painter.drawPolygon(QPolygonF([
+                QPointF(rect.center().x(), rect.top()), QPointF(rect.right(), rect.center().y()),
+                QPointF(rect.center().x(), rect.bottom()), QPointF(rect.left(), rect.center().y()),
+            ]))
+        elif shape == "star":
+            points: list[QPointF] = []
+            outer = max(8.0, min(rect.width(), rect.height()) / 2.0)
+            inner = outer * 0.45
+            center = rect.center()
+            for i in range(10):
+                radius = outer if i % 2 == 0 else inner
+                angle = -math.pi / 2.0 + i * math.pi / 5.0
+                points.append(QPointF(center.x() + radius * math.cos(angle), center.y() + radius * math.sin(angle)))
+            painter.drawPolygon(QPolygonF(points))
+        elif shape == "check":
+            path = QPainterPath(QPointF(rect.left(), rect.center().y()))
+            path.lineTo(rect.left() + rect.width() * 0.38, rect.bottom())
+            path.lineTo(rect.right(), rect.top())
+            painter.drawPath(path)
+        elif shape == "cross":
+            painter.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.right(), rect.bottom()))
+            painter.drawLine(QPointF(rect.right(), rect.top()), QPointF(rect.left(), rect.bottom()))
+        elif shape == "badge":
+            radius = max(16.0, min(30.0, max(rect.width(), rect.height()) / 2.0))
+            center = QPointF(x, y) if not has_end else rect.center()
+            label = str(d.get("text") or d.get("label") or "1")[:4]
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(color))
+            painter.drawEllipse(center, radius, radius)
+            painter.setPen(QColor(255, 255, 255))
+            painter.setFont(_ui_font(max(10, int(radius * 0.75)), QFont.Weight.Bold))
+            painter.drawText(QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2), Qt.AlignCenter, label)
+        elif shape == "spotlight":
+            shade = QColor(12, 14, 20, 92)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(shade))
+            painter.drawRect(QRectF(0, 0, w, max(0.0, rect.top())))
+            painter.drawRect(QRectF(0, rect.bottom(), w, max(0.0, h - rect.bottom())))
+            painter.drawRect(QRectF(0, rect.top(), max(0.0, rect.left()), rect.height()))
+            painter.drawRect(QRectF(rect.right(), rect.top(), max(0.0, w - rect.right()), rect.height()))
+            painter.setPen(QPen(color, 3.0))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect, 8.0, 8.0)
+        elif shape in ("polyline", "freehand"):
+            raw_points = d.get("points") or []
+            pts = [QPointF(x, y)]
+            for point in raw_points[:31]:
+                try:
+                    pts.append(QPointF(float(point.get("x")) / 1000.0 * w, float(point.get("y")) / 1000.0 * h))
+                except Exception:
+                    continue
+            if len(pts) >= 2:
+                path = QPainterPath(pts[0])
+                for point in pts[1:]:
+                    path.lineTo(point)
+                painter.drawPath(path)
         elif shape == "highlight":
-            rect = QRectF(min(x, ex), min(y, ey), max(24.0, abs(ex - x)), max(18.0, abs(ey - y)))
             hi = QColor(color.red(), color.green(), color.blue(), 70)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(hi))
@@ -856,12 +953,12 @@ class OverlayWindow(QWidget):
                 fm = QFontMetrics(font)
                 tw = fm.horizontalAdvance(label) + 20
                 th = fm.height() + 12
-                rect = QRectF(x, y, tw, th)
+                text_rect = QRectF(x, y, tw, th)
                 painter.setPen(QPen(color, 1.6))
                 painter.setBrush(QBrush(_surface(235)))
-                painter.drawRoundedRect(rect, 9.0, 9.0)
+                painter.drawRoundedRect(text_rect, 9.0, 9.0)
                 painter.setPen(_ink(255))
-                painter.drawText(rect, Qt.AlignCenter, label)
+                painter.drawText(text_rect, Qt.AlignCenter, label)
 
     def _paint_annotation(self, painter: QPainter, a: dict[str, Any]) -> None:
         w, h = self.width(), self.height()
@@ -1696,6 +1793,22 @@ class ControlCenterWindow(QWidget):
         self.appearance_btn.setCursor(Qt.PointingHandCursor)
         self.appearance_btn.setFocusPolicy(Qt.NoFocus)
         self.appearance_btn.clicked.connect(self._cycle_appearance)
+        self.theme_combo = QComboBox()
+        self.theme_combo.setObjectName("cpCombo")
+        self.theme_combo.setFixedSize(144, 30)
+        for key in THEME_ORDER:
+            self.theme_combo.addItem(THEME_LABELS[key], key)
+        self.theme_combo.setToolTip("选择 DeepDive 的语义配色；亮/暗外观由“外观”单独控制")
+        self.theme_combo.activated.connect(self._on_theme_selected)
+        self.interaction_mode_combo = QComboBox()
+        self.interaction_mode_combo.setObjectName("cpCombo")
+        self.interaction_mode_combo.setFixedSize(144, 30)
+        for key, label in (("chat", "对话 · 不看屏"), ("view", "看屏 · 不操作"), ("control", "操作 · 看屏并执行")):
+            self.interaction_mode_combo.addItem(label, key)
+        self.interaction_mode_combo.setToolTip("限制 DeepDive 的能力边界；对话模式不会截屏或读取 AX")
+        self.interaction_mode_combo.activated.connect(self._on_interaction_mode_selected)
+        self.memory_thumbnails = _ToggleSwitch()
+        self.memory_thumbnails.setToolTip("在本地记忆中保存已发送帧的小尺寸缩略图；敏感任务永不保存")
         self.cursor_speed = QDoubleSpinBox()
         self.cursor_speed.setRange(0.25, 4.0)
         self.cursor_speed.setSingleStep(0.25)
@@ -1725,7 +1838,10 @@ class ControlCenterWindow(QWidget):
         rows = (
             ("语音朗读回复", self.voice),
             ("外观", self.appearance_btn),
+            ("主题配色", self.theme_combo),
+            ("交互模式", self.interaction_mode_combo),
             ("情景记忆", self.memory),
+            ("记忆截图缩略图", self.memory_thumbnails),
             ("登录时自动启动", self.autostart),
             ("鼠标速度", self.cursor_speed),
             ("点击前光标滑行", self.click_animate),
@@ -1741,8 +1857,13 @@ class ControlCenterWindow(QWidget):
             cl.addWidget(self._row(label, widget, 40))
             if i < len(rows) - 1:
                 cl.addWidget(self._cp_sep())
-        pl.addWidget(card)
-        pl.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setObjectName("cpScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(card)
+        pl.addWidget(scroll, 1)
         self.stack.addWidget(page)
 
     def _build_about_page(self) -> None:
@@ -1797,7 +1918,7 @@ class ControlCenterWindow(QWidget):
             b.theme_changed.connect(self._on_theme)
         if hasattr(b, "voice_reply_changed"):
             b.voice_reply_changed.connect(self._sync_voice_reply)
-        for w in (self.voice, self.memory, self.autostart, self.click_animate, self.stream_enabled, self.show_status, self.show_control_bar):
+        for w in (self.voice, self.memory, self.memory_thumbnails, self.autostart, self.click_animate, self.stream_enabled, self.show_status, self.show_control_bar):
             w.toggled.connect(self._on_settings_changed)
         for w in (self.cursor_speed, self.click_hover, self.stream_interval, self.image_width, self.jpeg_quality):
             w.valueChanged.connect(self._on_settings_changed)
@@ -2070,6 +2191,15 @@ class ControlCenterWindow(QWidget):
         # arrow url differs by theme
         arrow = (brand.ASSETS_DIR / ("chevron-down-light.png" if _is_light() else "chevron-down-dark.png")).as_posix()
         self.setStyleSheet(self.styleSheet().replace("__ARROW__", arrow))
+        accent = _accent()
+        contrast = "#1d1d1f" if accent.lightness() > 165 else "#ffffff"
+        self.setStyleSheet(
+            self.styleSheet()
+            + " QScrollArea#cpScroll { background: transparent; border: none; }"
+            + f" QPushButton#cpPrimary {{ background: {accent.name()}; color: {contrast}; }}"
+            + f" QPushButton#cpPrimary:hover, QPushButton#cpPrimary:pressed {{ background: {_accent(hover=True).name()}; color: {contrast}; }}"
+            + f" QComboBox#cpCombo:focus, QLineEdit#cpEdit:focus {{ border-color: {accent.name()}; }}"
+        )
 
     # -- model config ------------------------------------------------------
     def _headers(self) -> dict[str, str]:
@@ -2224,6 +2354,11 @@ class ControlCenterWindow(QWidget):
             self.image_width.setValue(int(CONFIG.image_max_width))
             self.jpeg_quality.setValue(int(CONFIG.jpeg_quality))
             self.memory.setChecked(bool(CONFIG.memory_enabled))
+            self.memory_thumbnails.setChecked(bool(getattr(CONFIG, "memory_thumbnails", False)))
+            theme_index = self.theme_combo.findData(str(getattr(CONFIG, "theme_name", "graphite")))
+            self.theme_combo.setCurrentIndex(max(0, theme_index))
+            mode_index = self.interaction_mode_combo.findData(str(getattr(CONFIG, "interaction_mode", "chat")))
+            self.interaction_mode_combo.setCurrentIndex(max(0, mode_index))
             self.show_status.setChecked(bool(CONFIG.show_status))
             self.show_control_bar.setChecked(bool(CONFIG.show_control_bar))
             try:
@@ -2245,6 +2380,7 @@ class ControlCenterWindow(QWidget):
             "image_max_width": int(self.image_width.value()),
             "jpeg_quality": int(self.jpeg_quality.value()),
             "memory_enabled": bool(self.memory.isChecked()),
+            "memory_thumbnails": bool(self.memory_thumbnails.isChecked()),
             "show_status": bool(self.show_status.isChecked()),
             "show_control_bar": bool(self.show_control_bar.isChecked()),
         }
@@ -2278,6 +2414,29 @@ class ControlCenterWindow(QWidget):
             self.voice.setChecked(bool(enabled))
         finally:
             self._loading = False
+
+    def _on_theme_selected(self, index: int) -> None:
+        key = str(self.theme_combo.itemData(int(index)) or "graphite")
+        if key not in THEME_ORDER:
+            return
+        CONFIG.theme_name = key
+        save_prefs({"theme_name": key}, CONFIG.data_dir / "prefs.json")
+        self.bridge.theme_changed.emit(_is_light())
+
+    def _on_interaction_mode_selected(self, index: int) -> None:
+        mode = str(self.interaction_mode_combo.itemData(int(index)) or "chat")
+        if mode not in ("chat", "view", "control"):
+            return
+        CONFIG.interaction_mode = mode
+        save_prefs({"interaction_mode": mode}, CONFIG.data_dir / "prefs.json")
+        changes = {"interaction_mode": mode}
+        self.bridge.notify_settings_changed(changes)
+        labels = {
+            "chat": "对话模式：不看屏、不读取 AX、不操作",
+            "view": "看屏模式：可以讲解，但不会执行桌面动作",
+            "control": "操作模式：明确指令可看屏并执行",
+        }
+        self.bridge.show_toast(labels[mode] + "（从下一个任务生效）", 3200)
 
     def _refresh_appearance_text(self) -> None:
         mode = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
@@ -2676,22 +2835,27 @@ class SettingsWindow(QWidget):
 
 
 class _TrendWidget(QWidget):
-    """Tiny 7-day bar sparkline for Hub overview."""
+    """Compact task/upload bars, latency line, or outcome-distribution chart."""
 
     def __init__(self) -> None:
         super().__init__()
         self._values = [0] * 7
         self._labels = ["", "", "", "", "", "", "今"]
-        self.setFixedSize(122, 40)
+        self._kind = "tasks"
+        self.setFixedSize(136, 44)
+        self.setAccessibleName("近七日任务趋势")
 
-    def set_data(self, trend: Any) -> None:
+    def set_data(self, trend: Any, value_key: str = "tasks", kind: str = "bars") -> None:
         vals: list[float] = []
         labels: list[str] = []
         if isinstance(trend, list):
             for item in trend[-7:]:
                 if isinstance(item, dict):
                     try:
-                        vals.append(float(item.get("tasks") or 0))
+                        value = float(item.get(value_key) or 0)
+                        if value_key == "upload_bytes":
+                            value /= 1048576.0
+                        vals.append(max(0.0, value))
                     except Exception:
                         vals.append(0.0)
                     labels.append(str(item.get("label") or ""))
@@ -2700,6 +2864,19 @@ class _TrendWidget(QWidget):
             labels.insert(0, "")
         self._values = vals[-7:]
         self._labels = labels[-7:]
+        self._kind = str(kind or "bars")
+        suffix = {"tasks": "个任务", "upload_bytes": "MB", "plan_ms": "毫秒"}.get(value_key, "")
+        self.setToolTip(f"最近 7 天{value_key}：{self._values[-1]:.1f} {suffix}".strip())
+        self.update()
+
+    def set_outcomes(self, outcomes: Any) -> None:
+        data = dict(outcomes or {})
+        self._labels = ["完", "未", "败", "停", "其"]
+        keys = ["completed", "unverified", "failed", "cancelled", "other"]
+        self._values = [max(0.0, float(data.get(key) or 0)) for key in keys]
+        self._kind = "outcomes"
+        self.setToolTip("今日结果：完成 / 未验证 / 失败 / 取消 / 其他")
+        self.setAccessibleName("今日任务结果分布")
         self.update()
 
     def paintEvent(self, event: Any) -> None:
@@ -2711,26 +2888,51 @@ class _TrendWidget(QWidget):
             maxv = max(self._values) if self._values else 0.0
             plot_top = 2.0
             plot_bottom = h - 12.0
-            slot = w / 7.0
-            bw = max(4.0, slot - 4.0)
-            track = QColor(30, 20, 52, 14) if light else QColor(255, 255, 255, 18)
-            accent = QColor(124, 92, 255) if light else QColor(166, 144, 255)
-            soft = QColor(124, 92, 255, 92) if light else QColor(166, 144, 255, 110)
-            label_col = QColor(138, 144, 164) if light else QColor(138, 144, 160)
-            for i in range(7):
-                x = i * slot + (slot - bw) / 2.0
+            n = max(1, len(self._values))
+            slot = w / float(n)
+            accent = _accent()
+            soft = _accent(100)
+            label_col = QColor(110, 110, 115) if light else QColor(152, 152, 157)
+            if self._kind == "latency":
+                points: list[QPointF] = []
+                for i, value in enumerate(self._values):
+                    x = i * slot + slot / 2.0
+                    ratio = (value / maxv) if maxv > 0 else 0.0
+                    y = plot_bottom - ratio * (plot_bottom - plot_top)
+                    points.append(QPointF(x, y))
+                path = QPainterPath(points[0])
+                for point in points[1:]:
+                    path.lineTo(point)
+                p.setPen(QPen(accent, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
                 p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(track))
-                p.drawRoundedRect(QRectF(x, plot_top, bw, plot_bottom - plot_top), bw / 2.0, bw / 2.0)
-                v = self._values[i] if i < len(self._values) else 0.0
-                if v > 0 and maxv > 0:
-                    bh = max(3.0, (v / maxv) * (plot_bottom - plot_top))
-                    p.setBrush(QBrush(accent if i == 6 else soft))
-                    p.drawRoundedRect(QRectF(x, plot_bottom - bh, bw, bh), bw / 2.0, bw / 2.0)
-                lab = self._labels[i] if i < len(self._labels) else ""
+                p.setBrush(QBrush(accent))
+                for i, point in enumerate(points):
+                    radius = 2.6 if i == len(points) - 1 else 1.8
+                    p.drawEllipse(point, radius, radius)
+            else:
+                bw = max(4.0, min(12.0, slot - 4.0))
+                track = QColor(30, 20, 52, 14) if light else QColor(255, 255, 255, 18)
+                for i in range(n):
+                    x = i * slot + (slot - bw) / 2.0
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QBrush(track))
+                    p.drawRoundedRect(QRectF(x, plot_top, bw, plot_bottom - plot_top), bw / 2.0, bw / 2.0)
+                    value = self._values[i]
+                    if value > 0 and maxv > 0:
+                        bh = max(3.0, (value / maxv) * (plot_bottom - plot_top))
+                        color = accent if i == n - 1 or self._kind == "outcomes" else soft
+                        if self._kind == "outcomes" and i == 1:
+                            color = QColor(255, 159, 10)
+                        elif self._kind == "outcomes" and i == 2:
+                            color = QColor(255, 69, 58)
+                        p.setBrush(QBrush(color))
+                        p.drawRoundedRect(QRectF(x, plot_bottom - bh, bw, bh), bw / 2.0, bw / 2.0)
+            for i, lab in enumerate(self._labels):
                 if lab:
                     p.setFont(_ui_font(8, QFont.Weight.Medium))
-                    p.setPen(accent if i == 6 else label_col)
+                    p.setPen(accent if i == n - 1 and self._kind != "outcomes" else label_col)
                     p.drawText(QRectF(i * slot, plot_bottom + 1.0, slot, 10.0), Qt.AlignHCenter | Qt.AlignVCenter, lab)
         finally:
             p.end()
@@ -2774,7 +2976,7 @@ class _WaveWidget(QWidget):
             if st == "sleeping":
                 color = QColor(140, 140, 150)
             if light and st not in ("error", "speech"):
-                color = QColor(124, 92, 255) if st in ("listening", "thinking", "executing", "steering") else color
+                color = _accent() if st in ("listening", "thinking", "executing", "steering") else color
             t = time.monotonic()
             n = 28
             gap = max(2.2, w / (n * 2.5))
@@ -3324,9 +3526,10 @@ class DeepDiveHub(QWidget):
         self._busy = False
         self._paused = False
         self._pen = False
-        self._awake = bool(getattr(CONFIG, "start_awake", True))
-        self._status_text = "DeepDive 聆听中"
+        self._awake = bool(getattr(CONFIG, "start_awake", False))
+        self._status_text = "DeepDive 聆听中" if self._awake else "DeepDive 已休眠 (⌥S 唤醒)"
         self._call_active = False
+        self._latest_stats: dict[str, Any] = {}
         self._mini_stat_values: dict[str, QLabel] = {}
         self._anim_in: list[Any] = []
         self._anim_out: Any = None
@@ -3389,12 +3592,12 @@ class DeepDiveHub(QWidget):
         tv.addWidget(subtitle)
         head.addLayout(tv)
         head.addStretch(1)
-        self.btn_control = QPushButton("控制面板")
+        self.btn_control = QPushButton("设置")
         self.btn_control.setObjectName("hubPanelBtn")
         self.btn_control.setFixedHeight(24)
         self.btn_control.setCursor(Qt.PointingHandCursor)
         self.btn_control.setFocusPolicy(Qt.NoFocus)
-        self.btn_control.setToolTip("打开 DeepDive 控制面板")
+        self.btn_control.setToolTip("打开 DeepDive 设置 (⌘,)")
         head.addWidget(self.btn_control, 0, Qt.AlignVCenter)
         self.status_label = QLabel("● 聆听")
         self.status_label.setObjectName("status")
@@ -3443,6 +3646,14 @@ class DeepDiveHub(QWidget):
             quick.addWidget(b, 1)
         pa.addLayout(quick)
 
+        self.mode_combo = QComboBox()
+        self.mode_combo.setObjectName("hubMode")
+        self.mode_combo.setFixedHeight(30)
+        for key, label in (("chat", "对话 · 不看屏"), ("view", "看屏 · 不操作"), ("control", "操作 · 看屏并执行")):
+            self.mode_combo.addItem(label, key)
+        self.mode_combo.setToolTip("明确设置当前能力边界；从下一个任务生效")
+        pa.addWidget(self.mode_combo)
+
         self.btn_call = QPushButton("语音通话 · 和 DeepDive 对话")
         self.btn_call.setObjectName("callBtn")
         self.btn_call.setFixedHeight(34)
@@ -3476,11 +3687,16 @@ class DeepDiveHub(QWidget):
         ihead.setSpacing(4)
         ititle = QLabel("今日概览")
         ititle.setObjectName("insightTitle")
-        ihint = QLabel("近 7 天任务趋势")
-        ihint.setObjectName("insightHint")
+        self.chart_combo = QComboBox()
+        self.chart_combo.setObjectName("chartCombo")
+        self.chart_combo.setFixedSize(78, 24)
+        for key, label in (("tasks", "任务"), ("outcomes", "结果"), ("plan_ms", "延迟"), ("upload_bytes", "流量")):
+            self.chart_combo.addItem(label, key)
+        self.chart_combo.setToolTip("切换任务趋势、结果分布、规划 p50 延迟与上传流量图")
+        self.chart_combo.setAccessibleName("概览图表类型")
         ihead.addWidget(ititle)
         ihead.addStretch(1)
-        ihead.addWidget(ihint)
+        ihead.addWidget(self.chart_combo)
         il.addLayout(ihead)
         imid = QHBoxLayout()
         imid.setSpacing(8)
@@ -3551,10 +3767,23 @@ class DeepDiveHub(QWidget):
             self._stat_values[key] = vv
             stats_row.addWidget(card, 1)
         pm.addLayout(stats_row)
-        mem_note = QLabel("本地情景记忆（SQLite），默认保留最近 7 天，不含截图与音频。")
-        mem_note.setObjectName("note")
-        mem_note.setWordWrap(True)
-        pm.addWidget(mem_note)
+        self.mem_note = QLabel("")
+        self.mem_note.setObjectName("note")
+        self.mem_note.setWordWrap(True)
+        pm.addWidget(self.mem_note)
+        self.memory_scroll = QScrollArea()
+        self.memory_scroll.setObjectName("memoryScroll")
+        self.memory_scroll.setWidgetResizable(True)
+        self.memory_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.memory_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.memory_scroll.setFixedHeight(154)
+        self.memory_list_widget = QWidget()
+        self._memory_rows_layout = QVBoxLayout(self.memory_list_widget)
+        self._memory_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._memory_rows_layout.setSpacing(5)
+        self._memory_rows_layout.addStretch(1)
+        self.memory_scroll.setWidget(self.memory_list_widget)
+        pm.addWidget(self.memory_scroll)
         self.btn_mem_show = _ListRow("查看近期记忆")
         self.btn_mem_search = _ListRow("查找记忆…")
         self.btn_usage = _ListRow("今日用量")
@@ -3588,9 +3817,13 @@ class DeepDiveHub(QWidget):
         self.btn_voice = _SwitchRow("语音朗读回复", grouped=True)
         self.btn_appearance = _ValueRow("外观　跟随系统  ›", grouped=True)
         self.btn_appearance.setObjectName("settingRow")
+        self.btn_theme = _ValueRow("主题配色　石墨  ›", grouped=True)
+        self.btn_theme.setObjectName("settingRow")
         pl.addWidget(self.btn_voice)
         pl.addWidget(self._sep())
         pl.addWidget(self.btn_appearance)
+        pl.addWidget(self._sep())
+        pl.addWidget(self.btn_theme)
         ps.addWidget(prefs_card)
 
         ps.addWidget(self._section("工具"))
@@ -3601,7 +3834,7 @@ class DeepDiveHub(QWidget):
         tl.setSpacing(0)
         self.btn_model = _ListRow("模型配置")
         self.btn_permissions = _ListRow("权限与设备")
-        self.btn_settings = _ListRow("控制面板")
+        self.btn_settings = _ListRow("完整设置…")
         self.btn_diag = _ListRow("自检 / 状态")
         self.btn_help = _ListRow("使用帮助")
         tool_buttons = (self.btn_model, self.btn_permissions, self.btn_settings, self.btn_diag, self.btn_help)
@@ -3636,6 +3869,8 @@ class DeepDiveHub(QWidget):
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate((self.btn_tab_actions, self.btn_tab_memory, self.btn_tab_settings)):
             b.setChecked(i == idx)
+        if idx == 1 and hasattr(self.bridge, "request_memory_refresh"):
+            self.bridge.request_memory_refresh()
 
     def _bind_bridge(self) -> None:
         b = self.bridge
@@ -3649,12 +3884,19 @@ class DeepDiveHub(QWidget):
             b.call_state_changed.connect(self._on_call_state)
         if hasattr(b, "usage_stats"):
             b.usage_stats.connect(self._on_usage_stats)
+        if hasattr(b, "settings_changed"):
+            b.settings_changed.connect(self._on_settings_changed)
+        if hasattr(b, "memory_records"):
+            b.memory_records.connect(self._on_memory_records)
         self.btn_awake.clicked.connect(self._act_awake)
         self.btn_call.clicked.connect(self._act_call)
         self.btn_pen.clicked.connect(self._act_pen)
         self.btn_text.clicked.connect(self._act_text)
         self.btn_voice.clicked.connect(self._act_voice)
         self.btn_appearance.clicked.connect(self._act_appearance)
+        self.btn_theme.clicked.connect(self._act_theme)
+        self.mode_combo.activated.connect(self._act_interaction_mode)
+        self.chart_combo.activated.connect(self._refresh_chart)
         self.btn_pause.clicked.connect(self._act_pause)
         self.btn_stop.clicked.connect(self._act_stop)
         self.btn_end.clicked.connect(self._act_end)
@@ -3725,6 +3967,30 @@ class DeepDiveHub(QWidget):
             pass
         self._apply_theme()
         self._refresh_toggles()
+
+    def _act_theme(self) -> None:
+        cur = str(getattr(CONFIG, "theme_name", "graphite") or "graphite")
+        nxt = THEME_ORDER[(THEME_ORDER.index(cur) + 1) % len(THEME_ORDER)] if cur in THEME_ORDER else THEME_ORDER[0]
+        CONFIG.theme_name = nxt
+        save_prefs({"theme_name": nxt}, CONFIG.data_dir / "prefs.json")
+        self.bridge.theme_changed.emit(_is_light())
+        self._apply_theme()
+        self._refresh_toggles()
+
+    def _act_interaction_mode(self, index: int) -> None:
+        mode = str(self.mode_combo.itemData(int(index)) or "chat")
+        if mode not in ("chat", "view", "control"):
+            return
+        CONFIG.interaction_mode = mode
+        save_prefs({"interaction_mode": mode}, CONFIG.data_dir / "prefs.json")
+        self.bridge.notify_settings_changed({"interaction_mode": mode})
+        self._refresh_toggles()
+
+    def _on_settings_changed(self, changes: dict[str, Any]) -> None:
+        self._refresh_toggles()
+        if "memory_enabled" in (changes or {}) or "memory_thumbnails" in (changes or {}):
+            if self.stack.currentIndex() == 1:
+                self.bridge.request_memory_refresh()
 
     def _act_pause(self) -> None:
         self.bridge.send_hub_action("pause_toggle")
@@ -3811,7 +4077,83 @@ class DeepDiveHub(QWidget):
     def _on_voice(self, enabled: bool) -> None:
         self._refresh_toggles()
 
+    def _on_memory_records(self, records: list[Any]) -> None:
+        layout = getattr(self, "_memory_rows_layout", None)
+        if layout is None:
+            return
+        while layout.count() > 1:
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        rows = list(records or [])
+        if not rows:
+            empty = QLabel("暂无记忆 · 完成的任务会显示在这里")
+            empty.setObjectName("note")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setMinimumHeight(66)
+            layout.insertWidget(0, empty)
+            return
+        for record in rows[:30]:
+            data = dict(record or {})
+            event_id = int(data.get("id") or 0)
+            row = QFrame()
+            row.setObjectName("memoryRow")
+            row.setMinimumHeight(60)
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(5, 5, 5, 5)
+            rl.setSpacing(7)
+            thumb_path = str(data.get("thumb_path") or "")
+            if thumb_path:
+                pix = QPixmap(thumb_path)
+                if not pix.isNull():
+                    thumb = QLabel()
+                    thumb.setFixedSize(82, 50)
+                    thumb.setAlignment(Qt.AlignCenter)
+                    thumb.setPixmap(pix.scaled(82, 50, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    thumb.setAccessibleName("该任务的本地屏幕缩略图")
+                    rl.addWidget(thumb, 0, Qt.AlignVCenter)
+            tv = QVBoxLayout()
+            tv.setSpacing(2)
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(float(data.get("ts") or 0)))
+            app_name = str(data.get("app") or data.get("window") or "本机")
+            top = QLabel(f"{stamp} · {app_name}"[:52])
+            top.setObjectName("memoryMeta")
+            text = str(data.get("user_text") or "（无正文）").replace("\n", " ")
+            title = QLabel(text if len(text) <= 30 else text[:30] + "…")
+            title.setObjectName("memoryTitle")
+            title.setToolTip(text[:400])
+            summary = str(data.get("summary") or "").replace("\n", " ")
+            if summary:
+                title.setToolTip((text + "\n" + summary)[:500])
+            tv.addWidget(top)
+            tv.addWidget(title)
+            rl.addLayout(tv, 1)
+            delete = QPushButton("删除")
+            delete.setObjectName("memoryDelete")
+            delete.setFixedSize(40, 24)
+            delete.setToolTip("只删除这条记忆及其本地缩略图，不影响其他上下文")
+            delete.setAccessibleName(f"删除记忆 {text[:30]}")
+            delete.clicked.connect(lambda _checked=False, eid=event_id: self.bridge.request_memory_delete(eid))
+            rl.addWidget(delete, 0, Qt.AlignVCenter)
+            layout.insertWidget(layout.count() - 1, row)
+
+    def _refresh_chart(self, *_args: Any) -> None:
+        kind = str(self.chart_combo.currentData() or "tasks")
+        stats = dict(getattr(self, "_latest_stats", {}) or {})
+        if kind == "outcomes":
+            self._trend.set_outcomes(stats.get("outcomes") or {})
+            return
+        if kind == "plan_ms":
+            self._trend.set_data(stats.get("trend") or [], "plan_ms", "latency")
+            self._trend.setAccessibleName("近七日规划 p50 延迟趋势")
+            return
+        key = "upload_bytes" if kind == "upload_bytes" else "tasks"
+        self._trend.set_data(stats.get("trend") or [], key, "bars")
+        self._trend.setAccessibleName("近七日上传流量趋势" if key == "upload_bytes" else "近七日任务趋势")
+
     def _on_usage_stats(self, stats: dict[str, Any]) -> None:
+        self._latest_stats = dict(stats or {})
         try:
             tasks = int((stats or {}).get("tasks") or 0)
             reqs = int((stats or {}).get("requests") or 0)
@@ -3825,9 +4167,7 @@ class DeepDiveHub(QWidget):
                 mini["tasks"].setText(str(tasks))
                 mini["requests"].setText(str(reqs))
                 mini["upload"].setText(up_text)
-            trend = getattr(self, "_trend", None)
-            if trend is not None:
-                trend.set_data((stats or {}).get("trend") or [])
+            self._refresh_chart()
         except Exception:
             pass
 
@@ -3859,6 +4199,24 @@ class DeepDiveHub(QWidget):
         mode = str(getattr(CONFIG, "appearance", "auto") or "auto").lower()
         label = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}.get(mode, "跟随系统")
         self.btn_appearance.setText(f"外观　{label}  ›")
+        theme = str(getattr(CONFIG, "theme_name", "graphite") or "graphite")
+        self.btn_theme.setText(f"主题配色　{THEME_LABELS.get(theme, '石墨')}  ›")
+        if hasattr(self, "mem_note"):
+            if not bool(getattr(CONFIG, "memory_enabled", True)):
+                note = "情景记忆已停用 · 不会新增本地任务记录"
+            elif bool(getattr(CONFIG, "memory_thumbnails", False)):
+                note = "本地记忆含可选截图缩略图；敏感任务自动脱敏，删除记忆会同时删除图片。"
+            else:
+                note = "本地情景记忆（SQLite），默认保留最近 7 天，不含截图与音频。"
+            self.mem_note.setText(note)
+        mode_name = str(getattr(CONFIG, "interaction_mode", "chat") or "chat")
+        mode_index = self.mode_combo.findData(mode_name)
+        if mode_index >= 0 and self.mode_combo.currentIndex() != mode_index:
+            self.mode_combo.blockSignals(True)
+            try:
+                self.mode_combo.setCurrentIndex(mode_index)
+            finally:
+                self.mode_combo.blockSignals(False)
 
     def _refresh_state(self) -> None:
         self._refresh_awake()
@@ -3988,8 +4346,27 @@ class DeepDiveHub(QWidget):
                 "QPushButton#rowQuit:hover { background: rgba(255,90,80,26); }"
                 "QPushButton#rowQuit:pressed { background: rgba(255,90,80,44); }"
             )
+        accent = _accent()
+        accent_hover = _accent(hover=True)
+        contrast = "#1d1d1f" if accent.lightness() > 165 else "#ffffff"
+        self.setStyleSheet(
+            self.styleSheet()
+            + f" QPushButton#callBtn {{ background: {accent.name()}; color: {contrast}; }}"
+            + f" QPushButton#callBtn:hover, QPushButton#callBtn:pressed {{ background: {accent_hover.name()}; color: {contrast}; }}"
+            + f" QPushButton#tile:checked {{ border-color: {accent.name()}; color: {accent.name()}; }}"
+            + f" QComboBox#hubMode {{ background: rgba(127,127,127,18); border: 1px solid rgba(127,127,127,38); border-radius: 8px; padding: 3px 9px; font-size: 10px; color: {_ink().name()}; }}"
+            + f" QComboBox#hubMode:focus {{ border-color: {accent.name()}; }}"
+            + f" QComboBox#chartCombo {{ background: rgba(127,127,127,16); border: none; border-radius: 6px; padding: 2px 6px; font-size: 9px; color: {_ink().name()}; }}"
+            + " QScrollArea#memoryScroll { background: transparent; border: none; }"
+            + " QFrame#memoryRow { background: rgba(127,127,127,13); border: 1px solid rgba(127,127,127,20); border-radius: 8px; }"
+            + f" QLabel#memoryMeta {{ background: transparent; border: none; color: {_palette().muted(_is_light())}; font-size: 8px; }}"
+            + f" QLabel#memoryTitle {{ background: transparent; border: none; color: {_ink().name()}; font-size: 10px; font-weight: 500; }}"
+            + f" QPushButton#memoryDelete {{ background: rgba(127,127,127,12); border: none; border-radius: 6px; color: {_palette().muted(_is_light())}; font-size: 9px; }}"
+            + " QPushButton#memoryDelete:hover { background: rgba(255,69,58,24); color: #ff453a; }"
+            + " QPushButton#memoryDelete:pressed { background: rgba(255,69,58,42); color: #ff453a; }"
+        )
         self._paint_status()
-        for w in (getattr(self, "btn_voice", None), getattr(self, "btn_appearance", None)):
+        for w in (getattr(self, "btn_voice", None), getattr(self, "btn_appearance", None), getattr(self, "btn_theme", None)):
             if w is not None:
                 try:
                     w.update()

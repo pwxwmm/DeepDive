@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import os
 import subprocess
 import tempfile
 from typing import Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from ..config import CONFIG
 
@@ -114,6 +115,55 @@ def screenshot_image(
             os.unlink(tmp.name)
         except Exception:
             pass
+
+
+def visual_effect_observed(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    regions: list[tuple[float, float, float, float]] | None = None,
+) -> tuple[bool, float, float]:
+    """Return whether a local post-action frame contains a visible effect.
+
+    ``regions`` are normalized 0..1000 ``(x0, y0, x1, y1)`` boxes tied to the
+    executed actions. Restricting the diff prevents unrelated animation,
+    notification or menu-bar clock changes from masking a no-op action.
+    The comparison is local: no extra frame is uploaded. Decode failures are
+    conservatively treated as unverified rather than successful.
+    """
+    if not before_jpeg or not after_jpeg or before_jpeg == after_jpeg:
+        return False, 0.0, 0.0
+    try:
+        before = Image.open(io.BytesIO(before_jpeg)).convert("L").resize((96, 60), Image.BILINEAR)
+        after = Image.open(io.BytesIO(after_jpeg)).convert("L").resize((96, 60), Image.BILINEAR)
+        diff = ImageChops.difference(before, after)
+        w, h = diff.size
+        values = list(diff.tobytes())
+        if regions is not None:
+            if not regions:
+                # Action context existed but no provable ROI could be derived:
+                # an empty region list is NOT permission to compare full screen.
+                return False, 0.0, 0.0
+            mask = [False] * (w * h)
+            for x0, y0, x1, y1 in regions:
+                px0 = max(0, min(w - 1, int(float(x0) / 1000.0 * w)))
+                px1 = max(px0 + 1, min(w, int(math.ceil(float(x1) / 1000.0 * w))))
+                py0 = max(0, min(h - 1, int(float(y0) / 1000.0 * h)))
+                py1 = max(py0 + 1, min(h, int(math.ceil(float(y1) / 1000.0 * h))))
+                for py in range(py0, py1):
+                    row = py * w
+                    for px in range(px0, px1):
+                        mask[row + px] = True
+            selected = [v for v, keep in zip(values, mask) if keep]
+        else:
+            selected = values
+        if not selected:
+            return False, 0.0, 0.0
+        mean_delta = float(sum(selected)) / float(len(selected))
+        changed = sum(1 for level in selected if level >= 12)
+        ratio = float(changed) / float(len(selected))
+        return bool(mean_delta >= 1.8 or ratio >= 0.012), mean_delta, ratio
+    except Exception:
+        return False, 0.0, 0.0
 
 
 def capture_jpeg(

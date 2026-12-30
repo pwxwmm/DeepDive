@@ -146,6 +146,10 @@
 
 原始音频**不出本机**；只有转写文本、窗口/AX 摘要和截图帧会发送给你配置的模型 endpoint。
 
+### 内建 Agent Runtime（参考 OpenCode 2.7 语义）
+
+产品内核新增 `deepdive/agent/`：`chat / view / control / verify` 四类能力档案、有序最后匹配权限引擎（默认 `ask`）、工具注册表、脱敏运行事件、检查点上下文压缩、等待完成的后台子 Agent 委派，以及独立的本地观察验证子 Agent。现有桌面动作通过 `desktop.execute_batch` / `overlay.render` 工具执行，模型不再直接调用执行器。详见 [docs/AGENT_RUNTIME.md](docs/AGENT_RUNTIME.md)；当前仍保留现有结构化 JSON 规划协议兼容，原生流式 tool calling 与 SessionLog 持久化属于后续阶段。
+
 ## 快速开始
 
 环境要求：macOS（Apple Silicon / Intel），Python 3.10–3.13。
@@ -277,12 +281,28 @@ deepdive/
 
 ## 打包为 macOS `.app`
 
+开发包（包装本地 checkout + `.venv`，仅本机调试）：
+
 ```bash
 ./scripts/build_app.sh            # 默认直接构建到 /Applications/DeepDive.app（无写权限或 DEEPDIVE_NO_INSTALL=1 时输出 dist）
 open /Applications/DeepDive.app   # 启动本地网关 + 客户端（LSUIElement，无 Dock 图标）
 ```
 
-`.app` 使用固定 bundle id `com.deepdive.client` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。构建脚本会从 `deepdive/__init__.py` 自动同步版本号，并直接使用 `deepdive/client/assets/DeepDive.icns`（源文件 `design/logo/DeepDive.icns`）作为 `AppIcon.icns` 应用图标；`LSApplicationCategoryType` 标记为效率类应用。启动器写入仓库绝对路径后会 `exec` 进入 Python（由 `scripts/app_entry.py` 拉起/复用本地网关并在同一进程运行 Qt/NSApplication），Finder 双击、重复点击都不会再出现“没有响应”，默认构建直接输出到 `/Applications/DeepDive.app`，不再同时保留 `dist` 副本，避免 Finder/Spotlight 出现两个同名应用（`DEEPDIVE_NO_INSTALL=1` 时输出到 `dist`）；pynput 监听器延迟到 NSApplication 启动完成后才启动，避免首次启动的 Carbon/AppKit 线程竞态。`.app` 的启动器是打包时编译的原生 Mach-O 可执行文件（链接 `.venv` 的 libpython 并在进程内运行，不再 `exec` 到 Homebrew 的 Python.app 桩），因此 LaunchServices / RunningBoard / TCC 会把进程识别为 `com.deepdive.client`（DeepDive.app），菜单栏状态项可正常显示、屏幕录制等授权也归属 DeepDive；`Contents/pyvenv.cfg` 与指向 `.venv/lib` 的 `Contents/lib` 让应用继续使用本地虚拟环境。当前 `.app` 仍包装本地 checkout 与 `.venv`，移动仓库后需重新运行 `build_app.sh`；独立分发仍需 PyInstaller/py2app 冻结构建。
+独立发布包（自包含 Python、依赖、端侧 ONNX 模型与资源，不依赖仓库或 `.venv`）：
+
+```bash
+.venv/bin/python -m pip install -r requirements-build.txt
+./scripts/build_release.sh        # 输出 dist/DeepDive.app，并运行 --deepdive-selfcheck
+./scripts/sign_macos_app.sh dist/DeepDive.app "Developer ID Application: ..."
+./scripts/package_dmg.sh dist/DeepDive.app dist/DeepDive.dmg
+./scripts/notarize_macos.sh dist/DeepDive.dmg dist/DeepDive.dmg
+```
+
+冻结版通过 PyInstaller `DeepDive.spec` 构建原生 `.app` bundle：同一签名可执行文件以 `--deepdive-gateway` 子进程启动本地 gateway，客户端仍不持有模型 API Key；`--deepdive-selfcheck` 验证冻结后的 Qt/PyObjC/sherpa-onnx/FastAPI、品牌资源和四份端侧模型均可用。测试手机器可将 `.app` 复制到其他目录后直接运行。
+
+GitHub Actions：`.github/workflows/ci.yml` 在 push/PR 跑离线全量测试；`.github/workflows/release.yml` 在 `v*` tag 或手动触发时构建独立 `.app`、签名、公证并上传 Artifact，配置签名 secrets 后会自动创建 GitHub Release。详见 [docs/RELEASE.md](docs/RELEASE.md)。
+
+`App` 使用固定 bundle id `com.deepdive.client`、`LSUIElement` 与 `NSMicrophoneUsageDescription`，方便在「隐私与安全性」中授予屏幕录制 / 辅助功能 / 麦克风权限。`Info.plist` 与应用图标由 `DeepDive.spec` / 打包脚本同步版本号；启动器在 NSApplication 主线程运行，pynput 监听器延迟到启动完成后才启动，避免首次启动的 Carbon/AppKit 线程竞态。
 
 ## 已知限制 / 路线图
 
