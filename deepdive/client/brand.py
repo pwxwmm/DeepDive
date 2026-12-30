@@ -104,12 +104,23 @@ def render_logo(size: int = 512, *, rounded: bool = True) -> Image.Image:
 
 
 def render_template(size: int = 44) -> Image.Image:
-    """Monochrome menu-bar glyph (alpha mask only)."""
+    """Monochrome menu-bar badge: filled rounded square with whale cutout."""
     S = max(44, int(size) * 4)
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    wm = _whale_mask(S)
-    black = Image.new("RGBA", (S, S), (0, 0, 0, 255))
-    img.paste(black, (0, 0), wm)
+    alpha = Image.new("L", (S, S), 0)
+    d = ImageDraw.Draw(alpha)
+    pad = int(S * 0.07)
+    d.rounded_rectangle((pad, pad, S - pad - 1, S - pad - 1), radius=int(S * 0.23), fill=255)
+    ws = int(S * 0.72)
+    wm = _whale_mask(ws)
+    ox = (S - ws) // 2
+    oy = int((S - ws) / 2 + S * 0.01)
+    hole = Image.new("L", (S, S), 0)
+    hole.paste(wm, (ox, oy))
+    from PIL import ImageChops
+
+    alpha = ImageChops.subtract(alpha, hole)
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 255))
+    img.putalpha(alpha)
     return img.resize((int(size), int(size)), Image.LANCZOS)
 
 
