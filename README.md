@@ -26,10 +26,11 @@ Unlike cloud-only agents, **your raw audio never leaves your Mac**. On-device VA
 
 ## Demo
 
-> 🎬 **30-second demo**: speak → it circles/clicks/types → say “stop” or “wrong, change to…” and it corrects immediately.
->
-> Drop a screen recording at `docs/assets/demo.gif` and uncomment the embed below to show it right here:
-> `<!-- ![DeepDive 30s demo](docs/assets/demo.gif) -->`
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="DeepDive UI preview: Hub, model settings, voice call bubble, and control bar" width="90%">
+</p>
+
+**In a 30-second session:** speak → DeepDive circles/clicks/types on your screen → say **“stop”** or **“wrong, change to…”** and it corrects immediately. Raw audio stays on-device; only you control which model endpoint receives screenshots and transcripts.
 
 ## Why DeepDive?
 
