@@ -330,6 +330,64 @@ def test_spotlight_scrim_stays_translucent(monkeypatch):
         win.hide()
 
 
+def test_long_text_is_elided_and_stays_within_bounds(monkeypatch):
+    _app()
+    monkeypatch.setattr(CONFIG, "theme_name", "graphite")
+    monkeypatch.setattr(CONFIG, "appearance", "light")
+    monkeypatch.setattr(ov, "_screen_insets", lambda: (0.0, 0.0, 0.0, 0.0))
+
+    class _Cap:
+        def __init__(self) -> None:
+            self.rects: list[tuple[float, float, float, float]] = []
+            self.texts: list[str] = []
+
+        def __getattr__(self, name: str):
+            def _noop(*_a, **_k):
+                return None
+
+            return _noop
+
+        def drawRoundedRect(self, rect, *_a, **_k) -> None:
+            self.rects.append((rect.x(), rect.y(), rect.width(), rect.height()))
+
+        def drawText(self, rect, flags, text, *_a, **_k) -> None:
+            if isinstance(text, str) and text:
+                self.texts.append(text)
+
+    win = OverlayWindow(InkState(), OverlayBridge(), show_status=True)
+    try:
+        win.resize(1000, 700)
+        # Status pill: elides long status text instead of running off the left edge.
+        win._status = "指令内容" * 120
+        win._status_key = "executing"
+        cap = _Cap()
+        win._paint_status(cap)
+        x, _y, w, _h = cap.rects[-1]
+        assert x >= 0 and x + w <= win.width() + 0.5, f"status pill out of bounds: {x}+{w}"
+        assert cap.texts and cap.texts[-1].endswith("…")
+
+        # Callout: long body is trimmed with an ellipsis and the card stays on screen.
+        long_text = "讲解文本内容" * 150
+        cap = _Cap()
+        win._paint_callout(cap, {"x": 300, "y": 300, "title": "讲解", "text": long_text})
+        cx, cy, cw, ch = cap.rects[0]
+        assert cx >= 10 - 0.5 and cy >= 10 - 0.5
+        assert cx + cw <= win.width() - 10 + 0.5 and cy + ch <= win.height() - 10 + 0.5
+        assert ch <= 14 + 24 + 6 + 240 + 14 + 0.5
+        body = cap.texts[-1]
+        assert body != long_text and body.endswith("…") and len(body) < len(long_text)
+
+        # Toast: extremely long text stays fully inside the window.
+        cap = _Cap()
+        win._paint_toast(cap, {"text": "很长的内容" * 800})
+        tx, ty, tw, th = cap.rects[-1]
+        assert tx >= 0 and tx + tw <= win.width() + 0.5
+        assert ty >= 0 and ty + th <= win.height() + 0.5
+    finally:
+        win._timer.stop()
+        win.hide()
+
+
 def _check_confirm_colors(light: bool) -> None:
     bridge = OverlayBridge()
     confirm = ConfirmBarWindow(bridge)

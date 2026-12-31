@@ -391,6 +391,26 @@ def _screen_insets() -> tuple[float, float, float, float]:
         return (0.0, 0.0, 0.0, 0.0)
 
 
+def _fit_wrapped_text(metrics: QFontMetrics, width: float, text: str, max_height: float) -> str:
+    """Trim wrapped text with an ellipsis so its rendered height fits ``max_height``."""
+    if not text:
+        return ""
+    box = QRect(0, 0, max(1, int(width)), 100000)
+    if metrics.boundingRect(box, int(Qt.TextWordWrap), text).height() <= max_height:
+        return text
+    low, high = 0, len(text)
+    best = "…"
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = text[:mid].rstrip() + "…"
+        if metrics.boundingRect(box, int(Qt.TextWordWrap), candidate).height() <= max_height:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
 class InkState:
     """Thread-safe store of user red-pen strokes in normalized 0..1000 coords."""
 
@@ -1050,11 +1070,14 @@ class OverlayWindow(QWidget):
         title_font.setBold(True)
         body_font = QFont("PingFang SC", 12)
         body_metrics = QFontMetrics(body_font)
+        # Cap the body at 240pt and elide (never silently clip) very long text.
+        body_max_h = 240.0
+        text = _fit_wrapped_text(body_metrics, card_w - pad * 2, text, body_max_h)
         text_rect = body_metrics.boundingRect(
             QRect(0, 0, int(card_w - pad * 2), 1000), int(Qt.TextWordWrap), text
         )
         title_h = 24.0
-        body_h = min(240.0, max(24.0, float(text_rect.height())))
+        body_h = min(body_max_h, max(24.0, float(text_rect.height())))
         card_h = pad + title_h + 6.0 + body_h + pad
 
         if tx < w * 0.56:
@@ -1257,8 +1280,11 @@ class OverlayWindow(QWidget):
         max_w = min(760.0, w * 0.72)
         long_text = len(text) > 26
         tw = max_w if long_text else min(max_w, max(150.0, float(fm.horizontalAdvance(text)) + 40.0))
+        # Keep the toast inside the screen area; elide extremely long responses.
+        max_toast_h = max(60.0, min(360.0, h - 160.0))
+        text = _fit_wrapped_text(fm, tw - 36.0, text, max_toast_h - 20.0)
         bounds = fm.boundingRect(QRect(0, 0, int(tw - 36), 300), int(Qt.TextWordWrap), text)
-        th = max(36.0, float(bounds.height()) + 20.0)
+        th = min(max_toast_h, max(36.0, float(bounds.height()) + 20.0))
         _left, _top, _right, bottom_inset = _screen_insets()
         x = (w - tw) / 2.0
         y = h - th - 64.0 - bottom_inset
@@ -1291,6 +1317,9 @@ class OverlayWindow(QWidget):
         font = QFont("PingFang SC", 11)
         painter.setFont(font)
         fm = QFontMetrics(font)
+        # Single-line pill: elide long status text so it never runs off-screen.
+        max_text_w = min(460.0, max(60.0, w * 0.6), max(60.0, w - 76.0))
+        text = fm.elidedText(text, Qt.ElideRight, int(max_text_w))
         tw = fm.horizontalAdvance(text) + 36
         th = 28.0
         _left, _top, right_inset, bottom_inset = _screen_insets()
@@ -2869,7 +2898,7 @@ class ControlCenterWindow(QWidget):
                 labels["base"].setText(base_text)
                 labels["base"].setToolTip(base_text)
                 try:
-                    labels["gateway"].setStyleSheet("color: #34c759; font-size: 12px; background: transparent;")
+                    labels["gateway"].setStyleSheet(f"color: {_sem_tokens()['green']}; font-size: 12px; background: transparent;")
                 except Exception:
                     pass
             else:
@@ -4560,12 +4589,13 @@ class DeepDiveHub(QWidget):
         if not lines:
             self.activity_label.setText("尚无任务活动")
             return
+        tokens = _sem_tokens()
         colors = {
-            "ok": "#30d158",
-            "warn": "#ff9f0a",
-            "err": "#ff453a",
-            "muted": "#8e8e93",
-            "running": _accent().name(),
+            "ok": tokens["green"],
+            "warn": tokens["orange"],
+            "err": tokens["red"],
+            "muted": tokens["gray"],
+            "running": tokens["accent"],
         }
         html = "<br>".join(
             f'<span style="color:{colors.get(tone, colors["muted"])}">●</span> {text}'

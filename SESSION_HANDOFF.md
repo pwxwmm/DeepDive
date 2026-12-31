@@ -4,7 +4,7 @@
 > 仓库：`<repo>`（GitHub: `pwxwmm/DeepDive`，默认分支 `master`）
 > 当前 HEAD：`236c009` (`feat: product polish — one-shot permissions, timeline recovery, session persistence, privacy controls`)
 > **当前未提交工作区**：SwiftUI/macOS 现代视觉重构（Overlay 自绘层 + 自绘控件 + 旧样式清理 + SF Symbols + 辅助功能运行态）（不要回退）
-> 自动化测试：**271 passed, 1 warning**（StarletteDeprecationWarning）
+> 自动化测试：**272 passed, 1 warning**（StarletteDeprecationWarning）
 > 用户最新要求：**把所有页面和任何细节都严格做到 SwiftUI/macOS 现代观感，全部做完再交付。**
 
 ---
@@ -59,7 +59,7 @@ HEAD `236c009` 已包含：
 ```bash
 cd <repo>
 
-# 全量离线测试（期望 271 passed）
+# 全量离线测试（期望 272 passed）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
 
@@ -167,9 +167,14 @@ sleep 1 && open -n /Applications/DeepDive.app
 - **窗口内自绘控件语义化**：`_ToggleSwitch`、`_TrendWidget`（标签 8→10px）、`_WaveWidget`、`_ActionTile`、`_ValueRow`、`_ListRow`、`_SwitchRow` 使用语义 token（accent 轨道、inset 底、中性 hover/pressed、危险行系统红）。
 - **旧样式单一来源**：Call/Dock/Hub/Permission、ControlCenter 与旧 `SettingsWindow` 的 per-mode 渐变/硬编码 QSS 块全部删除，只保留 `apple_style.qss(...)` + 少量动态规则（combo 箭头资源、hub item view）；`overlay.py` 已无 `qlineargradient/qradialgradient`；Permission/CC 状态点颜色读 token。
 - **评审修复（P1）**：`_semantic()` 现在解析 `rgba(...)` token（`_token_color`），`scrim` 恢复约 40% 半透明；spotlight 之前因 `QColor("rgba(...)")` 无效变成纯黑遮罩，已修复并加像素回归。
+- **长文本边界（验证后修复）**：`_fit_wrapped_text()` 让 Callout 正文（240pt 上限）与 Toast（屏幕内上限）用省略号截断而不是静默裁切；状态胶囊用 `Qt.ElideRight` 单行省略，不再跑出屏幕左侧；新增 `test_long_text_is_elided_and_stays_within_bounds`。Hub 时间线/CC 网关状态色改为读 token（移除最后 2 处硬编码 `#34c759/#30d158/...`）。
+- **状态矩阵验证**：6 主题 × 浅/深 × 6 状态（运行中/确认/静音/空/错误/长文本）× Overlay/Hub/CC/ConfirmBar/ControlBar/Call/Dock/StopButton 共 516 张离屏图，自动像素与几何断言 0 问题（临时目录，未入库）。
+- **已验证但未支持（如实记录）**：
+  - 系统字号动态缩放：Qt 无 macOS 字号信号（`QStyleHints` 仅 `fontSmoothingGamma`），主要文本用固定 px（QSS/`_ui_font`），把 app 字体调到 22pt 后 Hub 标签仍为 10/11/15px、窗口仍 356×480；仅未显式设字号的少数标签跟随 app 字体。
+  - 原生材质 / Liquid Glass：仓库无 `NSVisualEffectView`/`NSGlassEffectView`/`setMaterial` 引用；Hub/Call/Dock/Overlay 是 frameless `WA_TranslucentBackground` + rgba token 近似（0.96/0.86/0.78），Reduce Transparency 下变不透明。
 - **SF Symbols**：`_sf_symbol_pixmap()`（`NSImage.imageWithSystemSymbolName` → PNG → 着色 QPixmap，失败返回 None）；ControlCenter 顶栏 `↻`/`⚙` 用 `arrow.clockwise`/`gearshape`，带 Tooltip + 可访问名称 + `sfSymbol` 属性，非 macOS 回退文本字形。
 - **辅助功能运行态**：`apple_style.set_accessibility(...)` 缓存 Reduce Motion / Reduce Transparency / Increase Contrast；`refresh_accessibility_settings()` 通过 `NSWorkspace` 读取；`app.py` 启动读取并监听 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` + `colorSchemeChanged`。Reduce Motion 下 Hub 显示/隐藏无动画；Reduce Transparency 下 overlay surface 与 `window_alpha/surface_alpha/control_alpha` 变不透明；Increase Contrast 下文字/分隔线/描边加强。
-- **本轮新增测试**：`tests/test_p54.py`（自绘层/控件像素、无旧色/无渐变、窗口样式无旧紫/渐变、SF Symbols）、`tests/test_p55.py`（三个辅助功能开关与 Hub 动画降级）；`test_p30/test_p37` 更新为语义断言。全量 **271 passed**（评审后新增 spotlight 半透明遮罩、token 解析、SF Symbols 回退、无 AppKit 回退等回归）。
+- **本轮新增测试**：`tests/test_p54.py`（自绘层/控件像素、无旧色/无渐变、窗口样式无旧紫/渐变、SF Symbols）、`tests/test_p55.py`（三个辅助功能开关与 Hub 动画降级）；`test_p30/test_p37` 更新为语义断言。全量 **272 passed**（评审后新增 spotlight 半透明遮罩、token 解析、长文本省略/边界、SF Symbols 回退、无 AppKit 回退等回归）。
 
 ### 5.3 剩余事项（本轮已完成 1~4 的代码部分，以下为仍待做）
 
@@ -201,11 +206,11 @@ sleep 1 && open -n /Applications/DeepDive.app
 
 ## 7. 新会话建议起点
 
-1. 读本文件 + `docs/DESIGN.md`；运行全量测试确认 **271 passed**；`git status --short --branch` 查看未提交的 12 个文件（不要覆盖/回退）。
+1. 读本文件 + `docs/DESIGN.md`；运行全量测试确认 **272 passed**；`git status --short --branch` 查看未提交的 12 个文件（不要覆盖/回退）。
 2. 剩余优先项：§5.3 第 4 项的 **系统字号/动态字体缩放**、**真机 VoiceOver/Tab/Esc**；第 5 项 **6 主题全量截图矩阵与真机 Retina/多显示器/刘海/减少透明度**。
 3. 每改一类界面：
    - 离屏渲染 light/dark + 至少 graphite/violet 截图检查；
    - 添加/更新视觉/交互回归（p53/p54/p55/p30 等）；
-   - 全量 271 项测试保持绿。
+   - 全量 272 项测试保持绿。
 4. 提交前：更新 `README.md` / `README.zh-CN.md` / `docs/DESIGN.md`（如实写 SwiftUI-style Qt，不写原生 SwiftUI 1:1）；复查 `git diff --stat` 与 `deepdive-publish-guard` 脱敏扫描；用户已授权时可 commit/push，但注意 `.env`/本机配置/模型绝不能被 add。
 5. 不要重启或杀死用户正在运行的 App，除非先确认/用户允许；偏重离屏验证。
