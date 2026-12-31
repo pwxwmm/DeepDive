@@ -99,7 +99,9 @@ def test_hub_theme_toggle_persists_and_emits(monkeypatch, tmp_path):
     assert themes == [True]
     assert load_prefs(tmp_path / "prefs.json")["appearance"] == "light"
     assert "浅色" in hub.btn_appearance.text()
-    assert "250,248,255" in hub.styleSheet()
+    # Light mode uses the neutral macOS window surface token (no legacy violet gradient).
+    assert "rgba(245,245,247" in hub.styleSheet()
+    assert "qlineargradient" not in hub.styleSheet()
     hub.btn_appearance.click()  # light -> dark
     assert CONFIG.appearance == "dark"
     assert themes == [True, False]

@@ -16,13 +16,17 @@ def test_theme_palette_follows_system_and_overrides(monkeypatch):
     monkeypatch.setattr(ov, "_system_is_light", lambda: False)
     monkeypatch.setattr(CONFIG, "appearance", "auto")
     assert ov.theme_is_light() is False
+    # Overlay surfaces follow macOS semantic tokens (neutral dark surface),
+    # not the selected accent theme's tinted legacy palette.
     dark_bg = ov._surface(236)
-    assert (dark_bg.red(), dark_bg.green(), dark_bg.blue()) == (30, 28, 42)
+    assert (dark_bg.red(), dark_bg.green(), dark_bg.blue()) == (44, 44, 46)
+    assert dark_bg.alpha() == 236
 
     monkeypatch.setattr(ov, "_system_is_light", lambda: True)
     assert ov.theme_is_light() is True
     light_bg = ov._surface(236)
     assert light_bg.red() > 220 and light_bg.green() > 220 and light_bg.blue() > 220
+    assert (light_bg.red(), light_bg.green(), light_bg.blue()) == (255, 255, 255)
 
     monkeypatch.setattr(CONFIG, "appearance", "dark")
     assert ov.theme_is_light() is False
@@ -66,17 +70,17 @@ def test_theme_changed_restyles_settings_and_text_input(monkeypatch):
     bridge = OverlayBridge()
     window = SettingsWindow(bridge)
     ti = TextInputWindow(bridge)
-    assert "#f7f4fc" in window.styleSheet()
-    assert "rgba(250, 248, 255" in ti._edit.styleSheet()
+    assert "#f5f5f7" in window.styleSheet()
+    assert "rgba(245,245,247" in ti._edit.styleSheet() or "rgba(245, 245, 247" in ti._edit.styleSheet()
 
     monkeypatch.setattr(ov, "_system_is_light", lambda: False)
     bridge.theme_changed.emit(False)
-    assert "#1c1828" in window.styleSheet()
-    assert "rgba(28, 24, 40" in ti._edit.styleSheet()
+    assert "#1c1c1e" in window.styleSheet()
+    assert "rgba(28,28,30" in ti._edit.styleSheet() or "rgba(28, 28, 30" in ti._edit.styleSheet()
 
     monkeypatch.setattr(ov, "_system_is_light", lambda: True)
     bridge.theme_changed.emit(True)
-    assert "#f7f4fc" in window.styleSheet()
-    assert "rgba(250, 248, 255" in ti._edit.styleSheet()
+    assert "#f5f5f7" in window.styleSheet()
+    assert "rgba(245,245,247" in ti._edit.styleSheet() or "rgba(245, 245, 247" in ti._edit.styleSheet()
     window.hide()
     ti.hide()

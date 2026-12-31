@@ -1,136 +1,211 @@
 # DeepDive 会话交接总结（新会话从这里开始）
 
-> 最后更新：2026-12-30 晚 · 仓库 `<repo>`
-> 当前 HEAD：`fb411fd` + **大量未提交工作区改动**（不要回退）
-> 自动化测试：**199 passed, 1 warning**（StarletteDeprecationWarning）
-> 当前运行：`/Applications/DeepDive.app` 客户端 PID 60252，本地网关 `:8151` PID 60254
-> 独立评审目录：`../DeepDive-Review-20261230/`（`REPORT.md`、`offline_review.py`、`observations.txt`、`images/`）
+> 最后更新：2026-12-31
+> 仓库：`<repo>`（GitHub: `pwxwmm/DeepDive`，默认分支 `master`）
+> 当前 HEAD：`236c009` (`feat: product polish — one-shot permissions, timeline recovery, session persistence, privacy controls`)
+> **当前未提交工作区**：SwiftUI/macOS 现代视觉重构（Overlay 自绘层 + 自绘控件 + 旧样式清理 + SF Symbols + 辅助功能运行态）（不要回退）
+> 自动化测试：**271 passed, 1 warning**（StarletteDeprecationWarning）
+> 用户最新要求：**把所有页面和任何细节都严格做到 SwiftUI/macOS 现代观感，全部做完再交付。**
 
 ---
 
 ## 0. 一句话状态
 
-DeepDive 已从“能跑的原型”打磨到：暮光紫鲸尾图标 + 原生 DeepDive.app 身份 + 菜单栏右键菜单 + Magpie 风格 Hub/控制面板 + 语音通话模式 + 模型配置/自动拉取模型列表 + 一批隐私/状态一致性 bug 修复。仍有若干发布前遗留项（见 §5）。
+DeepDive 是 macOS 菜单栏桌面协作 Agent（Python + PySide6 + PyObjC/Quartz + sherpa-onnx + FastAPI 本地网关）。核心安全/Agent 内核/功能/打包基线已经建立；产品 UI 正从旧 Magpie/紫色渐变风格迁移到 **Apple SwiftUI/macOS 语义设计语言**。主窗口已完成一轮重构，但任务中的 Overlay 自绘层、旧样式遗留、原生材质/无障碍运行态等尚未全部精修。
 
 ## 1. 重要约定（勿丢）
 
-- `.env` 有真实 endpoint/key，**被 gitignore，绝不提交/外传**。
-- 用户已通过控制面板配置模型服务，持久化在 `~/.deepdive/model.json`（权限 `0600`，含 API Key，**不要打印/提交**）；当前模型 `deepseek-v4.1-flash`，`/api/models` 实测可拉到 16 个模型。
-- 测试/离线运行：`QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider`
-- 工作区未提交改动都很重要：不要 `git checkout -- .` 或覆盖 `SESSION_HANDOFF.md` 之外的评审文件。
-- `/Applications/DeepDive.app` 仍是**包装本地 checkout + .venv** 的 launcher（`Contents/lib -> 仓库/.venv/lib`、`Contents/pyvenv.cfg`）；不要移动仓库目录。
-- 改 Python 代码后重启 app 即可生效（app 直接运行仓库源码）；改 launcher/图标/Info.plist 才需要重新 `./scripts/build_app.sh`。
+- `.env`、`~/.deepdive/model.json`、Keychain 凭据、声纹文件均敏感：**不读取、不打印、不提交、不放进截图/文档/提交历史**。
+- `.env` 与 `models/`、`.venv/`、`dist/`、`build/`、`certs/` 已被 gitignore；不要 `git add -f .env`。
+- 当前未提交改动必须保留；禁止 `git checkout -- .`、`git reset --hard`、覆盖用户改动。
+- 当前是 **PySide6 实现 SwiftUI 视觉语言**，不是重写为真正 SwiftUI；不能在报告里写成“原生 SwiftUI/Liquid Glass 已 1:1 完成”。
+- 用户已授权本轮可 commit/push；但未提交的视觉重构需要先跑全量测试、脱敏复核、确认 diff 后再提交。
+- 本地开发版 `/Applications/DeepDive.app` 包装本地 checkout + `.venv`（改 Python 代码重启即生效）；独立发布包由 PyInstaller 冻结生成。
+- 项目级 OpenCode 配置在上级目录 `../.opencode/`（默认 Agent 为 `deepdive-lead`，只读评审 `deepdive-reviewer`，Apple 产品审计 `deepdive-apple-designer`，技能 `deepdive-dev`）。
+- 当前 `SESSION_HANDOFF.md` 已随仓库公开过：路径使用 `<repo>` 占位，不写本机用户名绝对路径或内部域名。
 
-## 2. 常用命令
+## 2. 当前工作区与最近提交
+
+HEAD `236c009` 已包含：
+
+- Agent Runtime + 验证子 Agent + 会话持久化
+- 一次性本次授权、任务时间线、重试/复制错误
+- 3 步首启、按需权限引导
+- Keychain 模型凭据、本地隐私清除、按应用隐私名单
+- 6 主题/图表/记忆缩略图/扩展图形
+- PyInstaller 自包含 `.app`、CI/Release 工作流、模型 SHA-256、Actions SHA 固定
+
+`236c009` 之后用户已补过 README/演示 GIF/Launch Kit 等文档提交（HEAD 之后工作区曾有 `b39293a` 等）。
+
+当前未提交文件（2026-12-31 视觉重构）：
+
+```text
+ M SESSION_HANDOFF.md              # 本交接文档
+ M deepdive/client/app.py          # 接入 macOS 辅助功能/外观变化通知
+ M deepdive/client/overlay.py      # SwiftUI 风格控件/QSS/布局/交互 + Overlay 自绘层/自绘控件语义化 + SF Symbols
+ M deepdive/client/themes.py       # graphite 主题改为 macOS system blue 强调色
+ M tests/test_p30.py               # 语义 surface/window 颜色断言
+ M tests/test_p37.py               # Hub 浅色卡片改为语义 token 断言
+?? deepdive/client/apple_style.py  # Apple 语义色板 + QSS + 辅助功能状态（Reduce Motion/Transparency/Contrast）
+?? docs/DESIGN.md                  # 设计计划、参考 skill、已实现语言、验证与遗留项
+?? tests/conftest.py               # 公共 fixture：每个测试前后复位辅助功能全局状态
+?? tests/test_p53.py               # 语义 token、无渐变、数值控件、Settings 几何等回归
+?? tests/test_p54.py               # Overlay 自绘层/自绘控件语义像素、无旧色/无渐变、spotlight 半透明、SF Symbols 回归
+?? tests/test_p55.py               # Reduce Motion/Transparency/Contrast、Hub 动画降级、无 AppKit 回退回归
+```
+
+## 3. 常用命令
 
 ```bash
 cd <repo>
 
-# 全量离线测试（期望 199 passed）
+# 全量离线测试（期望 271 passed）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
 
-# 构建并安装到 /Applications/DeepDive.app（默认直接输出到 Applications，不再保留 dist 重复副本）
+# 开发包（包装本地 checkout）
 ./scripts/build_app.sh
 open /Applications/DeepDive.app
 
-# 重启（避免旧 gateway 加载旧代码）
+# 独立自包含包
+.venv/bin/python -m pip install -r requirements-build.txt
+./scripts/build_release.sh
+./dist/DeepDive.app/Contents/MacOS/DeepDive --deepdive-selfcheck
+
+# 本地 ad-hoc 签名验证（正式签名/公证需 Apple Developer 证书）
+bash scripts/sign_macos_app.sh dist/DeepDive.app -
+bash scripts/package_dmg.sh dist/DeepDive.app /tmp/DeepDive.dmg
+
+# 重启本地 App（务必先确认当前运行进程）
 pkill -f "DeepDive.app/Contents/MacOS/DeepDive" || true
 pkill -f "uvicorn deepdive.server.app:app" || true
 sleep 1 && open -n /Applications/DeepDive.app
-
-# 独立评审离线复核
-.venv/bin/python -B ../DeepDive-Review-20261230/offline_review.py "$PWD"
-
-# 调试环境变量
-DEEPDIVE_SHOW_HUB=1       # 启动显示 Hub
-DEEPDIVE_SHOW_CALL=1      # 启动进入语音通话
-DEEPDIVE_SHOW_CONTROL=1   # 启动打开控制面板模型页
-DEEPDIVE_SHOW_PERMISSIONS=1
 ```
 
-菜单栏交互：左键鲸尾图标开/关 Hub；右键原生菜单「打开 Hub / 控制面板 / 退出 DeepDive」。Hub 顶部右侧有可见的「控制面板」按钮。
+切换 SwiftUI 视觉主题可通过 `CONFIG.theme_name='graphite'`（系统蓝强调色）测试；当前 `config.py` 默认仍是 `violet`，是否把默认改为 `graphite` 待产品决定。
 
-## 3. 本轮已完成的主要改动
+## 4. 已完成的重大能力（2026-12-30 ~ 12-31）
 
-### 3.1 品牌与打包
-- `brand.py` 改为读取静态资产 `deepdive/client/assets/{DeepDive.png,DeepDiveTemplate.png,DeepDive.icns}`；菜单栏使用单色 `DeepDiveTemplate.png`。
-- 新增满版方形图标源 `design/logo/DeepDive-app-icon.svg`，重新生成 `design/logo/DeepDive.icns` 与 `DeepDive-macOS.png`，解决 macOS 26 Finder 灰色底板外框问题。
-- `scripts/build_app.sh` 重写：
-  - 编译原生 Mach-O launcher（进程内加载 libpython，**不再 exec 到 Homebrew Python.app 桩**），修复 RunningBoard/`MenuBarAgent` pid version mismatch、菜单栏状态项不显示、TCC 识别成 Python.app 的问题；现在 `bundleID=com.deepdive.client`、`DeepDive.app`。
-  - 生成 `Contents/pyvenv.cfg` + `Contents/lib` symlink。
-  - 默认直接构建到 `/Applications/DeepDive.app`（指定目录或 `DEEPDIVE_NO_INSTALL=1` 才输出 dist），避免 Spotlight 出现两个 DeepDive.app。
-  - 图标直接复制 `DeepDive.icns`，不再 Pillow 绘制。
+### 4.1 产品内 Agent Runtime（`deepdive/agent/`）
 
-### 3.2 菜单栏 / Hub / UI
-- 原生菜单栏支持右键菜单：打开 Hub / 控制面板 / 退出 DeepDive；托盘回退也有同样菜单。
-- Hub（356px 紧凑 Magpie 风格）：
-  - 副标题从「桌面副驾驶」改为「看屏 · 对话 · 动手」。
-  - 顶部右侧新增「控制面板」按钮；设置列表含 模型配置 / 权限与设备 / 控制面板 / 自检状态 / 使用帮助 / 退出。
-  - 快捷卡片 `_ActionTile`（主标题 + 快捷键两行层级）；声纹/主题/列表行使用统一自绘。
-  - 「今日概览」卡片：今日任务/请求/上传 + 近 7 天任务趋势柱图 + 状态驱动声音波形 + 快捷操作栏（休眠/唤醒、暂停/继续、停止、结束）。
-  - 所有主要按钮加入 `:pressed` / `isDown()` 按下反馈（Dock、Hub、Call、控制面板）。
-  - 底部 Dock 隐藏后 `⌥T` 仍会临时弹出输入条，提交/Esc 后自动隐藏。
-  - 静音状态统一：Call「通话已静音」、Hub「已静音/取消静音」、Dock「唤醒」。
-- 控制面板 `ControlCenterWindow` 严格参考 Magpie 重做：
-  - 去掉侧边栏；隐藏标题栏文字/全尺寸顶栏；左上单色鲸尾标志+DeepDive、中间白色胶囊 Tab（模型/通用/状态）、右上刷新/设置图标。
-  - 中性 Magpie 色系：浅色 `#f5f5f7/#fff/#e5e5ea/#1d1d1f/#86868b`，深色 `#1c1c1e/#2c2c2e/#3a3a3c`；黑白开关、黑底主按钮、白色胶囊按钮，无紫色渐变控件。
-  - 模型页：Magpie Providers 风格服务行（图标/名称/域名·模型/绿点/脱敏 Key/箭头）+ 白卡片表单；接口地址与模型名称均为可编辑下拉（内置预设），表单右列统一 438px 完全对齐；API Key 显示/隐藏；底部状态+重新读取/保存并应用紧贴卡片。
-  - 通用页单张全宽白卡片 13 行（开关/选择器/数值）；状态页单张白卡片显示版本、网关、当前模型、API Base、系统权限。
-- 首次启动缺模型时只弹「需要配置模型」并触发打开控制面板，不再弹「已就绪」或写 `.onboarded`。
+- `profiles.py`：`chat / view / control / verify` 能力 Profile。
+- `policy.py`：有序、最后匹配优先权限引擎（默认 `ask`，`allow/deny/ask`）。
+- `tools.py`：ToolRegistry + ToolSpec/ToolResult。
+- `runtime.py`：`begin_run → authorize → call → delegate → finish_run`；工具处理器内再次校验动作；`overlay.render` 强制 annotate；禁止只读子 Agent 再委派；终态/取消 run 不可再授权；等待子 Agent 有 30s 超时并记录 `run_timeout`。
+- `verifier.py`：只读本地观察验证；新鲜动作前基准帧；点击 ROI 为 ±150/±160，拖拽包围盒，键盘/滚动/无坐标输入/打开应用使用内容区 ROI `(25,120,975,920)`；`wait/release_all` 不要求视觉变化；ROI 为空返回 unverified，绝不回退全屏；`completed_unverified` 显式终态。
+- `session.py`：脱敏事件、边界保护（最多 200 runs / 600 events）、checkpoint、`compact_messages` 保留 system/job/subagent；可选本地 SQLite `agent_sessions.db`，只持久化字段白名单，崩溃残留 `running` 恢复为 `crashed_incomplete`；隐私清除会清空持久化会话。
+- Controller 接入：特殊/停止/休眠/挂断/Esc/校验失败都会收尾 run；worker 异常收尾 `error`；`_run_task` 重入先收尾旧 run。
 
-### 3.3 语音通话模式（Call）
-- 新增 `CallWindow` 通话气泡：计时、实时字幕、静音/挂断、文字输入、状态更新。
-- 新增 `/api/chat` 纯文本快速路径（不截屏/不读 AX），聊天记录维护在 `call_chat_history`。
-- 通话桌面路由 `call_needs_vision()` 收窄：普通聊天/否定句走 `/api/chat`；明确桌面动作/看屏请求才走 plan（修复「什么是搜索引擎？」「不要打开任何应用，只讲原理」「如何保存体力？」误触发看屏）。
-- 朗读中可打断（声纹已校准按主人声纹；否则能量门限），`AudioEngine.set_speaking()`。
-- 已修：
-  - 清除记忆同时清空 `call_chat_history`。
-  - 挂断无条件清空队列/取消在途任务，迟到回复不朗读/不写历史、任务终态 cancelled。
-  - 通话聊天不再双写 task 遥测（概览任务/请求数不再翻倍）。
-  - 敏感操作确认前不再 Toast/朗读模型给的「已经提交」类文本，统一提示等待确认。
-  - 控制面板从通用切回模型会刷新 `/api/model`；登录自启按最终状态判断不再误报失败。
+### 4.2 隐私 / 安全 / 结果真实
 
-### 3.4 模型配置与模型发现
-- 网关新增：
-  - `GET /api/model`（脱敏返回配置、Key hint、source）
-  - `POST /api/model`（保存 `model.json` 0600、热更新 `CONFIG.api_base/api_key/model`、重置 planner capability cache）
-  - `POST /api/models`（代理请求供应商 `/models`，支持传表单里的 api_base/api_key，或回退已保存 key；规范化 `/chat/completions`、错误脱敏）
-- 控制面板模型页：
-  - 新增「获取模型」按钮；
-  - 在 API Base/API Key 输入框 `editingFinished` 后自动拉取（后台线程 + Qt Signal 回 UI）；获取后填充模型下拉并保留当前模型；显示「正在获取…」「已获取 N 个模型」/错误。
-- 后台模型配置 `config.py` 新增 `model_config_path/load_model_config/apply_model_config/save_model_config`；网关启动时 apply。
-- 当前实测：`POST /api/models` 返回 16 个模型，含 `deepseek-v4.1-flash`。
+- `uncertain` / 会议旁白在**截图、AX、模型请求之前本地拦截**（`not_addressed_local`）。
+- `chat` 模式纯文本 `/api/chat`；桌面指令在本地拦 `mode_blocked`，可点击 Hub 时间线“允许本次操作/看屏”或说对应口令，仅授权当前一次、不改保存模式；view 请求需要更高权限时会提示。
+- 对话模式不看屏、不请求权限；模式命令「对话模式 / 看屏模式 / 操作模式 / 切换到操作模式」。
+- 3 步首启欢迎卡 + 缺模型只打开模型设置页；进入看屏/操作/圈选/一次性授权时才按需弹出权限引导；麦克风首次语音时申请。
+- 声纹 extractor 缺失返回 `unavailable`；`is_strict_confirm` 只信任 `owner/text`，`disabled/unavailable` 均 fail-closed，只能按钮确认。
+- 敏感操作提示不提前播报模型“已提交”；执行前验证确认绑定；`model_sensitive` 即使无动作也脱敏并丢缩略图。
+- 停止/休眠/挂断/双重 Esc/切换模式离开 control/确认校验失败都会取消并收尾 Agent run。
+- Keychain 保存模型 API Key（stdin 写入不进 argv）；`model.json` 不下明文；缺文件/损坏 JSON 回退 Keychain；`/api/model` 返回真实凭证存储与 source。
+- 隐私名单：内置密码管理器/钱包/无痕窗口 + 设置 → 通用“额外隐私应用”（逗号分隔，prefs 持久化，即时生效）；清除全部本地数据两步确认清记忆/缩略图/遥测/会话/声纹，保留 Keychain 与模型配置。
+- 模型下载 `scripts/download_models.py` 固定 4 份 SHA-256，不匹配删除并报错。
+- GitHub Actions 全部固定 commit SHA；release workflow 有签名/公证脚本、临时凭据 always 清理、无 secrets 只出 unsigned artifact 不创建 release；`packaging/entitlements.plist` 含 `com.apple.security.device.audio-input`。
+- 尚未真正 Developer ID 签名/公证（用户暂无证书）；正式签名后仍需干净机器 + 麦克风/TCC 真机回归。
 
-### 3.5 新增测试
-`tests/test_p40.py`（call UI/chat/barge-in）、`test_p41.py`（模型配置 API + 窗口）、`test_p42.py`（右键判定）、`test_p43.py`（评审修复回归）、`test_p44.py`（`/api/models` + 下拉拉取）；修改了 `test_p18/p39`。当前 **199 passed**。
+### 4.3 产品功能与恢复
 
-## 4. 评审目录与已验证但仍未处理的问题
+- 任务时间线：Hub 操作页显示脱敏运行事件（开始/需确认/权限/工具/验证子 Agent/已验证或未验证终态），不包含指令正文或截图。
+- 时间线按钮：被对话模式拦截显示一次性授权；可重试/失败/未验证显示“重试最近任务”和“复制错误”（脱敏）；任务运行时间线实时刷新。
+- 记忆：SQLite + 可选本地缩略图（默认关闭）、逐条删除、清空时清理缩略图；Hub 空状态居中。
+- 多图表：任务趋势 / 结果分布 / 规划 p50 延迟 / 上传流量。
+- 扩展绘制：arrow/double_arrow/line/circle/ellipse/rect/triangle/diamond/star/check/cross/badge/spotlight/polyline/freehand/text/highlight。
+- 6 主题：graphite/violet/sage/ocean/sand/rose（graphite 现在用 macOS system blue `#007aff/#0a84ff`；默认仍是 violet）。
+- 无障碍：自绘按钮全部取消 `NoFocus` → StrongFocus；焦点环；App 级 `Cmd+,` / StandardKey.Preferences；菜单栏右键“设置”快捷键；点击/键盘焦点模式。
 
-`../DeepDive-Review-20261230/REPORT.md` 有完整证据与优先级分析（包含 14 组离线观察与界面截图）。仍遗留：
+### 4.4 自包含构建 / GitHub
 
-1. **会议旁白/未被叫到仍先抓屏上传**：`addressee_hint=uncertain` 时仍发送截图/AX 给模型，模型再 `not_addressed`；本机遥测 116 个带 gateway_ms 的看屏步骤里 52 个最终 not_addressed（口径不是误唤醒率，但截图已上传）。建议先本地/文本地址判断或更严格门控。
-2. **动作后验证与 completed 语义**：点击等动作返回成功但界面未变时 `verified=False` 仍能 `completed`；需要 AX/截图复核或显式标记未验证。
-3. **声纹模型缺失 fail-open**：`AdaptiveVoiceprintLock.evaluate` 在 `enabled=True` 但 extractor 缺失时返回 `disabled`，`is_strict_confirm("确认","disabled")` 为 True；发布前需要明确安全策略（缺模型时提示/拒绝或 UI 显式说明）。
-4. **对外发布形态**：`.app` 仍依赖仓库 `.venv` 绝对路径；ad-hoc linker-signed（`Info.plist` 未绑定、无 Team ID/Sealed Resources），无公证/自动更新；API Key 存 `model.json` 而非 Keychain；无脱敏诊断包导出；需要独立打包 + 正式签名 + Keychain + 真机回归门禁。
-5. **语音质量**：仍是停顿切句→ASR→模型→`say` 轮次式，打断依赖声纹/能量门限，没有系统 AEC；离真正电话式低延迟实时语音仍有差距。
-6. **仓库仍未提交**：所有上述改动都在工作区未 commit；`SESSION_HANDOFF.md` 本轮已重写；需要时再确认 diff 后提交。
+- `DeepDive.spec`：PyInstaller onedir + BUNDLE；打包 Qt/PyObjC/sherpa-onnx/PortAudio/FastAPI/模型/图标。
+- `scripts/frozen_entry.py`：冻结入口，`--deepdive-gateway` 启动 gateway 子进程，`--deepdive-selfcheck` 验证模块+文件；已实测复制到任意临时目录自包含运行（438MB，含模型）。
+- `scripts/app_entry.py` 支持 frozen 与原开发模式；gateway 子进程不向客户端传 API Key。
+- `.github/workflows/ci.yml`：离线全量测试。
+- `.github/workflows/release.yml`：tag `v*` / 手动触发，构建 arm64 `.app`、模型缓存、可选 Developer ID 签名 + notarize + staple DMG/ZIP + SHA256SUMS + Artifact + 仅签名 tag 创建 Release。
+- 文档：`docs/RELEASE.md`、`docs/AGENT_RUNTIME.md`、`docs/DESIGN.md`；中英文 README 已多次同步。
 
-## 5. 关键文件地图（本轮改动）
+## 5. 本轮 SwiftUI/macOS 视觉重构状态
 
-- `deepdive/client/app.py`：控制器（call 模式、路由、挂起/挂断、模型配置回调、菜单栏右键、主入口）
-- `deepdive/client/overlay.py`：Hub、CallWindow、ControlCenterWindow、Dock、PermissionGuide、自定义按钮/开关/趋势/波形、主题
-- `deepdive/client/audio.py`：`set_speaking` / barge-in / energy gate
-- `deepdive/config.py`：`model.json` 读写
-- `deepdive/protocol.py`：`ChatRequest` / `ModelConfigUpdate` / `ModelListRequest`
-- `deepdive/planner.py`、`deepdive/prompts.py`：`/api/chat` 快速回复与 prompt
-- `deepdive/server/app.py`：`/api/chat`、`/api/model`、`/api/models`
-- `scripts/build_app.sh`：原生 launcher + `/Applications` 安装
-- `design/logo/`、`deepdive/client/assets/`：品牌图标
-- `tests/test_p40.py` ~ `test_p44.py`：本轮回归测试
+### 5.1 参考的开源设计 skills / 资料
 
-## 6. 新会话建议起点
+已查证（star 为查询时）：
 
-1. 先跑全量离线测试确认 199 passed；`git status` 查看未提交改动（勿覆盖）。
-2. 如需继续优化，优先处理 §4 的 1/2/3（隐私门控、完成验证、声纹安全策略），再进入正式打包签名/Keychain。
-3. 任何改动后记得：重启 app + gateway、跑全量测试、必要时更新 `DeepDive-Review-20261230/REPORT.md`。
+| 来源 | Stars | 用途 |
+|---|---:|---|
+| `daveebbelaar/bama` → `skills/design/mac-design` (`SKILL.md`/`settings.md`/`design-rules.md`) | 2,378 | 主要依据：Apple 8 原则、Settings 工具栏 tabs + Grouped Form、无初始焦点、字号/间距/语义色/材料/无障碍 |
+| `github/awesome-copilot` → `skills/macos-golden-gate-design` | 42,574（整仓库） | 少嵌套卡片、内容面平静、材质克制、清晰 pane 边界 |
+| `ceorkm/macos-design-skill` | 185 | macOS 设计系统 token/布局 |
+| `Fanch-hui/Apple-design` → `macos-design` | 12 | 中文精确字号/间距/颜色/检查清单 |
+| `al1h3n/apple-skills` | 5 | HIG/Liquid Glass 规则 |
+| `time-attack/ada-swiftui-design` | 3 | Award 级工艺清单 |
+
+仅借鉴规范，不复制代码；完整来源与设计计划记录在 `docs/DESIGN.md`。
+
+### 5.2 已完成的视觉改造（未提交）
+
+- `deepdive/client/apple_style.py`：
+  - 语义 tokens：window `#f5f5f7/#1c1c1e`、surface `#ffffff/#2c2c2e`、surface2 `#f2f2f7/#3a3a3c`、label hierarchy `#1d1d1f/#f5f5f7`、secondary `#6e6e73/#a1a1a6`、separator、hover/pressed/selection/accent 派生。
+  - QSS bundles `control/hub/call/dock/permission` 追加在旧样式之后覆盖；无渐变、最小字号 10px、13px 正文、6pt 控件圆角、10pt 分组卡、14pt 浮层。
+- ControlCenter：
+  - 820pt 紧凑宽度/三页内容高度 `(452,676,580)`，min 760×440；工具栏 tabs（模型/通用/状态）随窗口标题切换；无初始焦点环（showEvent 将焦点给窗口）。
+  - 分组 Form 布局、字体字号提升、按钮/输入框语义样式、危险操作二次点击、API Base 去掉 `/chat/completions` 且不换行、滚动条现代细轨（无箭头线按钮）。
+  - 顶栏图标仍是 Unicode `↻`/`⚙`（不是 SF Symbols，待做）。
+- Hub：
+  - 半透明中性 Popover、分段 tabs、分组区、实心 accent 主按钮；combos 用细线 chevron 资源（无原生方形箭头）；滚动条细轨；空记忆居中；时间线按钮/重试/复制。
+- Modern numeric field `_NumberField`：
+  - `QDoubleSpinBox` 隐藏原生双三角箭头，圆角统一表面 + 右侧 `−` / `+` 独立步进按钮；支持范围/步长/小数/后缀/value/valueChanged；accent 焦点边框；边界按钮禁用；旧 SettingsWindow 也替换。
+- Toggle `_ToggleSwitch`：开启态改用当前 accent（石墨系统蓝），不再黑/白反色。
+- Call / Dock / Permission / TextInput：中性材质、系统红/绿/橙、accent 按钮、无旧紫色渐变；Call showEvent 重新应用主题（修复隐藏期间切主题旧 QSS），TextInput 中性材质 + accent focus ring。
+- 已离屏渲染检查（浅/深）：ControlCenter 模型/通用/状态、Hub 操作/记忆/设置、Call、Dock、PermissionGuide、TextInput。最新数字字段截图观感明显现代化。
+- **Overlay 自绘层语义化（已提交到工作区）**：`_surface/_ink/_border/_accent` 统一读 `apple_style.tokens`（中性 `#ffffff/#2c2c2e`，不再带主题紫调）；新增 `_semantic/_on_color/_surface2/_ink_soft/_overlay_fill`；`STATUS_COLORS` 改为 `status_color()`（系统绿/橙/红/灰 + 主题 accent）；状态胶囊、Callout 卡片（accent 圆环+箭头）、Annotation、Toast、红笔/绘制（系统红、语义 scrim）、Hint、`StopButtonWindow`、`ConfirmBarWindow`（accent 确认 + 中性取消）、`ControlBarWindow`（系统红停止、橙暂停、可读前景）全部改语义色。
+- **窗口内自绘控件语义化**：`_ToggleSwitch`、`_TrendWidget`（标签 8→10px）、`_WaveWidget`、`_ActionTile`、`_ValueRow`、`_ListRow`、`_SwitchRow` 使用语义 token（accent 轨道、inset 底、中性 hover/pressed、危险行系统红）。
+- **旧样式单一来源**：Call/Dock/Hub/Permission、ControlCenter 与旧 `SettingsWindow` 的 per-mode 渐变/硬编码 QSS 块全部删除，只保留 `apple_style.qss(...)` + 少量动态规则（combo 箭头资源、hub item view）；`overlay.py` 已无 `qlineargradient/qradialgradient`；Permission/CC 状态点颜色读 token。
+- **评审修复（P1）**：`_semantic()` 现在解析 `rgba(...)` token（`_token_color`），`scrim` 恢复约 40% 半透明；spotlight 之前因 `QColor("rgba(...)")` 无效变成纯黑遮罩，已修复并加像素回归。
+- **SF Symbols**：`_sf_symbol_pixmap()`（`NSImage.imageWithSystemSymbolName` → PNG → 着色 QPixmap，失败返回 None）；ControlCenter 顶栏 `↻`/`⚙` 用 `arrow.clockwise`/`gearshape`，带 Tooltip + 可访问名称 + `sfSymbol` 属性，非 macOS 回退文本字形。
+- **辅助功能运行态**：`apple_style.set_accessibility(...)` 缓存 Reduce Motion / Reduce Transparency / Increase Contrast；`refresh_accessibility_settings()` 通过 `NSWorkspace` 读取；`app.py` 启动读取并监听 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` + `colorSchemeChanged`。Reduce Motion 下 Hub 显示/隐藏无动画；Reduce Transparency 下 overlay surface 与 `window_alpha/surface_alpha/control_alpha` 变不透明；Increase Contrast 下文字/分隔线/描边加强。
+- **本轮新增测试**：`tests/test_p54.py`（自绘层/控件像素、无旧色/无渐变、窗口样式无旧紫/渐变、SF Symbols）、`tests/test_p55.py`（三个辅助功能开关与 Hub 动画降级）；`test_p30/test_p37` 更新为语义断言。全量 **271 passed**（评审后新增 spotlight 半透明遮罩、token 解析、SF Symbols 回退、无 AppKit 回退等回归）。
+
+### 5.3 剩余事项（本轮已完成 1~4 的代码部分，以下为仍待做）
+
+1. ~~Overlay 自绘层重构~~ ✅ 已完成（见 §5.2）。
+2. ~~旧 `_apply_theme` 渐变清理 / `SettingsWindow` 隔离~~ ✅ 已清理并注释为兼容测试保留；`TextInputWindow` 已中性材质。
+3. ~~SF Symbols 替换 CC 顶栏图标~~ ✅ 已完成。**仍未做**：真实 `NSVisualEffectView`/Liquid Glass 材质（当前是 Qt 半透明近似，文档已如实写明，非原生 SwiftUI）。
+4. ~~Reduce Motion / Reduce Transparency / Increase Contrast 监听与降级~~ ✅ 已完成。**仍未做**：
+   - 系统字号/动态字体缩放（Qt 当前固定 px 尺寸，未跟随 macOS 文字大小）；
+   - 全量 VoiceOver 标签/角色/顺序、Tab 焦点顺序、Esc/Return 语义在真实 mac 验证（离屏无法验证 VoiceOver）；
+   - Call/Dock 无显隐动画，Overlay 无需降级；已确认仅 Hub 有动画。
+5. **截图审计矩阵**：已离屏抽检 Overlay（浅/深）、CC 通用/状态（graphite/violet × 浅/深）、Hub 操作（graphite/violet × 浅/深）、Call/Dock/Permission/TextInput（浅/深）；**仍未做**：6 主题全量 × 全部状态（运行中/确认/静音/空/错误/长文本）、真机 Retina 1x/2x、多显示器、刘海避让、焦点环、减少透明度真机目视。
+6. **发布前剩余项（不阻塞 UI 本轮但记着）**：
+   - 没有 Apple Developer 证书，正式签名/公证/真实干净机器麦克风+TCC 回归尚未执行；`packaging/entitlements.plist` 已含 audio-input。
+   - Windows 适配暂缓；不触碰。
+   - 模型/运行时未做原生流式 tool calling/AEC（已有 ROI 视觉验证边界、ToolSpec timeout 仍非硬取消等低风险项）。
+7. **提交状态**：以上改动仍在工作区（未 commit/push）；提交前需 `git diff --stat` + 脱敏复核（`deepdive-publish-guard`）。
+
+## 6. 关键文件地图
+
+- `deepdive/client/apple_style.py`：**新增** SwiftUI 语义 tokens + QSS bundles + 辅助功能状态（Reduce Motion/Transparency/Increase Contrast）。
+- `deepdive/client/overlay.py`：Hub、ControlCenter、Call、Dock、PermissionGuide、TextInput、OverlayWindow 及其自绘层；`_NumberField`、`_ToggleSwitch`、`_TrendWidget`、`_WaveWidget`、`_ActionTile`、`_ValueRow`、`_ListRow`、`_SwitchRow`；`_sf_symbol_pixmap()`、`refresh_accessibility_settings()`。
+- `deepdive/client/themes.py`：6 套 Palette（graphite accent 改 system blue）。
+- `deepdive/client/app.py`：Mode/权限门控、Agent Runtime 接入回调、时间线事件、一次性授权/重试、会话持久化启用、隐私清除、窗口/菜单/快捷键创建、系统外观/辅助功能变化监听。
+- `deepdive/agent/`：Runtime/Profile/Policy/Tool/Session/Verifier。
+- `deepdive/client/memory.py`、`capture.py`、`audio.py`、`config.py`、`keychain.py`、`server/app.py`、`metrics.py`：见 §4。
+- `scripts/`：`build_release.sh`、`frozen_entry.py`、`sign_macos_app.sh`、`package_dmg.sh`、`notarize_macos.sh`、`download_models.py`。
+- `tests/test_p45.py` ~ `test_p55.py`：最近回归（Agent runtime/verifier/一次性授权/持久化/隐私名单/Apple 样式/Overlay 自绘层/SF Symbols/辅助功能运行态）。
+- `docs/DESIGN.md`、`docs/RELEASE.md`、`docs/AGENT_RUNTIME.md`：设计来源/发布/运行时说明。
+
+## 7. 新会话建议起点
+
+1. 读本文件 + `docs/DESIGN.md`；运行全量测试确认 **271 passed**；`git status --short --branch` 查看未提交的 12 个文件（不要覆盖/回退）。
+2. 剩余优先项：§5.3 第 4 项的 **系统字号/动态字体缩放**、**真机 VoiceOver/Tab/Esc**；第 5 项 **6 主题全量截图矩阵与真机 Retina/多显示器/刘海/减少透明度**。
+3. 每改一类界面：
+   - 离屏渲染 light/dark + 至少 graphite/violet 截图检查；
+   - 添加/更新视觉/交互回归（p53/p54/p55/p30 等）；
+   - 全量 271 项测试保持绿。
+4. 提交前：更新 `README.md` / `README.zh-CN.md` / `docs/DESIGN.md`（如实写 SwiftUI-style Qt，不写原生 SwiftUI 1:1）；复查 `git diff --stat` 与 `deepdive-publish-guard` 脱敏扫描；用户已授权时可 commit/push，但注意 `.env`/本机配置/模型绝不能被 add。
+5. 不要重启或杀死用户正在运行的 App，除非先确认/用户允许；偏重离屏验证。

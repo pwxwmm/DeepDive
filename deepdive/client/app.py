@@ -68,6 +68,7 @@ from .overlay import (
     PermissionGuideWindow,
     ControlCenterWindow,
     StopButtonWindow,
+    refresh_accessibility_settings,
     theme_is_light,
 )
 from . import brand, permissions
@@ -4151,9 +4152,54 @@ def main() -> int:
     ink_state = InkState()
     bridge = OverlayBridge()
     try:
-        app.styleHints().colorSchemeChanged.connect(lambda *_: bridge.theme_changed.emit(theme_is_light()))
+        refresh_accessibility_settings()
     except Exception:
         pass
+
+    def _on_system_display_changed(*_args: Any) -> None:
+        try:
+            refresh_accessibility_settings()
+        except Exception:
+            pass
+        try:
+            bridge.theme_changed.emit(theme_is_light())
+        except Exception:
+            pass
+
+    try:
+        app.styleHints().colorSchemeChanged.connect(_on_system_display_changed)
+    except Exception:
+        pass
+    a11y_cleanup = None
+    try:
+        from AppKit import NSNotificationCenter, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+        from Foundation import NSOperationQueue
+
+        # Reduce Motion / Reduce Transparency / Increase Contrast changes.
+        # The returned PyObjC token is retained by the closure below; the
+        # observer is removed on quit so a future refactor of main() cannot
+        # leak a dangling callback.
+        a11y_observer = NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+            None,
+            NSOperationQueue.mainQueue(),
+            lambda _note: _on_system_display_changed(),
+        )
+
+        def _remove_a11y_observer(*_args: Any, _token: Any = a11y_observer, _center: Any = NSNotificationCenter) -> None:
+            try:
+                _center.defaultCenter().removeObserver_(_token)
+            except Exception:
+                pass
+
+        a11y_cleanup = _remove_a11y_observer if a11y_observer is not None else None
+    except Exception:
+        a11y_cleanup = None
+    if a11y_cleanup is not None:
+        try:
+            app.aboutToQuit.connect(a11y_cleanup)
+        except Exception:
+            a11y_cleanup = None
     overlay = OverlayWindow(ink_state, bridge, show_status=False, connect_status_toggle=False)
     stop_button = StopButtonWindow(bridge)
     confirm_bar = ConfirmBarWindow(bridge)

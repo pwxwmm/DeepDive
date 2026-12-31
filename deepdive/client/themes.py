@@ -48,9 +48,9 @@ class Palette:
 
 THEMES: dict[str, Palette] = {
     "graphite": Palette(
-        "graphite", "石墨", "#fafafcff", "#1c1c1eff", "#1d1d1fff", "#f5f5f7ff",
+        "graphite", "石墨", "#f5f5f7ff", "#1c1c1eff", "#1d1d1fff", "#f5f5f7ff",
         "#282d3a33", "#ffffff2e", "#6e6e73ff", "#98989dff",
-        "#1d1d1fff", "#f5f5f7ff", "#3a3a3cff", "#d1d1d6ff",
+        "#007affff", "#0a84ffff", "#0062ccff", "#409cffff",
     ),
     "violet": Palette(
         "violet", "暮光紫", "#faf8ffff", "#1e1c2aff", "#1c1a26ff", "#f5f3ffff",

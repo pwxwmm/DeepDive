@@ -1,6 +1,7 @@
 """PySide6 transparent overlay for DeepDive: red pen ink, callout cards, status pill."""
 from __future__ import annotations
 
+import logging
 import math
 import queue
 import threading
@@ -27,6 +28,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QIcon,
     QPainter,
     QPainterPath,
     QPen,
@@ -34,6 +36,7 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -48,6 +51,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -57,7 +61,16 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import CONFIG, save_prefs
 from . import autostart, brand, permissions
+from . import apple_style as _apple_style
+from .apple_style import (
+    on_color as apple_on_color,
+    qss as apple_style_qss,
+    rgba as apple_rgba,
+    tokens as apple_style_tokens,
+)
 from .themes import THEME_LABELS, THEME_ORDER, palette as named_palette
+
+log = logging.getLogger("deepdive.client")
 
 
 def _enable_native_shadow(widget: QWidget) -> None:
@@ -84,8 +97,55 @@ def _brand_pixmap(size: int) -> QPixmap:
         return pm.scaled(int(size), int(size), Qt.KeepAspectRatio, Qt.SmoothTransformation)
     except Exception:
         out = QPixmap(int(size), int(size))
-        out.fill(QColor(58, 124, 255))
+        out.fill(QColor("#007aff"))
         return out
+
+
+def _sf_symbol_pixmap(name: str, size: int = 16, color: QColor | None = None) -> QPixmap | None:
+    """Render a macOS SF Symbol as a tinted QPixmap; returns None off-macOS.
+
+    Uses ``NSImage.imageWithSystemSymbolName`` (macOS 11+) and converts the
+    template image to PNG bytes, then tints it with Qt's SourceIn composition.
+    """
+    try:
+        from AppKit import NSBitmapImageRep, NSImage, NSPNGFileType
+
+        image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(str(name), None)
+        if image is None:
+            return None
+        try:
+            from AppKit import NSImageSymbolConfiguration
+
+            cfg = NSImageSymbolConfiguration.configurationWithPointSize_weight_(float(size), 0.0)
+            image = image.imageWithSymbolConfiguration_(cfg) or image
+        except Exception:
+            pass
+        tiff = image.TIFFRepresentation()
+        if tiff is None:
+            return None
+        rep = NSBitmapImageRep.imageRepWithData_(tiff)
+        if rep is None:
+            return None
+        png = rep.representationUsingType_properties_(NSPNGFileType, {})
+        if png is None:
+            return None
+        raw = bytes(png)
+        source = QPixmap()
+        if not source.loadFromData(raw, "PNG") or source.isNull():
+            return None
+        tint = QColor(color) if color is not None else QColor("#1d1d1f")
+        out = QPixmap(source.size())
+        out.fill(Qt.transparent)
+        painter = QPainter(out)
+        try:
+            painter.drawPixmap(0, 0, source)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            painter.fillRect(out.rect(), tint)
+        finally:
+            painter.end()
+        return out
+    except Exception:
+        return None
 
 
 def _ui_font(pixel_size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -141,28 +201,143 @@ def _palette() -> Any:
     return named_palette(str(getattr(CONFIG, "theme_name", "violet") or "violet"))
 
 
+def refresh_accessibility_settings() -> dict[str, bool]:
+    """Read macOS Accessibility display preferences into the cached flags.
+
+    Covers Reduce Motion, Reduce Transparency and Increase Contrast. Missing
+    AppKit (or any error) leaves the flags at their previous/default values.
+    """
+    values: dict[str, bool] = {}
+    try:
+        from AppKit import NSWorkspace
+
+        workspace = NSWorkspace.sharedWorkspace()
+        values["reduce_motion"] = bool(workspace.accessibilityDisplayShouldReduceMotion())
+        values["reduce_transparency"] = bool(workspace.accessibilityDisplayShouldReduceTransparency())
+        values["increase_contrast"] = bool(workspace.accessibilityDisplayShouldIncreaseContrast())
+    except Exception as exc:
+        log.debug("accessibility display settings unavailable: %s", type(exc).__name__)
+        values = {}
+    if values:
+        _apple_style.set_accessibility(**values)
+    return _apple_style.accessibility()
+
+
+def reduce_motion() -> bool:
+    return _apple_style.reduce_motion()
+
+
+def reduce_transparency() -> bool:
+    return _apple_style.reduce_transparency()
+
+
+def increase_contrast() -> bool:
+    return _apple_style.increase_contrast()
+
+
+def _theme_name() -> str:
+    return str(getattr(CONFIG, "theme_name", "violet") or "violet")
+
+
+def _sem_tokens(light: bool | None = None) -> dict[str, str]:
+    """Apple semantic tokens for the current (or requested) appearance."""
+    return apple_style_tokens(_is_light() if light is None else bool(light), _theme_name())
+
+
+def _token_color(spec: str) -> tuple[QColor, int]:
+    """Parse an ``#rrggbb`` or ``rgba(r,g,b,a)`` token into (colour, embedded alpha)."""
+    text = str(spec or "").strip()
+    if text.startswith("rgba(") and text.endswith(")"):
+        try:
+            parts = [p.strip() for p in text[5:-1].split(",")]
+            r, g, b = (int(round(float(parts[i]))) for i in range(3))
+            raw_alpha = float(parts[3])
+            embedded = int(round(raw_alpha * 255)) if raw_alpha <= 1.0 else int(round(raw_alpha))
+            return QColor(r, g, b), max(0, min(255, embedded))
+        except Exception:
+            pass
+    color = QColor(text)
+    if color.isValid():
+        return color, 255
+    # Never fall back to opaque black: use a visible sentinel so a bad token
+    # cannot silently blank out user content (e.g. spotlight scrim).
+    return QColor("#ff00ff"), 255
+
+
+def _semantic(key: str, alpha: int = 255, *, light: bool | None = None) -> QColor:
+    """Resolve a named semantic colour (red/green/orange/gray/accent/on_accent...).
+
+    ``alpha`` scales the colour's own alpha (tokens such as ``scrim`` carry
+    an embedded translucency; hex tokens behave as fully opaque at 255).
+    """
+    tokens = _sem_tokens(light)
+    color, embedded = _token_color(tokens.get(key, tokens["text"]))
+    final_alpha = int(round(embedded * max(0, min(255, int(alpha))) / 255.0))
+    color.setAlpha(max(0, min(255, final_alpha)))
+    return color
+
+
+def _on_color(background: QColor | str) -> QColor:
+    """Readable foreground for a filled semantic control (label or white)."""
+    value = background.name() if isinstance(background, QColor) else str(background)
+    return QColor(apple_on_color(value))
+
+
 def _surface(alpha: int = 236) -> QColor:
-    color = QColor(_palette().surface(_is_light()))
+    """Neutral macOS grouped surface (SwiftUI ``Color(.windowBackground)``-like).
+
+    Under macOS Reduce Transparency the surface is drawn fully opaque.
+    """
+    color = QColor(_sem_tokens()["surface"])
+    a = 255 if reduce_transparency() else alpha
+    color.setAlpha(max(0, min(255, int(a))))
+    return color
+
+
+def _surface2(alpha: int = 255) -> QColor:
+    color = QColor(_sem_tokens()["surface2"])
     color.setAlpha(max(0, min(255, int(alpha))))
     return color
 
 
+def _overlay_fill(pressed: bool = False) -> QColor:
+    """Neutral hover/pressed wash (black in light, white in dark)."""
+    if _is_light():
+        color = QColor(0, 0, 0, 26 if pressed else 14)
+    else:
+        color = QColor(255, 255, 255, 36 if pressed else 20)
+    return color
+
+
 def _ink(alpha: int = 255) -> QColor:
-    color = QColor(_palette().ink(_is_light()))
+    color = QColor(_sem_tokens()["text"])
+    color.setAlpha(max(0, min(255, int(alpha))))
+    return color
+
+
+def _ink_soft(alpha: int = 255) -> QColor:
+    color = QColor(_sem_tokens()["text2"])
     color.setAlpha(max(0, min(255, int(alpha))))
     return color
 
 
 def _border(alpha: int = 46) -> QColor:
-    color = QColor(_palette().border(_is_light()))
-    color.setAlpha(max(0, min(255, int(alpha) + (20 if _is_light() else 0))))
+    """Hairline separator: opaque-ish neutral at the requested 0..255 strength.
+
+    ``alpha=46`` matches Apple's light separator (``#3c3c43`` at 18%).
+    """
+    light = _is_light()
+    color = QColor("#3c3c43" if light else "#ffffff")
+    strength = alpha if light else int(round(alpha * 0.9))
+    if increase_contrast():
+        # Increase Contrast: hairlines roughly double in weight.
+        strength = int(round(strength * 1.9))
+    color.setAlpha(max(0, min(255, int(strength))))
     return color
 
 
 def _accent(alpha: int = 255, *, hover: bool = False) -> QColor:
-    light = _is_light()
-    value = _palette().accent_hover(light) if hover else _palette().accent(light)
-    color = QColor(value)
+    color = QColor(_sem_tokens()["accent_hover" if hover else "accent"])
     color.setAlpha(max(0, min(255, int(alpha))))
     return color
 
@@ -518,15 +693,20 @@ def format_agent_activity(events: list[dict[str, Any]], limit: int = 5) -> list[
     return lines[-max(1, int(limit)):]
 
 
-STATUS_COLORS = {
-    "listening": QColor(48, 209, 88),
-    "speech": QColor(255, 159, 10),
-    "thinking": QColor(255, 159, 10),
-    "executing": QColor(140, 109, 255),
-    "steering": QColor(255, 159, 10),
-    "sleeping": QColor(140, 140, 150),
-    "error": QColor(255, 69, 58),
-}
+def status_color(key: str, *, light: bool | None = None) -> QColor:
+    """SwiftUI semantic status colours: system green/orange/red/gray + accent."""
+    tokens = _sem_tokens(light)
+    if key == "listening":
+        return QColor(tokens["green"])
+    if key in ("speech", "thinking", "steering"):
+        return QColor(tokens["orange"])
+    if key == "executing":
+        return QColor(tokens["accent"])
+    if key == "sleeping":
+        return QColor(tokens["gray"])
+    if key == "error":
+        return QColor(tokens["red"])
+    return QColor(tokens["green"])
 
 
 class OverlayWindow(QWidget):
@@ -797,15 +977,16 @@ class OverlayWindow(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
 
-        # 1) ink strokes
-        pen = QPen(QColor(255, 45, 60), 6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        # 1) ink strokes (system red)
+        ink_red = _semantic("red")
+        pen = QPen(ink_red, 6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         for stroke in self.ink_state.snapshot():
             pts = self._scaled_pts(stroke)
             if len(pts) >= 2:
                 painter.drawPolyline(QPolygonF(pts))
-                painter.setBrush(QBrush(QColor(255, 45, 60)))
+                painter.setBrush(QBrush(ink_red))
                 painter.drawEllipse(pts[0], 5.0, 5.0)
                 painter.setBrush(Qt.NoBrush)
         if self._current_stroke:
@@ -858,7 +1039,7 @@ class OverlayWindow(QWidget):
         fg_soft = QColor(fg_color.red(), fg_color.green(), fg_color.blue(), 235)
 
         if circle:
-            pen = QPen(QColor(255, 110, 90, 235), 3.2)
+            pen = QPen(_accent(235), 3.0)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawEllipse(QPointF(tx, ty), 38.0, 38.0)
@@ -868,7 +1049,6 @@ class OverlayWindow(QWidget):
         title_font = QFont("PingFang SC", 14)
         title_font.setBold(True)
         body_font = QFont("PingFang SC", 12)
-        title_metrics = QFontMetrics(title_font)
         body_metrics = QFontMetrics(body_font)
         text_rect = body_metrics.boundingRect(
             QRect(0, 0, int(card_w - pad * 2), 1000), int(Qt.TextWordWrap), text
@@ -887,8 +1067,8 @@ class OverlayWindow(QWidget):
         cy = max(10.0, min(h - card_h - 10.0, ty - card_h / 2.0))
         card_rect = QRectF(cx, cy, card_w, card_h)
 
-        # arrow from card edge to target
-        arrow_pen = QPen(QColor(150, 124, 255, 235), 2.6)
+        # arrow from card edge to target (theme accent)
+        arrow_pen = QPen(_accent(235), 2.4)
         painter.setPen(arrow_pen)
         path = QPainterPath()
         start_y = max(cy + 20.0, min(cy + card_h - 20.0, ty))
@@ -903,7 +1083,7 @@ class OverlayWindow(QWidget):
         size = 9.0
         p1 = QPointF(tx - size * math.cos(ang - 0.45), ty - size * math.sin(ang - 0.45))
         p2 = QPointF(tx - size * math.cos(ang + 0.45), ty - size * math.sin(ang + 0.45))
-        painter.setBrush(QBrush(QColor(150, 124, 255, 235)))
+        painter.setBrush(QBrush(_accent(235)))
         painter.setPen(Qt.NoPen)
         painter.drawPolygon(QPolygonF([QPointF(tx, ty), p1, p2]))
 
@@ -932,7 +1112,7 @@ class OverlayWindow(QWidget):
         else:
             ex, ey = x + 70.0, y + 40.0
         shape = str(d.get("shape") or "arrow").lower()
-        color = self._parse_color(d.get("color"), QColor(255, 59, 48, 235), 235)
+        color = self._parse_color(d.get("color"), _semantic("red", 235), 235)
         pen = QPen(color, 4.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
@@ -996,11 +1176,11 @@ class OverlayWindow(QWidget):
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(color))
             painter.drawEllipse(center, radius, radius)
-            painter.setPen(QColor(255, 255, 255))
+            painter.setPen(_on_color(color))
             painter.setFont(_ui_font(max(10, int(radius * 0.75)), QFont.Weight.Bold))
             painter.drawText(QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2), Qt.AlignCenter, label)
         elif shape == "spotlight":
-            shade = QColor(12, 14, 20, 92)
+            shade = _semantic("scrim", 255)  # token carries its own ~40% alpha
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(shade))
             painter.drawRect(QRectF(0, 0, w, max(0.0, rect.top())))
@@ -1057,12 +1237,12 @@ class OverlayWindow(QWidget):
         tw = fm.horizontalAdvance(label) + 16
         th = fm.height() + 8
         rect = QRectF(x + 14, y - th - 8, tw, th)
-        painter.setPen(QPen(QColor(255, 90, 70, 220), 1.6))
+        painter.setPen(QPen(_semantic("red", 220), 1.6))
         painter.setBrush(QBrush(_surface(225)))
         painter.drawRoundedRect(rect, 8.0, 8.0)
         painter.setPen(_ink(255))
         painter.drawText(rect, Qt.AlignCenter, label)
-        painter.setBrush(QBrush(QColor(255, 90, 70, 230)))
+        painter.setBrush(QBrush(_semantic("red", 230)))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(x, y), 6.0, 6.0)
 
@@ -1085,7 +1265,7 @@ class OverlayWindow(QWidget):
         rect = QRectF(x, y, tw, th)
         painter.setPen(QPen(_border(46), 1.0))
         painter.setBrush(QBrush(_surface(232)))
-        painter.drawRoundedRect(rect, 16.0, 16.0)
+        painter.drawRoundedRect(rect, 14.0, 14.0)
         painter.setPen(_ink(240))
         painter.drawText(QRectF(x + 18.0, y + 9.0, tw - 36.0, th - 18.0), Qt.TextWordWrap | Qt.AlignCenter, text)
 
@@ -1097,7 +1277,7 @@ class OverlayWindow(QWidget):
         fm = QFontMetrics(font)
         tw = fm.horizontalAdvance(text) + 32
         rect = QRectF((w - tw) / 2.0, 16.0, tw, 34.0)
-        painter.setPen(QPen(QColor(255, 90, 70, 190), 1.2))
+        painter.setPen(QPen(_semantic("red", 190), 1.2))
         painter.setBrush(QBrush(_surface(228)))
         painter.drawRoundedRect(rect, 17.0, 17.0)
         painter.setPen(_ink(255))
@@ -1118,7 +1298,7 @@ class OverlayWindow(QWidget):
         painter.setPen(QPen(_border(36), 1.0))
         painter.setBrush(QBrush(_surface(190)))
         painter.drawRoundedRect(rect, 14.0, 14.0)
-        color = STATUS_COLORS.get(self._status_key, STATUS_COLORS["listening"])
+        color = status_color(self._status_key)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(color))
         painter.drawEllipse(QPointF(rect.x() + 14.0, rect.center().y()), 4.0, 4.0)
@@ -1195,12 +1375,12 @@ class StopButtonWindow(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        painter.setPen(QPen(_border(54), 1.0))
+        painter.setPen(QPen(_border(46), 1.0))
         painter.setBrush(QBrush(_surface(236)))
         painter.drawRoundedRect(rect, 18.0, 18.0)
-        # red stop square
+        # system-red stop square
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(255, 69, 58)))
+        painter.setBrush(QBrush(_semantic("red")))
         painter.drawRoundedRect(QRectF(16.0, 12.0, 12.0, 12.0), 3.0, 3.0)
         font = QFont("PingFang SC", 12)
         font.setBold(True)
@@ -1289,15 +1469,16 @@ class ConfirmBarWindow(QWidget):
         half = self.width() / 2.0
         confirm_rect = QRectF(2, 2, half - 4, self.height() - 4)
         cancel_rect = QRectF(half + 2, 2, half - 4, self.height() - 4)
-        painter.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
-        painter.setBrush(QBrush(QColor(28, 150, 88, 240)))
+        # Confirm: filled accent (macOS default push button). Cancel: neutral surface.
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(_accent()))
         painter.drawRoundedRect(confirm_rect, 16.0, 16.0)
-        painter.setPen(QColor(255, 255, 255))
+        painter.setPen(_semantic("on_accent"))
         painter.drawText(confirm_rect, Qt.AlignCenter, "确认执行")
-        painter.setPen(QPen(QColor(255, 90, 80, 150), 1.2))
+        painter.setPen(QPen(_border(46), 1.0))
         painter.setBrush(QBrush(_surface(235)))
         painter.drawRoundedRect(cancel_rect, 16.0, 16.0)
-        painter.setPen(QColor(180, 40, 30) if _is_light() else QColor(255, 220, 216))
+        painter.setPen(_ink(255))
         painter.drawText(cancel_rect, Qt.AlignCenter, "取消")
         painter.end()
 
@@ -1449,23 +1630,28 @@ class ControlBarWindow(QWidget):
             painter.setRenderHint(QPainter.Antialiasing, True)
             rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
             painter.setPen(QPen(_border(46), 1.0))
-            painter.setBrush(QBrush(_surface(205)))
+            painter.setBrush(QBrush(_surface(222)))
             painter.drawRoundedRect(rect, 20.0, 20.0)
             margin = 8.0
             n = len(self.BUTTONS)
             bw = (self.width() - margin * 2) / n
             font = QFont("PingFang SC", 11)
             painter.setFont(font)
+            stop_fill = _semantic("red", 225)
+            pause_fill = _semantic("orange", 225)
             for i, (key, label) in enumerate(self.BUTTONS):
                 cell = QRectF(margin + i * bw, 4.0, bw, self.height() - 8.0)
+                text_color = _ink(235)
                 if key == "stop":
                     painter.setPen(Qt.NoPen)
-                    painter.setBrush(QBrush(QColor(255, 69, 58, 215)))
+                    painter.setBrush(QBrush(stop_fill))
                     painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 14.0, 14.0)
+                    text_color = _on_color(stop_fill)
                 elif key == "pause" and self._paused:
                     painter.setPen(Qt.NoPen)
-                    painter.setBrush(QBrush(QColor(255, 159, 10, 220)))
+                    painter.setBrush(QBrush(pause_fill))
                     painter.drawRoundedRect(cell.adjusted(3, 3, -3, -3), 14.0, 14.0)
+                    text_color = _on_color(pause_fill)
                 elif key == "end":
                     painter.setPen(QPen(_border(36), 1.0))
                     painter.setBrush(Qt.NoBrush)
@@ -1474,11 +1660,109 @@ class ControlBarWindow(QWidget):
                     painter.setPen(QPen(_border(28), 1.0))
                     xline = margin + i * bw
                     painter.drawLine(QPointF(xline, 10.0), QPointF(xline, self.height() - 10.0))
-                text_color = QColor(255, 255, 255) if key == "stop" else _ink(235)
                 painter.setPen(text_color)
                 painter.drawText(cell, Qt.AlignCenter, label)
         finally:
             painter.end()
+
+
+class _NumberField(QFrame):
+    """Modern SwiftUI-style numeric field: clean value + compact -/+ steppers.
+
+    Replaces the dated Qt spinbox double-triangle arrows with the same
+    interaction model tests already expect (setValue/value/setRange/valueChanged).
+    """
+
+    valueChanged = Signal(float)
+
+    def __init__(self, *, decimals: int = 0) -> None:
+        super().__init__()
+        self.setObjectName("numField")
+        self.setFixedHeight(28)
+        self.setFocusPolicy(Qt.StrongFocus)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._spin = QDoubleSpinBox(self)
+        self._spin.setObjectName("numEdit")
+        self._spin.setDecimals(int(decimals))
+        self._spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._spin.setFrame(False)
+        self._spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._spin.setFixedHeight(26)
+        self._spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._spin.installEventFilter(self)
+        layout.addWidget(self._spin, 1)
+        self._minus = QPushButton("−")
+        self._minus.setObjectName("numStepBtn")
+        self._minus.setFixedSize(24, 26)
+        self._minus.setCursor(Qt.PointingHandCursor)
+        self._minus.setFocusPolicy(Qt.ClickFocus)
+        self._minus.setAccessibleName("减少数值")
+        self._minus.clicked.connect(lambda: self._step(-1))
+        layout.addWidget(self._minus)
+        self._plus = QPushButton("+")
+        self._plus.setObjectName("numStepBtn")
+        self._plus.setFixedSize(24, 26)
+        self._plus.setCursor(Qt.PointingHandCursor)
+        self._plus.setFocusPolicy(Qt.ClickFocus)
+        self._plus.setAccessibleName("增加数值")
+        self._plus.clicked.connect(lambda: self._step(1))
+        layout.addWidget(self._plus)
+        self.setFocusProxy(self._spin)
+        self._spin.valueChanged.connect(self._on_spin_changed)
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:
+        if watched is self._spin and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            focused = event.type() == QEvent.Type.FocusIn
+            self.setProperty("focused", bool(focused))
+            try:
+                self.style().unpolish(self)
+                self.style().polish(self)
+                self.update()
+            except Exception:
+                pass
+        return super().eventFilter(watched, event)
+
+    def _on_spin_changed(self, value: float) -> None:
+        self._sync_buttons()
+        self.valueChanged.emit(float(value))
+
+    def _sync_buttons(self) -> None:
+        val = self._spin.value()
+        self._minus.setEnabled(val > self._spin.minimum())
+        self._plus.setEnabled(val < self._spin.maximum())
+
+    def _step(self, direction: int) -> None:
+        self.setValue(self._spin.value() + self._spin.singleStep() * float(direction))
+
+    def setRange(self, lo: float, hi: float) -> None:
+        self._spin.setRange(float(lo), float(hi))
+        self._sync_buttons()
+
+    def setSingleStep(self, step: float) -> None:
+        self._spin.setSingleStep(float(step))
+
+    def setDecimals(self, decimals: int) -> None:
+        self._spin.setDecimals(int(decimals))
+
+    def setSuffix(self, suffix: str) -> None:
+        self._spin.setSuffix(str(suffix))
+
+    def setValue(self, value: float) -> None:
+        self._spin.setValue(float(value))
+
+    def value(self) -> float:
+        return float(self._spin.value())
+
+    def minimum(self) -> float:
+        return float(self._spin.minimum())
+
+    def maximum(self) -> float:
+        return float(self._spin.maximum())
+
+    def lineEdit(self) -> Any:
+        return self._spin.lineEdit()
 
 
 class _ToggleSwitch(QCheckBox):
@@ -1497,19 +1781,17 @@ class _ToggleSwitch(QCheckBox):
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            light = _is_light()
             w, h = self.width(), self.height()
             checked = self.isChecked()
+            knob = QColor(255, 255, 255)
             if checked:
-                track = QColor(29, 29, 31) if light else QColor(245, 245, 247)
-                knob = QColor(255, 255, 255) if light else QColor(29, 29, 31)
-                if self.isDown():
-                    track = QColor(67, 67, 70) if light else QColor(209, 209, 214)
+                # macOS SwiftUI Toggle uses the selected accent colour for the on track.
+                track = _accent(hover=True) if self.isDown() else _accent()
             else:
-                track = QColor(209, 209, 214) if light else QColor(72, 72, 74)
-                knob = QColor(255, 255, 255)
+                tokens = _sem_tokens()
+                track = QColor(tokens["fill"])
                 if self.isDown():
-                    track = QColor(174, 174, 178) if light else QColor(99, 99, 102)
+                    track = QColor(tokens["separator"])
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(track))
             p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), h / 2.0, h / 2.0)
@@ -1557,10 +1839,12 @@ class ControlCenterWindow(QWidget):
         self._fetching_models = False
         self._last_models_fetch_key: tuple[str, str] | None = None
         self._appearance_order = ["auto", "light", "dark"]
-        self.setWindowTitle("DeepDive")
+        self._page_titles = ("模型", "通用", "状态")
+        self._page_heights = (452, 676, 580)
+        self.setWindowTitle("模型 - DeepDive")
         self.setObjectName("cpRoot")
-        self.setMinimumSize(900, 640)
-        self.resize(1040, 700)
+        self.setMinimumSize(760, 440)
+        self.resize(820, self._page_heights[0])
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1606,6 +1890,9 @@ class ControlCenterWindow(QWidget):
         self.btn_top_refresh.setCursor(Qt.PointingHandCursor)
         self.btn_top_refresh.setFocusPolicy(Qt.StrongFocus)
         self.btn_top_refresh.setToolTip("刷新当前页面")
+        self.btn_top_refresh.setAccessibleName("刷新当前页面")
+        self.btn_top_refresh.setProperty("sfSymbol", "arrow.clockwise")
+        self.btn_top_refresh.setProperty("sfFallback", "↻")
         self.btn_top_refresh.clicked.connect(self._refresh_current)
         th.addWidget(self.btn_top_refresh)
         self.btn_top_settings = QPushButton("⚙")
@@ -1614,6 +1901,9 @@ class ControlCenterWindow(QWidget):
         self.btn_top_settings.setCursor(Qt.PointingHandCursor)
         self.btn_top_settings.setFocusPolicy(Qt.StrongFocus)
         self.btn_top_settings.setToolTip("打开通用设置")
+        self.btn_top_settings.setAccessibleName("打开通用设置")
+        self.btn_top_settings.setProperty("sfSymbol", "gearshape")
+        self.btn_top_settings.setProperty("sfFallback", "⚙")
         self.btn_top_settings.clicked.connect(lambda: self._switch_tab(1))
         th.addWidget(self.btn_top_settings)
         root.addWidget(topbar)
@@ -1690,7 +1980,7 @@ class ControlCenterWindow(QWidget):
         cb.setFixedWidth(360)
         return cb
 
-    def _row(self, label: str, widget: QWidget, height: int = 44) -> QWidget:
+    def _row(self, label: str, widget: QWidget, height: int = 38) -> QWidget:
         row = QFrame()
         row.setObjectName("cpRow")
         row.setFixedHeight(height)
@@ -1899,32 +2189,31 @@ class ControlCenterWindow(QWidget):
         self.private_apps_edit.setPlaceholderText("应用名，逗号分隔")
         self.private_apps_edit.setToolTip("额外永不截屏/不读 AX 的应用名，例如：MyBankApp, 私密记事本；内置密码管理器/无痕窗口始终屏蔽")
         self.private_apps_edit.setAccessibleName("额外隐私应用列表")
-        self.cursor_speed = QDoubleSpinBox()
+        self.cursor_speed = _NumberField(decimals=2)
         self.cursor_speed.setRange(0.25, 4.0)
         self.cursor_speed.setSingleStep(0.25)
-        self.cursor_speed.setDecimals(2)
         self.cursor_speed.setSuffix(" ×")
         self.click_animate = _ToggleSwitch()
-        self.click_hover = QSpinBox()
+        self.click_hover = _NumberField()
         self.click_hover.setRange(0, 500)
         self.click_hover.setSingleStep(5)
         self.click_hover.setSuffix(" ms")
         self.stream_enabled = _ToggleSwitch()
-        self.stream_interval = QSpinBox()
+        self.stream_interval = _NumberField()
         self.stream_interval.setRange(200, 5000)
         self.stream_interval.setSingleStep(50)
         self.stream_interval.setSuffix(" ms")
-        self.image_width = QSpinBox()
+        self.image_width = _NumberField()
         self.image_width.setRange(800, 2560)
         self.image_width.setSingleStep(80)
         self.image_width.setSuffix(" px")
-        self.jpeg_quality = QSpinBox()
+        self.jpeg_quality = _NumberField()
         self.jpeg_quality.setRange(20, 95)
         self.show_status = _ToggleSwitch()
         self.show_control_bar = _ToggleSwitch()
         for w in (self.cursor_speed, self.click_hover, self.stream_interval, self.image_width, self.jpeg_quality):
             w.setFixedHeight(28)
-            w.setFixedWidth(112)
+            w.setFixedWidth(132)
         rows = (
             ("语音朗读回复", self.voice),
             ("外观", self.appearance_btn),
@@ -1986,7 +2275,7 @@ class ControlCenterWindow(QWidget):
             v = QLabel("—")
             v.setObjectName("cpRowValue")
             v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            v.setWordWrap(True)
+            v.setWordWrap(False)
             rl.addWidget(k)
             rl.addStretch(1)
             rl.addWidget(v)
@@ -2059,9 +2348,16 @@ class ControlCenterWindow(QWidget):
     def _switch_tab(self, idx: int) -> None:
         idx = max(0, min(int(idx), self.stack.count() - 1))
         self._tab_idx = idx
+        self.setWindowTitle(f"{self._page_titles[idx]} - DeepDive")
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate(self._nav_buttons):
             b.setChecked(i == idx)
+            b.clearFocus()
+        if not self.isMaximized():
+            try:
+                self.resize(max(820, self.width()), self._page_heights[idx])
+            except Exception:
+                pass
         if idx == 0 and not getattr(self, "_model_loaded_for_present", False):
             self._load_remote()
         elif idx == 1:
@@ -2189,6 +2485,8 @@ class ControlCenterWindow(QWidget):
     # -- native chrome / theme --------------------------------------------
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        # SwiftUI Settings opens without an initial focus ring; Tab/click starts it.
+        QTimer.singleShot(0, lambda: (self.setFocusPolicy(Qt.StrongFocus), self.setFocus(Qt.OtherFocusReason)))
         try:
             if QApplication.platformName() == "cocoa":
                 import objc
@@ -2219,123 +2517,38 @@ class ControlCenterWindow(QWidget):
             except Exception:
                 pass
 
+    def _refresh_icon_buttons(self) -> None:
+        """Use native SF Symbols when available, with a text-glyph fallback."""
+        for attr in ("btn_top_refresh", "btn_top_settings"):
+            btn = getattr(self, attr, None)
+            if btn is None:
+                continue
+            symbol = str(btn.property("sfSymbol") or "")
+            fallback = str(btn.property("sfFallback") or btn.text())
+            pixmap = _sf_symbol_pixmap(symbol, 15, _ink_soft()) if symbol else None
+            if pixmap is not None and not pixmap.isNull():
+                btn.setIcon(QIcon(pixmap))
+                btn.setIconSize(pixmap.size())
+                btn.setText("")
+            else:
+                btn.setIcon(QIcon())
+                btn.setText(fallback)
+
     def _apply_theme(self) -> None:
         try:
             self.brand_icon.setPixmap(self._mono_brand_pixmap(22))
         except Exception:
             pass
-        if _is_light():
-            self.setStyleSheet(
-                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; font-size: 12px; color: #1d1d1f; }"
-                "QWidget#cpRoot, QWidget#cpContent, QWidget#cpTopBar { background: #f5f5f7; }"
-                "QLabel#cpBrandIcon { background: transparent; }"
-                "QLabel#cpBrandTitle { font-size: 14px; font-weight: 600; color: #1d1d1f; background: transparent; }"
-                "QPushButton#cpTopTab { background: transparent; border: none; border-radius: 9px; padding: 4px 15px; font-size: 12px; font-weight: 500; color: #86868b; }"
-                "QPushButton#cpTopTab:hover { color: #1d1d1f; background: rgba(0,0,0,10); }"
-"QPushButton#cpTopTab:pressed { background: rgba(0,0,0,22); color: #1d1d1f; }"
-                "QPushButton#cpTopTab:checked { background: #ffffff; color: #1d1d1f; border: 1px solid #e3e3e8; font-weight: 600; }"
-                "QPushButton#cpIconBtn { background: transparent; border: none; border-radius: 8px; color: #86868b; font-size: 14px; }"
-                "QPushButton#cpIconBtn:hover { background: rgba(0,0,0,14); color: #1d1d1f; }"
-"QPushButton#cpIconBtn:pressed { background: rgba(0,0,0,26); color: #1d1d1f; }"
-                "QLabel#cpSummary { font-size: 11px; color: #86868b; background: transparent; }"
-                "QLabel#cpSource { font-size: 10px; color: #86868b; background: transparent; }"
-                "QFrame#cpCard { background: #ffffff; border: 1px solid #e5e5ea; border-radius: 12px; }"
-                "QFrame#cpProviderRow, QFrame#cpRow { background: transparent; border: none; }"
-                "QFrame#cpSep { background: #ececf1; border: none; }"
-                "QLabel#cpProviderIcon { background: #f5f5f7; border: 1px solid #ececf1; border-radius: 9px; }"
-                "QLabel#cpProviderName { font-size: 13px; font-weight: 600; color: #1d1d1f; background: transparent; }"
-                "QLabel#cpProviderSub { font-size: 11px; color: #86868b; background: transparent; }"
-                "QLabel#cpProviderKey { font-size: 11px; color: #86868b; background: transparent; }"
-                "QLabel#cpProviderChev { font-size: 14px; color: #a1a1a6; background: transparent; }"
-                "QLabel#cpGreenDot { font-size: 10px; color: #34c759; background: transparent; }"
-                "QLabel#cpRowTitle { font-size: 12px; color: #1d1d1f; background: transparent; }"
-                "QLabel#cpRowValue { font-size: 12px; color: #86868b; background: transparent; }"
-                "QLabel#cpHint { font-size: 10px; color: #86868b; background: transparent; }"
-                "QLabel#cpStatus { font-size: 11px; background: transparent; }"
-                "QComboBox#cpCombo { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 9px; padding: 3px 28px 3px 10px; font-size: 12px; color: #1d1d1f; }"
-                "QComboBox#cpCombo:hover { border-color: #c9c9ce; }"
-                "QComboBox#cpCombo:focus { border-color: #8e8e93; }"
-                "QComboBox#cpCombo::drop-down { border: none; width: 26px; }"
-                "QComboBox#cpCombo::down-arrow { image: url(__ARROW__); width: 12px; height: 12px; }"
-                "QComboBox#cpCombo QLineEdit { background: transparent; border: none; padding: 0; color: #1d1d1f; }"
-                "QComboBox QAbstractItemView { background: #ffffff; color: #1d1d1f; border: 1px solid #dcdce1; selection-background-color: #f0f0f2; selection-color: #1d1d1f; outline: none; }"
-                "QLineEdit#cpEdit { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 9px; padding: 0 10px; font-size: 12px; color: #1d1d1f; selection-background-color: #d1d1d6; }"
-                "QLineEdit#cpEdit:focus { border-color: #8e8e93; }"
-                "QPushButton#cpPill { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 8px; padding: 4px 12px; font-size: 11px; color: #1d1d1f; }"
-                "QPushButton#cpPill:hover { background: #f5f5f7; }"
-"QPushButton#cpPill:pressed { background: #e8e8ed; }"
-                "QPushButton#cpPrimary { background: #1d1d1f; border: none; border-radius: 8px; padding: 4px 16px; font-size: 11px; font-weight: 600; color: #ffffff; }"
-                "QPushButton#cpPrimary:hover { background: #3a3a3c; }"
-"QPushButton#cpPrimary:pressed { background: #48484a; }"
-                "QPushButton#cpSelect { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 9px; padding: 2px 10px; font-size: 11px; color: #1d1d1f; }"
-                "QPushButton#cpSelect:hover { background: #f5f5f7; border-color: #c9c9ce; }"
-"QPushButton#cpSelect:pressed { background: #e8e8ed; border-color: #b8b8bd; }"
-                "QSpinBox, QDoubleSpinBox { background: #ffffff; border: 1px solid #e2e2e7; border-radius: 8px; padding: 2px 6px; font-size: 11px; color: #1d1d1f; }"
-            )
-        else:
-            self.setStyleSheet(
-                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; font-size: 12px; color: #f5f5f7; }"
-                "QWidget#cpRoot, QWidget#cpContent, QWidget#cpTopBar { background: #1c1c1e; }"
-                "QLabel#cpBrandIcon { background: transparent; }"
-                "QLabel#cpBrandTitle { font-size: 14px; font-weight: 600; color: #f5f5f7; background: transparent; }"
-                "QPushButton#cpTopTab { background: transparent; border: none; border-radius: 9px; padding: 4px 15px; font-size: 12px; font-weight: 500; color: #98989d; }"
-                "QPushButton#cpTopTab:hover { color: #f5f5f7; background: rgba(255,255,255,14); }"
-"QPushButton#cpTopTab:pressed { background: rgba(255,255,255,28); color: #ffffff; }"
-                "QPushButton#cpTopTab:checked { background: #3a3a3c; color: #ffffff; border: 1px solid #48484a; font-weight: 600; }"
-                "QPushButton#cpIconBtn { background: transparent; border: none; border-radius: 8px; color: #98989d; font-size: 14px; }"
-                "QPushButton#cpIconBtn:hover { background: rgba(255,255,255,18); color: #ffffff; }"
-"QPushButton#cpIconBtn:pressed { background: rgba(255,255,255,32); color: #ffffff; }"
-                "QLabel#cpSummary { font-size: 11px; color: #98989d; background: transparent; }"
-                "QLabel#cpSource { font-size: 10px; color: #98989d; background: transparent; }"
-                "QFrame#cpCard { background: #2c2c2e; border: 1px solid #3a3a3c; border-radius: 12px; }"
-                "QFrame#cpProviderRow, QFrame#cpRow { background: transparent; border: none; }"
-                "QFrame#cpSep { background: #38383a; border: none; }"
-                "QLabel#cpProviderIcon { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; }"
-                "QLabel#cpProviderName { font-size: 13px; font-weight: 600; color: #f5f5f7; background: transparent; }"
-                "QLabel#cpProviderSub { font-size: 11px; color: #98989d; background: transparent; }"
-                "QLabel#cpProviderKey { font-size: 11px; color: #98989d; background: transparent; }"
-                "QLabel#cpProviderChev { font-size: 14px; color: #6e6e73; background: transparent; }"
-                "QLabel#cpGreenDot { font-size: 10px; color: #30d158; background: transparent; }"
-                "QLabel#cpRowTitle { font-size: 12px; color: #f5f5f7; background: transparent; }"
-                "QLabel#cpRowValue { font-size: 12px; color: #98989d; background: transparent; }"
-                "QLabel#cpHint { font-size: 10px; color: #98989d; background: transparent; }"
-                "QLabel#cpStatus { font-size: 11px; background: transparent; }"
-                "QComboBox#cpCombo { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; padding: 3px 28px 3px 10px; font-size: 12px; color: #f5f5f7; }"
-                "QComboBox#cpCombo:hover { border-color: #636366; }"
-                "QComboBox#cpCombo:focus { border-color: #98989d; }"
-                "QComboBox#cpCombo::drop-down { border: none; width: 26px; }"
-                "QComboBox#cpCombo::down-arrow { image: url(__ARROW__); width: 12px; height: 12px; }"
-                "QComboBox#cpCombo QLineEdit { background: transparent; border: none; padding: 0; color: #f5f5f7; }"
-                "QComboBox QAbstractItemView { background: #3a3a3c; color: #f5f5f7; border: 1px solid #48484a; selection-background-color: #48484a; selection-color: #ffffff; outline: none; }"
-                "QLineEdit#cpEdit { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; padding: 0 10px; font-size: 12px; color: #f5f5f7; selection-background-color: #636366; }"
-                "QLineEdit#cpEdit:focus { border-color: #98989d; }"
-                "QPushButton#cpPill { background: #3a3a3c; border: 1px solid #48484a; border-radius: 8px; padding: 4px 12px; font-size: 11px; color: #f5f5f7; }"
-                "QPushButton#cpPill:hover { background: #48484a; }"
-"QPushButton#cpPill:pressed { background: #555557; }"
-                "QPushButton#cpPrimary { background: #f5f5f7; border: none; border-radius: 8px; padding: 4px 16px; font-size: 11px; font-weight: 600; color: #1d1d1f; }"
-                "QPushButton#cpPrimary:hover { background: #ffffff; }"
-"QPushButton#cpPrimary:pressed { background: #d1d1d6; }"
-                "QPushButton#cpSelect { background: #3a3a3c; border: 1px solid #48484a; border-radius: 9px; padding: 2px 10px; font-size: 11px; color: #f5f5f7; }"
-                "QPushButton#cpSelect:hover { background: #48484a; border-color: #636366; }"
-"QPushButton#cpSelect:pressed { background: #555557; border-color: #6e6e73; }"
-                "QSpinBox, QDoubleSpinBox { background: #3a3a3c; border: 1px solid #48484a; border-radius: 8px; padding: 2px 6px; font-size: 11px; color: #f5f5f7; }"
-            )
-        # arrow url differs by theme
+        try:
+            self._refresh_icon_buttons()
+        except Exception:
+            pass
         arrow = (brand.ASSETS_DIR / ("chevron-down-light.png" if _is_light() else "chevron-down-dark.png")).as_posix()
-        self.setStyleSheet(self.styleSheet().replace("__ARROW__", arrow))
-        accent = _accent()
-        contrast = "#1d1d1f" if accent.lightness() > 165 else "#ffffff"
         self.setStyleSheet(
-            self.styleSheet()
-            + " QScrollArea#cpScroll { background: transparent; border: none; }"
-            + f" QPushButton#cpPrimary {{ background: {accent.name()}; color: {contrast}; }}"
-            + f" QPushButton#cpPrimary:hover, QPushButton#cpPrimary:pressed {{ background: {_accent(hover=True).name()}; color: {contrast}; }}"
-            + " QPushButton#cpDanger { background: rgba(255,69,58,18); border: 1px solid rgba(255,69,58,58); border-radius: 8px; padding: 4px 12px; font-size: 11px; color: #ff453a; }"
-            + " QPushButton#cpDanger:hover { background: rgba(255,69,58,34); }"
-            + " QPushButton#cpDanger:pressed { background: rgba(255,69,58,52); }"
-            + f" QComboBox#cpCombo:focus, QLineEdit#cpEdit:focus, QPushButton#cpDanger:focus {{ border-color: {accent.name()}; }}"
-            + f" QPushButton#cpPill:focus, QPushButton#cpSelect:focus, QPushButton#cpTopTab:focus, QPushButton#cpIconBtn:focus {{ border: 2px solid {accent.name()}; }}"
+            apple_style_qss("control", _is_light(), _theme_name())
+            + f" QComboBox#cpCombo::down-arrow {{ image: url({arrow}); width: 12px; height: 12px; }}"
         )
+
 
     # -- model config ------------------------------------------------------
     def _headers(self) -> dict[str, str]:
@@ -2349,7 +2562,8 @@ class ControlCenterWindow(QWidget):
 
     def _status(self, text: str, kind: str = "") -> None:
         self.status_label.setText(text)
-        color = "#34c759" if kind == "ok" else ("#ff453a" if kind == "err" else "#86868b")
+        tokens = _sem_tokens()
+        color = tokens["green"] if kind == "ok" else (tokens["red"] if kind == "err" else tokens["text2"])
         self.status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
 
     @staticmethod
@@ -2384,8 +2598,9 @@ class ControlCenterWindow(QWidget):
         self.provider_key.setText(key_hint or "未配置")
         self.provider_status.setText("●" if key_hint else "○")
         try:
+            tokens = _sem_tokens()
             self.provider_status.setStyleSheet(
-                f"color: {'#34c759' if key_hint else '#a1a1a6'}; font-size: 10px; background: transparent;"
+                f"color: {tokens['green'] if key_hint else tokens['text3']}; font-size: 10px; background: transparent;"
             )
         except Exception:
             pass
@@ -2648,7 +2863,11 @@ class ControlCenterWindow(QWidget):
                 data = h.json() or {}
                 labels["gateway"].setText("● 已连接")
                 labels["model"].setText(str(data.get("model") or "—"))
-                labels["base"].setText(str(data.get("api_base") or "—"))
+                base_text = str(data.get("api_base") or "—")
+                if base_text.endswith("/chat/completions"):
+                    base_text = base_text[: -len("/chat/completions")]
+                labels["base"].setText(base_text)
+                labels["base"].setToolTip(base_text)
                 try:
                     labels["gateway"].setStyleSheet("color: #34c759; font-size: 12px; background: transparent;")
                 except Exception:
@@ -2658,7 +2877,9 @@ class ControlCenterWindow(QWidget):
         except Exception:
             labels["gateway"].setText("未连接")
             labels["model"].setText(str(getattr(CONFIG, "model", "—")))
-            labels["base"].setText(str(getattr(CONFIG, "api_base", "—")))
+            fallback_base = str(getattr(CONFIG, "api_base", "—"))
+            labels["base"].setText(fallback_base)
+            labels["base"].setToolTip(fallback_base)
         try:
             snap = permissions.snapshot()
             marks = []
@@ -2753,26 +2974,25 @@ class SettingsWindow(QWidget):
         form.setVerticalSpacing(10)
 
         self.voice = QCheckBox("语音朗读回复（say）")
-        self.cursor_speed = QDoubleSpinBox()
+        self.cursor_speed = _NumberField(decimals=2)
         self.cursor_speed.setRange(0.25, 4.0)
         self.cursor_speed.setSingleStep(0.25)
-        self.cursor_speed.setDecimals(2)
         self.cursor_speed.setSuffix(" ×")
         self.click_animate = QCheckBox("点击前光标滑行")
-        self.click_hover = QSpinBox()
+        self.click_hover = _NumberField()
         self.click_hover.setRange(0, 500)
         self.click_hover.setSingleStep(5)
         self.click_hover.setSuffix(" ms")
         self.stream_enabled = QCheckBox("任务期间连续屏幕流缓存")
-        self.stream_interval = QSpinBox()
+        self.stream_interval = _NumberField()
         self.stream_interval.setRange(200, 5000)
         self.stream_interval.setSingleStep(50)
         self.stream_interval.setSuffix(" ms")
-        self.image_width = QSpinBox()
+        self.image_width = _NumberField()
         self.image_width.setRange(800, 2560)
         self.image_width.setSingleStep(80)
         self.image_width.setSuffix(" px")
-        self.jpeg_quality = QSpinBox()
+        self.jpeg_quality = _NumberField()
         self.jpeg_quality.setRange(20, 95)
         self.memory = QCheckBox("启用情景记忆（SQLite）")
         self.show_status = QCheckBox("在底部 Dock 显示状态")
@@ -2890,30 +3110,20 @@ class SettingsWindow(QWidget):
         self._apply_theme()
 
     def _apply_theme(self) -> None:
-        if _is_light():
-            self.setStyleSheet(
-                "QWidget { background: #f7f4fc; color: #1a1c24; font-size: 13px; }"
-                "QLabel#title { font-size: 17px; font-weight: 600; }"
-                "QLabel#hint { color: #5f667d; font-size: 11px; }"
-                "QCheckBox { spacing: 8px; }"
-                "QSpinBox, QDoubleSpinBox { background: #ffffff; color: #1a1c24; "
-                "border: 1px solid #c6ccda; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
-                "QPushButton { background: #7c5cff; color: #ffffff; border: none; "
-                "border-radius: 8px; padding: 6px 18px; }"
-                "QPushButton:hover { background: #6a4ae6; }"
-            )
-        else:
-            self.setStyleSheet(
-                "QWidget { background: #1c1828; color: #eef0f6; font-size: 13px; }"
-                "QLabel#title { font-size: 17px; font-weight: 600; }"
-                "QLabel#hint { color: #9aa0b4; font-size: 11px; }"
-                "QCheckBox { spacing: 8px; }"
-                "QSpinBox, QDoubleSpinBox { background: #2c283c; color: #ffffff; "
-                "border: 1px solid #4a4266; border-radius: 6px; padding: 4px 8px; min-width: 110px; }"
-                "QPushButton { background: #7c5cff; color: #ffffff; border: none; "
-                "border-radius: 8px; padding: 6px 18px; }"
-                "QPushButton:hover { background: #8f73ff; }"
-            )
+        # Legacy standalone settings dialog. The app now uses ControlCenterWindow;
+        # this class is retained for compatibility tests and styled with the same
+        # semantic tokens so no legacy violet/gradient styles remain reachable.
+        tokens = _sem_tokens()
+        self.setStyleSheet(
+            f"QWidget {{ background: {tokens['window']}; color: {tokens['text']}; font-size: 13px; }}"
+            f"QLabel#title {{ font-size: 17px; font-weight: 600; color: {tokens['text']}; background: transparent; }}"
+            f"QLabel#hint {{ color: {tokens['text2']}; font-size: 11px; background: transparent; }}"
+            "QCheckBox { spacing: 8px; }"
+            f"QSpinBox, QDoubleSpinBox {{ background: {tokens['surface']}; color: {tokens['text']}; border: 1px solid {tokens['border']}; border-radius: 6px; padding: 4px 8px; min-width: 110px; }}"
+            f"QPushButton {{ background: {tokens['accent']}; color: {tokens['on_accent']}; border: none; border-radius: 8px; padding: 6px 18px; }}"
+            f"QPushButton:hover {{ background: {tokens['accent_hover']}; }}"
+            + apple_style_qss("control", _is_light(), _theme_name())
+        )
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         if self._loading:
@@ -3021,16 +3231,15 @@ class _TrendWidget(QWidget):
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            light = _is_light()
             w, h = self.width(), self.height()
             maxv = max(self._values) if self._values else 0.0
             plot_top = 2.0
-            plot_bottom = h - 12.0
+            plot_bottom = h - 14.0
             n = max(1, len(self._values))
             slot = w / float(n)
             accent = _accent()
             soft = _accent(100)
-            label_col = QColor(110, 110, 115) if light else QColor(152, 152, 157)
+            label_col = _ink_soft()
             if self._kind == "latency":
                 points: list[QPointF] = []
                 for i, value in enumerate(self._values):
@@ -3051,7 +3260,7 @@ class _TrendWidget(QWidget):
                     p.drawEllipse(point, radius, radius)
             else:
                 bw = max(4.0, min(12.0, slot - 4.0))
-                track = QColor(30, 20, 52, 14) if light else QColor(255, 255, 255, 18)
+                track = QColor(_sem_tokens()["inset"])
                 for i in range(n):
                     x = i * slot + (slot - bw) / 2.0
                     p.setPen(Qt.NoPen)
@@ -3062,16 +3271,16 @@ class _TrendWidget(QWidget):
                         bh = max(3.0, (value / maxv) * (plot_bottom - plot_top))
                         color = accent if i == n - 1 or self._kind == "outcomes" else soft
                         if self._kind == "outcomes" and i == 1:
-                            color = QColor(255, 159, 10)
+                            color = status_color("speech")
                         elif self._kind == "outcomes" and i == 2:
-                            color = QColor(255, 69, 58)
+                            color = status_color("error")
                         p.setBrush(QBrush(color))
                         p.drawRoundedRect(QRectF(x, plot_bottom - bh, bw, bh), bw / 2.0, bw / 2.0)
             for i, lab in enumerate(self._labels):
                 if lab:
-                    p.setFont(_ui_font(8, QFont.Weight.Medium))
+                    p.setFont(_ui_font(10, QFont.Weight.Medium))
                     p.setPen(accent if i == n - 1 and self._kind != "outcomes" else label_col)
-                    p.drawText(QRectF(i * slot, plot_bottom + 1.0, slot, 10.0), Qt.AlignHCenter | Qt.AlignVCenter, lab)
+                    p.drawText(QRectF(i * slot, plot_bottom + 1.0, slot, 12.0), Qt.AlignHCenter | Qt.AlignVCenter, lab)
         finally:
             p.end()
 
@@ -3110,11 +3319,7 @@ class _WaveWidget(QWidget):
             light = _is_light()
             w, h = self.width(), self.height()
             st = self._state
-            color = STATUS_COLORS.get(st, STATUS_COLORS["listening"])
-            if st == "sleeping":
-                color = QColor(140, 140, 150)
-            if light and st not in ("error", "speech"):
-                color = _accent() if st in ("listening", "thinking", "executing", "steering") else color
+            color = status_color(st)
             t = time.monotonic()
             n = 28
             gap = max(2.2, w / (n * 2.5))
@@ -3157,27 +3362,23 @@ class _ActionTile(QPushButton):
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            light = _is_light()
             w, h = self.width(), self.height()
             checked = self.isChecked()
             hover = self.underMouse()
             pressed = self.isDown()
+            # SwiftUI-style tile: neutral inset fill; accent tint when selected/hovered.
             if pressed:
-                if checked:
-                    bg = QColor(221, 212, 255) if light else QColor(124, 92, 255, 88)
-                    border = QColor(150, 126, 250) if light else QColor(188, 172, 255, 200)
-                else:
-                    bg = QColor(235, 229, 255) if light else QColor(255, 255, 255, 46)
-                    border = QColor(166, 148, 255) if light else QColor(255, 255, 255, 84)
+                bg = _accent(56)
+                border = _accent(170)
             elif checked:
-                bg = QColor(238, 232, 255) if light else QColor(124, 92, 255, 62)
-                border = QColor(168, 146, 255) if light else QColor(176, 158, 255, 165)
+                bg = _accent(31)
+                border = _accent(160)
             elif hover:
-                bg = QColor(247, 244, 255) if light else QColor(255, 255, 255, 34)
-                border = QColor(198, 184, 255) if light else QColor(255, 255, 255, 60)
+                bg = _accent(24)
+                border = _accent(110)
             else:
-                bg = QColor(255, 255, 255, 232) if light else QColor(255, 255, 255, 22)
-                border = QColor(224, 228, 240) if light else QColor(255, 255, 255, 32)
+                bg = _surface2()
+                border = _border(46)
             p.setPen(QPen(border, 1.0))
             p.setBrush(QBrush(bg))
             p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0)
@@ -3186,18 +3387,18 @@ class _ActionTile(QPushButton):
             title = lines[0].strip()
             shortcut = lines[1].strip() if len(lines) > 1 else ""
             if checked:
-                title_col = QColor(92, 63, 214) if light else QColor(232, 224, 255)
-                hint_col = QColor(124, 92, 255) if light else QColor(198, 184, 255)
+                title_col = _accent()
+                hint_col = _ink_soft()
             else:
-                title_col = QColor(28, 30, 38) if light else QColor(243, 244, 248)
-                hint_col = QColor(138, 144, 164) if light else QColor(154, 160, 180)
+                title_col = _ink()
+                hint_col = _ink_soft()
 
             dy = 1.0 if pressed else 0.0
             if shortcut:
                 p.setFont(_ui_font(11, QFont.Weight.DemiBold))
                 p.setPen(title_col)
-                p.drawText(QRectF(0.0, 5.0 + dy, w, 18.0), Qt.AlignHCenter | Qt.AlignVCenter, title)
-                p.setFont(_ui_font(9, QFont.Weight.Medium))
+                p.drawText(QRectF(0.0, 4.0 + dy, w, 18.0), Qt.AlignHCenter | Qt.AlignVCenter, title)
+                p.setFont(_ui_font(10, QFont.Weight.Medium))
                 p.setPen(hint_col)
                 p.drawText(QRectF(0.0, 21.0 + dy, w, 15.0), Qt.AlignHCenter | Qt.AlignVCenter, shortcut)
             else:
@@ -3227,19 +3428,12 @@ class _ValueRow(QPushButton):
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            light = _is_light()
             w, h = self.width(), self.height()
             hover = self.underMouse()
             pressed = self.isDown()
-            if pressed:
-                bg = QColor(30, 20, 52, 22) if light else QColor(255, 255, 255, 34)
+            if pressed or hover:
                 p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(bg))
-                p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
-            elif hover:
-                bg = QColor(30, 20, 52, 9) if light else QColor(255, 255, 255, 16)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(bg))
+                p.setBrush(QBrush(_overlay_fill(pressed)))
                 p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
             raw = str(self.text() or "")
             if "　" in raw:
@@ -3249,8 +3443,8 @@ class _ValueRow(QPushButton):
             rest = rest.strip()
             if rest.endswith("›"):
                 rest = rest[:-1].strip()
-            title_col = QColor(28, 30, 38) if light else QColor(230, 232, 239)
-            value_col = QColor(122, 129, 150) if light else QColor(154, 160, 180)
+            title_col = _ink()
+            value_col = _ink_soft()
             p.setFont(_ui_font(11, QFont.Weight.Medium))
             p.setPen(title_col)
             p.drawText(QRectF(12.0, 0.0, w - 120.0, h), Qt.AlignVCenter | Qt.AlignLeft, title)
@@ -3286,27 +3480,23 @@ class _ListRow(QPushButton):
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            light = _is_light()
             w, h = self.width(), self.height()
             hover = self.underMouse()
             pressed = self.isDown()
             if pressed or hover:
                 if self._danger:
-                    bg = QColor(210, 69, 59, 42 if pressed else 20) if light else QColor(229, 103, 95, 52 if pressed else 30)
+                    bg = _semantic("red", 46 if pressed else 22)
                 else:
-                    bg = QColor(30, 20, 52, 22 if pressed else 9) if light else QColor(255, 255, 255, 34 if pressed else 16)
+                    bg = _overlay_fill(pressed)
                 p.setPen(Qt.NoPen)
                 p.setBrush(QBrush(bg))
                 p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
-            if self._danger:
-                fg = QColor(210, 69, 59) if light else QColor(240, 107, 99)
-            else:
-                fg = QColor(43, 47, 60) if light else QColor(226, 228, 236)
+            fg = _semantic("red") if self._danger else _ink()
             p.setFont(_ui_font(11, QFont.Weight.Medium if self._danger else QFont.Weight.Normal))
             p.setPen(fg)
             p.drawText(QRectF(12.0, 0.0, w - 36.0, h), Qt.AlignVCenter | Qt.AlignLeft, str(self.text() or ""))
             if self._chevron:
-                muted = QColor(138, 144, 164) if light else QColor(138, 144, 160)
+                muted = _ink_soft()
                 p.setFont(_ui_font(12, QFont.Weight.Medium))
                 p.setPen(muted)
                 p.drawText(QRectF(w - 24.0, 0.0, 14.0, h), Qt.AlignVCenter | Qt.AlignHCenter, "›")
@@ -3346,30 +3536,25 @@ class _SwitchRow(QPushButton):
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
-            light = _is_light()
             w, h = self.width(), self.height()
             pressed = self.isDown()
             if self._grouped:
                 p.setPen(Qt.NoPen)
-                if pressed:
-                    bg = QColor(30, 20, 52, 22) if light else QColor(255, 255, 255, 34)
-                    p.setBrush(QBrush(bg))
-                    p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
-                elif self._hover:
-                    bg = QColor(30, 20, 52, 9) if light else QColor(255, 255, 255, 16)
-                    p.setBrush(QBrush(bg))
+                if pressed or self._hover:
+                    p.setBrush(QBrush(_overlay_fill(pressed)))
                     p.drawRoundedRect(QRectF(2.0, 1.5, w - 4.0, h - 3.0), 8.0, 8.0)
             else:
-                bg = QColor(242, 244, 249) if light else QColor(255, 255, 255, 10)
+                bg = _surface2()
+                border = _border(46)
                 if pressed:
-                    bg = QColor(218, 222, 235) if light else QColor(255, 255, 255, 28)
+                    bg = _semantic("fill")
                 elif self._hover:
-                    bg = QColor(235, 240, 250) if light else QColor(255, 255, 255, 18)
-                border = QColor(222, 228, 240) if light else QColor(255, 255, 255, 18)
+                    bg = _surface2()
+                    border = _border(84)
                 p.setPen(QPen(border, 1.0))
                 p.setBrush(QBrush(bg))
                 p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0)
-            fg = QColor(28, 30, 38) if light else QColor(223, 226, 234)
+            fg = _ink()
             p.setFont(_ui_font(11, QFont.Weight.Medium))
             p.setPen(fg)
             p.drawText(QRectF(12.0, 0.0, w - 62.0, h), Qt.AlignVCenter | Qt.AlignLeft, self._label)
@@ -3378,7 +3563,7 @@ class _SwitchRow(QPushButton):
             tx = w - tw - 12.0
             ty = (h - th) / 2.0
             checked = self.isChecked()
-            track = QColor(58, 124, 255) if checked else (QColor(198, 204, 218) if light else QColor(64, 68, 82))
+            track = _accent() if checked else QColor(_sem_tokens()["separator"])
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(track))
             p.drawRoundedRect(QRectF(tx, ty, tw, th), th / 2.0, th / 2.0)
@@ -3574,48 +3759,12 @@ class CallWindow(QWidget):
         self._apply_theme()
 
     def _apply_theme(self) -> None:
-        if _is_light():
-            self.setStyleSheet(
-                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
-                "QFrame#callCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,252), stop:0.55 rgba(250,248,255,246), stop:1 rgba(255,252,255,250)); border: 1px solid rgba(255,255,255,240); border-radius: 18px; }"
-                "QLabel#callLogo { background: transparent; }"
-                "QLabel#callTitle { font-size: 13px; font-weight: 600; color: #1c1e26; background: transparent; }"
-                "QLabel#callSub { font-size: 10px; color: #7a8196; background: transparent; }"
-                "QLabel#callTimer { font-size: 10px; color: #7a8196; background: transparent; }"
-                "QFrame#callBubble { background: rgba(255,255,255,190); border: 1px solid rgba(255,255,255,230); border-radius: 14px; }"
-                "QLabel#callTranscript { font-size: 11px; color: #2b2f3c; background: transparent; }"
-                "QLineEdit#callEdit { background: rgba(255,255,255,215); border: 1px solid rgba(30,20,52,18); border-radius: 10px; padding: 0 8px; font-size: 11px; color: #1c1e26; }"
-                "QPushButton#callMic { background: rgba(255,255,255,215); border: 1px solid rgba(30,20,52,20); border-radius: 9px; font-size: 10px; font-weight: 500; color: #3a3f4f; padding: 3px 7px; }"
-                "QPushButton#callMic:hover { background: #f1edff; border-color: #b6a0ff; }"
-                "QPushButton#callMic:pressed { background: #e1d6ff; border-color: #9f86ff; }"
-                "QPushButton#callSend { background: #7c5cff; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
-                "QPushButton#callSend:hover { background: #6a4ae6; }"
-                "QPushButton#callSend:pressed { background: #5b3ed0; }"
-                "QPushButton#callEnd { background: #e5484d; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
-                "QPushButton#callEnd:hover { background: #cf3d42; }"
-                "QPushButton#callEnd:pressed { background: #b62e33; }"
-            )
-        else:
-            self.setStyleSheet(
-                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
-                "QFrame#callCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(52,49,70,248), stop:0.55 rgba(30,28,42,242), stop:1 rgba(40,36,56,246)); border: 1px solid rgba(255,255,255,36); border-radius: 18px; }"
-                "QLabel#callLogo { background: transparent; }"
-                "QLabel#callTitle { font-size: 13px; font-weight: 600; color: #f2f3f7; background: transparent; }"
-                "QLabel#callSub { font-size: 10px; color: #9aa0b4; background: transparent; }"
-                "QLabel#callTimer { font-size: 10px; color: #9aa0b4; background: transparent; }"
-                "QFrame#callBubble { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,26); border-radius: 14px; }"
-                "QLabel#callTranscript { font-size: 11px; color: #e6e8ef; background: transparent; }"
-                "QLineEdit#callEdit { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 10px; padding: 0 8px; font-size: 11px; color: #eef0f5; }"
-                "QPushButton#callMic { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 9px; font-size: 10px; font-weight: 500; color: #d9dce5; padding: 3px 7px; }"
-                "QPushButton#callMic:hover { background: rgba(255,255,255,32); }"
-                "QPushButton#callMic:pressed { background: rgba(255,255,255,48); }"
-                "QPushButton#callSend { background: #7c5cff; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
-                "QPushButton#callSend:hover { background: #8d70ff; }"
-                "QPushButton#callSend:pressed { background: #6b4ee0; }"
-                "QPushButton#callEnd { background: #e5484d; border: none; border-radius: 9px; font-size: 10px; font-weight: 600; color: #ffffff; padding: 3px 9px; }"
-                "QPushButton#callEnd:hover { background: #f05b5f; }"
-                "QPushButton#callEnd:pressed { background: #cc3f44; }"
-            )
+        self.setStyleSheet(
+            "QWidget { font-family: \".AppleSystemUIFont\", \"SF Pro Text\", \"PingFang SC\"; }"
+            "QLabel#callLogo { background: transparent; }"
+            + apple_style_qss("call", _is_light(), _theme_name())
+        )
+
 
     def _tick(self) -> None:
         if not self._active:
@@ -3646,6 +3795,7 @@ class CallWindow(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        self._apply_theme()
         _enable_native_shadow(self)
         if not self._timer.isActive():
             self._timer.start()
@@ -3687,6 +3837,7 @@ class DeepDiveHub(QWidget):
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setWindowTitle("DeepDive Hub")
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setFixedWidth(self.WIDTH)
         self._build_ui()
         self._bind_bridge()
@@ -3984,6 +4135,11 @@ class DeepDiveHub(QWidget):
         self._memory_rows_layout = QVBoxLayout(self.memory_list_widget)
         self._memory_rows_layout.setContentsMargins(0, 0, 0, 0)
         self._memory_rows_layout.setSpacing(5)
+        mem_empty = QLabel("暂无记忆 · 完成的任务会显示在这里")
+        mem_empty.setObjectName("note")
+        mem_empty.setAlignment(Qt.AlignCenter)
+        mem_empty.setMinimumHeight(66)
+        self._memory_rows_layout.addWidget(mem_empty)
         self._memory_rows_layout.addStretch(1)
         self.memory_scroll.setWidget(self.memory_list_widget)
         pm.addWidget(self.memory_scroll)
@@ -4258,7 +4414,7 @@ class DeepDiveHub(QWidget):
 
     def _paint_status(self) -> None:
         key = self._status_key(self._status_text)
-        col = STATUS_COLORS.get(key, STATUS_COLORS["listening"]).name()
+        col = status_color(key).name()
         short = self._status_text.strip()
         short = short.split("(")[0].split("（")[0].split("·")[0].strip()
         if short.startswith("DeepDive"):
@@ -4502,139 +4658,21 @@ class DeepDiveHub(QWidget):
 
     # -- theme -------------------------------------------------------------
     def _apply_theme(self) -> None:
-        if _is_light():
-            self.setStyleSheet(
-                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
-                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,252), stop:0.55 rgba(250,248,255,246), stop:1 rgba(255,252,255,250)); border: 1px solid rgba(255,255,255,250); border-radius: 18px; }"
-                "QFrame#statCard { background: rgba(255,255,255,200); border: 1px solid rgba(255,255,255,235); border-radius: 12px; }"
-                "QLabel#statLabel { font-size: 9px; color: #7a8196; background: transparent; }"
-                "QLabel#statValue { font-size: 15px; font-weight: 700; color: #1c1e26; background: transparent; }"
-                "QLabel#logo { background: transparent; }"
-                "QLabel#title { font-size: 14px; font-weight: 600; color: #1c1e26; background: transparent; }"
-                "QLabel#subtitle { font-size: 10px; color: #7a8196; background: transparent; }"
-                "QLabel#status { font-size: 10px; font-weight: 500; color: #2f3442; background: rgba(30,20,52,10); border-radius: 10px; padding: 3px 8px; }"
-                "QPushButton#hubPanelBtn { background: rgba(255,255,255,200); border: 1px solid rgba(30,20,52,18); border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 500; color: #5b6175; }"
-                "QPushButton#hubPanelBtn:hover { background: #f1edff; border-color: #b6a0ff; color: #5c3fd6; }"
-                "QPushButton#quickBtn { background: rgba(255,255,255,200); border: 1px solid rgba(30,20,52,16); border-radius: 8px; font-size: 10px; font-weight: 500; color: #3a3f4f; }"
-                "QPushButton#quickBtn:hover { background: #f1edff; border-color: #b6a0ff; color: #5c3fd6; }"
-                "QPushButton#quickBtn:pressed { background: #ddd3ff; border-color: #9f86ff; color: #4d33c4; }"
-                "QPushButton#quickDanger { background: rgba(255,245,245,210); border: 1px solid rgba(210,69,59,24); border-radius: 8px; font-size: 10px; font-weight: 500; color: #d2453b; }"
-                "QPushButton#quickDanger:hover { background: rgba(210,69,59,24); border-color: rgba(210,69,59,70); color: #b93a31; }"
-                "QPushButton#quickDanger:pressed { background: rgba(210,69,59,48); border-color: rgba(210,69,59,95); color: #8f2a23; }"
-                "QLabel#section { font-size: 9px; font-weight: 500; color: #868da2; padding-left: 2px; background: transparent; }"
-                "QLabel#note { font-size: 9px; color: #7f869c; background: transparent; padding: 2px 2px 6px 2px; }"
-                "QLabel#hint { font-size: 9px; color: #7f869c; background: transparent; }"
-                "QFrame#tabBar { background: rgba(30,20,52,8); border-radius: 10px; }"
-                "QPushButton { outline: none; border: none; color: #1c1e26; font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
-                "QPushButton#tab { background: transparent; border-radius: 8px; font-size: 11px; font-weight: 500; color: #7e859a; }"
-                "QPushButton#tab:hover { color: #3a3f4f; }"
-"QPushButton#tab:pressed { color: #1c1e26; background: rgba(30,20,52,10); }"
-                "QPushButton#tab:checked { background: #ffffff; color: #1c1e26; border: 1px solid rgba(30,20,52,16); font-weight: 600; }"
-                "QPushButton#settingRow { background: rgba(250,248,255,205); border: 1px solid rgba(255,255,255,235); border-radius: 10px; padding: 3px 12px; font-size: 11px; font-weight: 500; color: #1c1e26; text-align: left; }"
-                "QPushButton#settingRow:hover { background: rgba(255,255,255,225); border-color: rgba(124,92,255,120); }"
-                "QFrame#insightCard, QFrame#settingsGroup, QFrame#listCard { background: rgba(250,248,255,170); border: 1px solid rgba(30,20,52,14); border-radius: 11px; }"
-                "QFrame#dangerCard { background: rgba(210,69,59,10); border: 1px solid rgba(210,69,59,32); border-radius: 11px; }"
-                "QFrame#rowSep { background: rgba(30,20,52,10); border: none; }"
-                "QLabel#insightTitle { font-size: 10px; font-weight: 600; color: #3a3f4f; background: transparent; }"
-                "QLabel#insightHint { font-size: 9px; color: #8a90a4; background: transparent; }"
-                "QLabel#miniStatLabel { font-size: 8px; color: #8a90a4; background: transparent; }"
-                "QLabel#miniStatValue { font-size: 13px; font-weight: 700; color: #1c1e26; background: transparent; }"
-                "QPushButton#callBtn { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #7c5cff, stop:1 #9d7bff); border: none; border-radius: 9px; font-size: 11px; font-weight: 500; color: #ffffff; }"
-                "QPushButton#callBtn:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #6a4ae6, stop:1 #8b66ff); }"
-                "QPushButton#callBtn:pressed { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #5c3fd6, stop:1 #7a55f0); }"
-                "QPushButton#callBtn:pressed { background: #5c3fd6; }"
-                "QPushButton#tile { background: rgba(255,255,255,215); border: 1px solid #e0e5ef; border-radius: 12px; padding: 6px; font-size: 12px; font-weight: 500; color: #242735; }"
-                "QPushButton#tile:hover { background: #f1edff; border-color: #b6a0ff; }"
-                "QPushButton#tile:checked { background: #eee8ff; border-color: #a892ff; color: #6a4ae6; }"
-                "QFrame#group { background: rgba(30,20,52,8); border: 1px solid rgba(30,20,52,14); border-radius: 12px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 500; color: #363b4a; }"
-                "QPushButton#groupbtn:hover { background: rgba(30,20,52,12); color: #11131a; }"
-                "QPushButton#groupbtn:pressed { background: rgba(30,20,52,26); color: #11131a; }"
-                "QPushButton#groupbtn:disabled { color: #b3b8c7; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #2b2f3c; }"
-                "QPushButton#row:hover { background: rgba(30,20,52,12); color: #11131a; }"
-                "QPushButton#row:pressed { background: rgba(30,20,52,24); color: #11131a; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #d2453b; }"
-                "QPushButton#rowQuit:hover { background: rgba(210,69,59,24); }"
-                "QPushButton#rowQuit:pressed { background: rgba(210,69,59,42); }"
-            )
-        else:
-            self.setStyleSheet(
-                "QWidget { font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
-                "QFrame#card { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(52,49,70,248), stop:0.55 rgba(30,28,42,242), stop:1 rgba(40,36,56,246)); border: 1px solid rgba(255,255,255,46); border-radius: 18px; }"
-                "QFrame#statCard { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,26); border-radius: 12px; }"
-                "QLabel#statLabel { font-size: 9px; color: #a7adc0; background: transparent; }"
-                "QLabel#statValue { font-size: 15px; font-weight: 700; color: #f2f3f7; background: transparent; }"
-                "QLabel#logo { background: transparent; }"
-                "QLabel#title { font-size: 14px; font-weight: 600; color: #f2f3f7; background: transparent; }"
-                "QLabel#subtitle { font-size: 10px; color: #8b91a2; background: transparent; }"
-                "QLabel#status { font-size: 10px; font-weight: 500; color: #e4e6ee; background: rgba(255,255,255,14); border-radius: 10px; padding: 3px 8px; }"
-                "QPushButton#hubPanelBtn { background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 500; color: #c9cdd8; }"
-                "QPushButton#hubPanelBtn:hover { background: rgba(124,92,255,48); border-color: rgba(166,144,255,120); color: #ffffff; }"
-                "QPushButton#quickBtn { background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 8px; font-size: 10px; font-weight: 500; color: #cfd3dd; }"
-                "QPushButton#quickBtn:hover { background: rgba(124,92,255,48); border-color: rgba(166,144,255,120); color: #ffffff; }"
-                "QPushButton#quickBtn:pressed { background: rgba(124,92,255,72); border-color: rgba(188,172,255,170); color: #ffffff; }"
-                "QPushButton#quickDanger { background: rgba(229,103,95,18); border: 1px solid rgba(229,103,95,48); border-radius: 8px; font-size: 10px; font-weight: 500; color: #f06b63; }"
-                "QPushButton#quickDanger:hover { background: rgba(229,103,95,40); border-color: rgba(229,103,95,90); color: #ff8a82; }"
-                "QPushButton#quickDanger:pressed { background: rgba(229,103,95,64); border-color: rgba(229,103,95,120); color: #ffb0aa; }"
-                "QLabel#section { font-size: 9px; font-weight: 500; color: #858b9c; padding-left: 2px; background: transparent; }"
-                "QLabel#note { font-size: 9px; color: #7f8698; background: transparent; padding: 2px 2px 6px 2px; }"
-                "QLabel#hint { font-size: 9px; color: #8a90a4; background: transparent; }"
-                "QFrame#tabBar { background: rgba(255,255,255,8); border-radius: 10px; }"
-                "QPushButton { outline: none; border: none; color: #dfe2ea; font-family: \".AppleSystemUIFont\", \"PingFang SC\"; }"
-                "QPushButton#tab { background: transparent; border-radius: 8px; font-size: 11px; font-weight: 500; color: #8b91a2; }"
-                "QPushButton#tab:hover { color: #c9cdd8; }"
-"QPushButton#tab:pressed { color: #ffffff; background: rgba(255,255,255,18); }"
-                "QPushButton#tab:checked { background: #3a3d47; color: #f7f8fb; border: 1px solid rgba(255,255,255,22); font-weight: 600; }"
-                "QPushButton#settingRow { background: rgba(255,255,255,24); border: 1px solid rgba(255,255,255,36); border-radius: 10px; padding: 3px 12px; font-size: 11px; font-weight: 500; color: #e4e6ee; text-align: left; }"
-                "QPushButton#settingRow:hover { background: rgba(255,255,255,30); border-color: rgba(200,184,255,90); color: #ffffff; }"
-                "QFrame#insightCard, QFrame#settingsGroup, QFrame#listCard { background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,22); border-radius: 11px; }"
-                "QFrame#dangerCard { background: rgba(229,103,95,14); border: 1px solid rgba(229,103,95,40); border-radius: 11px; }"
-                "QFrame#rowSep { background: rgba(255,255,255,14); border: none; }"
-                "QLabel#insightTitle { font-size: 10px; font-weight: 600; color: #dfe2ea; background: transparent; }"
-                "QLabel#insightHint { font-size: 9px; color: #8a90a4; background: transparent; }"
-                "QLabel#miniStatLabel { font-size: 8px; color: #8a90a4; background: transparent; }"
-                "QLabel#miniStatValue { font-size: 13px; font-weight: 700; color: #f2f3f7; background: transparent; }"
-                "QPushButton#callBtn { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #7c5cff, stop:1 #9d7bff); border: none; border-radius: 9px; font-size: 11px; font-weight: 500; color: #ffffff; }"
-                "QPushButton#callBtn:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #6a4ae6, stop:1 #8b66ff); }"
-                "QPushButton#callBtn:pressed { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #5c3fd6, stop:1 #7a55f0); }"
-                "QPushButton#callBtn:pressed { background: #5c3fd6; }"
-                "QPushButton#tile { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,28); border-radius: 12px; padding: 6px; font-size: 12px; font-weight: 500; color: #e8eaf1; }"
-                "QPushButton#tile:hover { background: rgba(255,255,255,32); border-color: rgba(255,255,255,46); color: #ffffff; }"
-                "QPushButton#tile:checked { background: rgba(124,92,255,40); border-color: rgba(166,144,255,140); color: #dbe8ff; }"
-                "QFrame#group { background: #22232a; border: 1px solid rgba(255,255,255,12); border-radius: 12px; }"
-                "QPushButton#groupbtn { background: transparent; border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 500; color: #c9cdd8; }"
-                "QPushButton#groupbtn:hover { background: rgba(255,255,255,14); color: #ffffff; }"
-                "QPushButton#groupbtn:pressed { background: rgba(255,255,255,28); color: #ffffff; }"
-                "QPushButton#groupbtn:disabled { color: #555b69; }"
-                "QPushButton#row { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #d9dce5; }"
-                "QPushButton#row:hover { background: rgba(255,255,255,12); color: #ffffff; }"
-                "QPushButton#row:pressed { background: rgba(255,255,255,26); color: #ffffff; }"
-                "QPushButton#rowQuit { background: transparent; text-align: left; padding: 3px 10px; border-radius: 8px; font-size: 11px; font-weight: 400; color: #e5675f; }"
-                "QPushButton#rowQuit:hover { background: rgba(255,90,80,26); }"
-                "QPushButton#rowQuit:pressed { background: rgba(255,90,80,44); }"
-            )
+        light = _is_light()
+        theme = _theme_name()
+        tokens = apple_style_tokens(light, theme)
         accent = _accent()
-        accent_hover = _accent(hover=True)
-        contrast = "#1d1d1f" if accent.lightness() > 165 else "#ffffff"
-        self.setStyleSheet(
-            self.styleSheet()
-            + f" QPushButton#callBtn {{ background: {accent.name()}; color: {contrast}; }}"
-            + f" QPushButton#callBtn:hover, QPushButton#callBtn:pressed {{ background: {accent_hover.name()}; color: {contrast}; }}"
-            + f" QPushButton#tile:checked {{ border-color: {accent.name()}; color: {accent.name()}; }}"
-            + f" QComboBox#hubMode {{ background: rgba(127,127,127,18); border: 1px solid rgba(127,127,127,38); border-radius: 8px; padding: 3px 9px; font-size: 10px; color: {_ink().name()}; }}"
-            + f" QComboBox#hubMode:focus {{ border-color: {accent.name()}; }}"
-            + f" QComboBox#chartCombo {{ background: rgba(127,127,127,16); border: none; border-radius: 6px; padding: 2px 6px; font-size: 9px; color: {_ink().name()}; }}"
-            + " QScrollArea#memoryScroll { background: transparent; border: none; }"
-            + " QFrame#memoryRow { background: rgba(127,127,127,13); border: 1px solid rgba(127,127,127,20); border-radius: 8px; }"
-            + f" QLabel#memoryMeta {{ background: transparent; border: none; color: {_palette().muted(_is_light())}; font-size: 8px; }}"
-            + f" QLabel#memoryTitle {{ background: transparent; border: none; color: {_ink().name()}; font-size: 10px; font-weight: 500; }}"
-            + f" QLabel#agentActivity {{ background: transparent; border: none; color: {_ink().name()}; font-size: 10px; line-height: 1.4; }}"
-            + f" QPushButton#memoryDelete {{ background: rgba(127,127,127,12); border: none; border-radius: 6px; color: {_palette().muted(_is_light())}; font-size: 9px; }}"
-            + " QPushButton#memoryDelete:hover { background: rgba(255,69,58,24); color: #ff453a; }"
-            + " QPushButton#memoryDelete:pressed { background: rgba(255,69,58,42); color: #ff453a; }"
-            + f" QPushButton#tab:focus, QPushButton#tile:focus, QPushButton#settingRow:focus, QPushButton#quickBtn:focus, QPushButton#hubPanelBtn:focus, QPushButton#groupbtn:focus, QPushButton#rowQuit:focus {{ border: 2px solid {accent.name()}; }}"
+        arrow = (brand.ASSETS_DIR / ("chevron-down-light.png" if light else "chevron-down-dark.png")).as_posix()
+        style = (
+            "QWidget { font-family: \".AppleSystemUIFont\", \"SF Pro Text\", \"PingFang SC\"; }"
+            "QLabel#logo { background: transparent; }"
+            "QPushButton { outline: none; border: none; }"
+            + apple_style_qss("hub", light, theme)
+            + " QComboBox#hubMode::drop-down, QComboBox#chartCombo::drop-down { border: none; background: transparent; width: 20px; }"
+            + f" QComboBox#hubMode::down-arrow, QComboBox#chartCombo::down-arrow {{ image: url({arrow}); width: 9px; height: 9px; }}"
+            + f" QComboBox#hubMode QAbstractItemView, QComboBox#chartCombo QAbstractItemView {{ background: {tokens['surface']}; color: {tokens['text']}; border: 1px solid {tokens['border']}; selection-background-color: {apple_rgba(accent.name(), 0.16)}; outline: none; }}"
         )
+        self.setStyleSheet(style)
         self._paint_status()
         for w in (getattr(self, "btn_voice", None), getattr(self, "btn_appearance", None), getattr(self, "btn_theme", None)):
             if w is not None:
@@ -4643,10 +4681,13 @@ class DeepDiveHub(QWidget):
                 except Exception:
                     pass
 
+
     # -- show / hide animation --------------------------------------------
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         _enable_native_shadow(self)
+        # Menu bar popovers open calm: no initial focus ring on the first control.
+        QTimer.singleShot(0, lambda: self.setFocus(Qt.OtherFocusReason))
 
     def _place_near(self, anchor: QRect | None) -> None:
         screens = QApplication.screens()
@@ -4713,6 +4754,19 @@ class DeepDiveHub(QWidget):
         self._refresh_state()
         self._place_near(anchor)
         target = self.pos()
+        if reduce_motion():
+            # Reduce Motion: no fade/slide, show instantly at the final position.
+            self.setWindowOpacity(1.0)
+            self.show()
+            self.raise_()
+            try:
+                from AppKit import NSApplication
+
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            except Exception:
+                pass
+            self.activateWindow()
+            return
         start = QPoint(target.x(), target.y() - 10)
         self.move(start)
         self.setWindowOpacity(0.0)
@@ -4746,6 +4800,9 @@ class DeepDiveHub(QWidget):
         if not self.isVisible():
             return
         self._stop_anims()
+        if reduce_motion():
+            self._hide_now()
+            return
         try:
             fade = QPropertyAnimation(self, b"windowOpacity", self)
             fade.setDuration(110)
@@ -4945,7 +5002,7 @@ class CommandDockWindow(QWidget):
     def _paint_status(self) -> None:
         text = getattr(self, "_status_text", "") or "DeepDive 聆听中"
         key = DeepDiveHub._status_key(text)
-        col = STATUS_COLORS.get(key, STATUS_COLORS["listening"]).name()
+        col = status_color(key).name()
         short = text.strip().split("(")[0].split("（")[0].split("·")[0].strip()
         if short.startswith("DeepDive"):
             short = short[len("DeepDive"):].strip()
@@ -4995,40 +5052,18 @@ class CommandDockWindow(QWidget):
         self._place()
 
     def _apply_theme(self) -> None:
-        if _is_light():
-            self.setStyleSheet(
-                "QFrame#dockCard { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,238), stop:0.6 rgba(250,248,255,206), stop:1 rgba(255,252,255,220)); border: 1px solid rgba(255,255,255,240); border-radius: 16px; }"
-                "QLabel#dockLogo { background: transparent; }"
-                "QLabel#dockStatus { font-size: 11px; font-weight: 500; color: #333746; background: transparent; }"
-                "QLineEdit#dockEdit { background: transparent; border: none; color: #1c1e26; font-size: 14px; padding: 0 4px; }"
-                "QPushButton#dockBtn { background: rgba(30,20,52,10); color: #363b4a; border: 1px solid rgba(30,20,52,20); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
-                "QPushButton#dockBtn:hover { background: rgba(30,20,52,18); color: #11131a; }"
-                "QPushButton#dockBtn:pressed { background: rgba(30,20,52,32); border-color: rgba(30,20,52,48); color: #0b0c10; }"
-                "QPushButton#dockStop { background: #e5484d; color: #ffffff; border: none; border-radius: 9px; font-size: 13px; font-weight: 600; }"
-                "QPushButton#dockStop:hover { background: #d93a40; }"
-                "QPushButton#dockStop:pressed { background: #b92e34; }"
-            )
-            ph = QColor(120, 128, 148)
-        else:
-            self.setStyleSheet(
-                "QFrame#dockCard { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(58,54,78,226), stop:0.6 rgba(30,28,42,214), stop:1 rgba(40,36,56,220)); border: 1px solid rgba(255,255,255,36); border-radius: 16px; }"
-                "QLabel#dockLogo { background: transparent; }"
-                "QLabel#dockStatus { font-size: 11px; font-weight: 500; color: #d3d6df; background: transparent; }"
-                "QLineEdit#dockEdit { background: transparent; border: none; color: #eef0f5; font-size: 14px; padding: 0 4px; }"
-                "QPushButton#dockBtn { background: rgba(255,255,255,8); color: #cfd3dd; border: 1px solid rgba(255,255,255,18); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
-                "QPushButton#dockBtn:hover { background: rgba(255,255,255,16); color: #ffffff; }"
-                "QPushButton#dockBtn:pressed { background: rgba(255,255,255,34); border-color: rgba(255,255,255,52); color: #ffffff; }"
-                "QPushButton#dockStop { background: #e5484d; color: #ffffff; border: none; border-radius: 9px; font-size: 13px; font-weight: 600; }"
-                "QPushButton#dockStop:hover { background: #f25b60; }"
-                "QPushButton#dockStop:pressed { background: #c83a40; }"
-            )
-            ph = QColor(122, 128, 148)
+        self.setStyleSheet(
+            "QWidget { font-family: \".AppleSystemUIFont\", \"SF Pro Text\", \"PingFang SC\"; }"
+            "QLabel#dockLogo { background: transparent; }"
+            + apple_style_qss("dock", _is_light(), _theme_name())
+        )
         try:
             pal = self.edit.palette()
-            pal.setColor(pal.ColorRole.PlaceholderText, ph)
+            pal.setColor(pal.ColorRole.PlaceholderText, _ink_soft())
             self.edit.setPalette(pal)
         except Exception:
             pass
+
 
 
 class PermissionGuideWindow(QWidget):
@@ -5070,7 +5105,7 @@ class PermissionGuideWindow(QWidget):
         tv.setSpacing(1)
         t = QLabel("欢迎使用 DeepDive")
         t.setObjectName("permTitle")
-        s = QLabel("完成以下授权，解锁完整的桌面协作体验")
+        s = QLabel("按需授权；只用文字和对话时无需这些权限")
         s.setObjectName("permSub")
         tv.addWidget(t)
         tv.addWidget(s)
@@ -5109,7 +5144,7 @@ class PermissionGuideWindow(QWidget):
             self._row_btn[key] = btn
             lay.addWidget(row)
 
-        note = QLabel("授权状态会自动刷新；通过 dist/DeepDive.app 启动时请授权列表中的 DeepDive（终端直接启动则显示为终端 / Python）。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
+        note = QLabel("授权状态会自动刷新；请为列表中的 DeepDive 授权（从终端直接启动开发版时可能显示为终端 / Python）。菜单栏图标若未显示，请在「系统设置 → 菜单栏」中允许。")
         note.setObjectName("permNote")
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -5143,44 +5178,12 @@ class PermissionGuideWindow(QWidget):
         self._apply_theme()
 
     def _apply_theme(self) -> None:
-        if _is_light():
-            self.setStyleSheet(
-                "QFrame#permCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(255,255,255,240), stop:0.55 rgba(250,248,255,208), stop:1 rgba(255,252,255,224)); border: 1px solid rgba(255,255,255,240); border-radius: 18px; }"
-                "QLabel#permLogo { background: transparent; }"
-                "QLabel#permTitle { font-size: 17px; font-weight: 600; color: #1c1e26; background: transparent; }"
-                "QLabel#permSub { font-size: 11px; color: #6f768c; background: transparent; }"
-                "QFrame#permRow { background: rgba(30,20,52,7); border: 1px solid rgba(30,20,52,16); border-radius: 12px; }"
-                "QLabel#permRowTitle { font-size: 13px; font-weight: 600; color: #1f2230; background: transparent; }"
-                "QLabel#permRowDesc { font-size: 11px; color: #707790; background: transparent; }"
-                "QLabel#permStatus { font-size: 11px; font-weight: 600; background: transparent; }"
-                "QLabel#permNote { font-size: 10px; color: #858ca0; background: transparent; }"
-                "QPushButton#permBtn { background: rgba(124,92,255,26); color: #6a4ae6; border: 1px solid rgba(124,92,255,90); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
-                "QPushButton#permBtn:hover { background: rgba(124,92,255,40); }"
-                "QPushButton#permBtn:disabled { background: transparent; border-color: rgba(30,20,52,14); color: #9aa1b5; }"
-                "QPushButton#permGhost { background: transparent; color: #4a5167; border: 1px solid rgba(30,20,52,24); border-radius: 9px; padding: 4px 12px; font-size: 12px; }"
-                "QPushButton#permGhost:hover { background: rgba(30,20,52,12); }"
-                "QPushButton#permPrimary { background: #7c5cff; color: #ffffff; border: none; border-radius: 9px; padding: 4px 14px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#permPrimary:hover { background: #6a4ae6; }"
-            )
-        else:
-            self.setStyleSheet(
-                "QFrame#permCard { background: qlineargradient(x1:0,y1:0,x2:0.6,y2:1, stop:0 rgba(58,54,78,228), stop:0.55 rgba(30,28,42,216), stop:1 rgba(40,36,56,222)); border: 1px solid rgba(255,255,255,38); border-radius: 18px; }"
-                "QLabel#permLogo { background: transparent; }"
-                "QLabel#permTitle { font-size: 17px; font-weight: 600; color: #f1f2f6; background: transparent; }"
-                "QLabel#permSub { font-size: 11px; color: #8b91a2; background: transparent; }"
-                "QFrame#permRow { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,12); border-radius: 12px; }"
-                "QLabel#permRowTitle { font-size: 13px; font-weight: 600; color: #e6e8ef; background: transparent; }"
-                "QLabel#permRowDesc { font-size: 11px; color: #868c9c; background: transparent; }"
-                "QLabel#permStatus { font-size: 11px; font-weight: 600; background: transparent; }"
-                "QLabel#permNote { font-size: 10px; color: #6c7080; background: transparent; }"
-                "QPushButton#permBtn { background: rgba(124,92,255,36); color: #cfe0ff; border: 1px solid rgba(166,144,255,120); border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 500; }"
-                "QPushButton#permBtn:hover { background: rgba(124,92,255,54); color: #ffffff; }"
-                "QPushButton#permBtn:disabled { background: transparent; border-color: rgba(255,255,255,14); color: #6b7182; }"
-                "QPushButton#permGhost { background: transparent; color: #b6bbc8; border: 1px solid rgba(255,255,255,20); border-radius: 9px; padding: 4px 12px; font-size: 12px; }"
-                "QPushButton#permGhost:hover { background: rgba(255,255,255,10); color: #ffffff; }"
-                "QPushButton#permPrimary { background: #7c5cff; color: #ffffff; border: none; border-radius: 9px; padding: 4px 14px; font-size: 12px; font-weight: 600; }"
-                "QPushButton#permPrimary:hover { background: #6a4ae6; }"
-            )
+        self.setStyleSheet(
+            "QWidget { font-family: \".AppleSystemUIFont\", \"SF Pro Text\", \"PingFang SC\"; }"
+            "QLabel#permLogo { background: transparent; }"
+            + apple_style_qss("permission", _is_light(), _theme_name())
+        )
+
 
     def refresh(self) -> None:
         snap = permissions.snapshot()
@@ -5191,17 +5194,17 @@ class PermissionGuideWindow(QWidget):
             btn = self._row_btn[key]
             if state == "granted":
                 st.setText("✓ 已授权")
-                st.setStyleSheet("color: #34c77b;")
+                st.setStyleSheet(f"color: {_sem_tokens()['green']};")
                 btn.setText("已授权")
                 btn.setEnabled(False)
             elif state == "missing":
                 st.setText("✗ 未授权")
-                st.setStyleSheet("color: #ff6b5e;")
+                st.setStyleSheet(f"color: {_sem_tokens()['red']};")
                 btn.setText("去授权")
                 btn.setEnabled(True)
             else:
                 st.setText("… 待确认")
-                st.setStyleSheet("color: #ffa00a;")
+                st.setStyleSheet(f"color: {_sem_tokens()['orange']};")
                 btn.setText("去授权")
                 btn.setEnabled(True)
         all_ok = all(snap.get(k) == "granted" for k, *_ in self.ROWS)
@@ -5269,18 +5272,14 @@ class TextInputWindow(QWidget):
         self._apply_theme_style()
 
     def _apply_theme_style(self) -> None:
-        if _is_light():
-            self._edit.setStyleSheet(
-                "QLineEdit { background: rgba(250, 248, 255, 224); color: #1a1c24; "
-                "border: 1px solid rgba(30, 36, 50, 80); border-radius: 16px; "
-                "padding: 8px 16px; font-size: 15px; }"
-            )
-        else:
-            self._edit.setStyleSheet(
-                "QLineEdit { background: rgba(28, 24, 40, 224); color: #ffffff; "
-                "border: 1px solid rgba(255, 255, 255, 80); border-radius: 16px; "
-                "padding: 8px 16px; font-size: 15px; }"
-            )
+        light = _is_light()
+        t = apple_style_tokens(light, str(getattr(CONFIG, "theme_name", "graphite") or "graphite"))
+        self._edit.setStyleSheet(
+            f"QLineEdit {{ background: {t['window_alpha']}; color: {t['text']}; "
+            f"border: 1px solid {t['border']}; border-radius: 12px; "
+            f"padding: 8px 14px; font-size: 15px; selection-background-color: {t['accent_soft']}; }}"
+            f"QLineEdit:focus {{ border: 2px solid {t['accent']}; }}"
+        )
 
     def show_input_with_prefill(self, prefill: str) -> None:
         self.show_input()
