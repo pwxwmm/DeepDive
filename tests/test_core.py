@@ -316,6 +316,9 @@ def _make_controller(monkeypatch, client, ink_hook=None):
     # Historical controller tests exercise the full planner. Focused P45+ tests
     # explicitly cover the privacy-safe chat default and the three-mode switch.
     monkeypatch.setattr(app_mod.CONFIG, "interaction_mode", "control")
+    # Controller tests assume an awake session; do not depend on a local .env /
+    # prefs.json (CI has neither, so DEEPDIVE_START_AWAKE defaults to False).
+    monkeypatch.setattr(app_mod.CONFIG, "start_awake", True)
 
     class FakeAudio:
         def __init__(self, *a, **k):

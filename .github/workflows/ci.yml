@@ -19,8 +19,11 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: requirements.txt
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+      - name: Create virtualenv and install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
       - name: Syntax check
         run: python -m compileall -q deepdive scripts
       - name: Offline full test suite
@@ -29,4 +32,4 @@ jobs:
           DEEPDIVE_API_KEY: ""
           DEEPDIVE_API_BASE: ""
           DEEPDIVE_VOICE_REPLY: "0"
-        run: python -B -m pytest -q -p no:cacheprovider
+        run: .venv/bin/python -B -m pytest -q -p no:cacheprovider
