@@ -2376,6 +2376,13 @@ class ControlCenterWindow(QWidget):
 
     def _switch_tab(self, idx: int) -> None:
         idx = max(0, min(int(idx), self.stack.count() - 1))
+        previous_idx = getattr(self, "_tab_idx", idx)
+        # If the user manually dragged the window taller/shorter than the
+        # previous page's default height, keep their height across tab switches.
+        current_h = self.height()
+        previous_default = self._page_heights[previous_idx]
+        user_resized = previous_idx != idx and abs(current_h - previous_default) > 2
+        user_height = current_h if user_resized else None
         self._tab_idx = idx
         self.setWindowTitle(f"{self._page_titles[idx]} - DeepDive")
         self.stack.setCurrentIndex(idx)
@@ -2384,7 +2391,8 @@ class ControlCenterWindow(QWidget):
             b.clearFocus()
         if not self.isMaximized():
             try:
-                self.resize(max(820, self.width()), self._page_heights[idx])
+                height = user_height if user_height is not None else self._page_heights[idx]
+                self.resize(max(820, self.width()), height)
             except Exception:
                 pass
         if idx == 0 and not getattr(self, "_model_loaded_for_present", False):
@@ -3151,7 +3159,6 @@ class SettingsWindow(QWidget):
             f"QSpinBox, QDoubleSpinBox {{ background: {tokens['surface']}; color: {tokens['text']}; border: 1px solid {tokens['border']}; border-radius: 6px; padding: 4px 8px; min-width: 110px; }}"
             f"QPushButton {{ background: {tokens['accent']}; color: {tokens['on_accent']}; border: none; border-radius: 8px; padding: 6px 18px; }}"
             f"QPushButton:hover {{ background: {tokens['accent_hover']}; }}"
-            + apple_style_qss("control", _is_light(), _theme_name())
         )
 
     def _on_autostart_toggled(self, checked: bool) -> None:

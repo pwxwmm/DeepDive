@@ -4,7 +4,7 @@
 > 仓库：`<repo>`（GitHub: `pwxwmm/DeepDive`，默认分支 `master`）
 > 当前 HEAD：`236c009` (`feat: product polish — one-shot permissions, timeline recovery, session persistence, privacy controls`)
 > **当前未提交工作区**：SwiftUI/macOS 现代视觉重构（Overlay 自绘层 + 自绘控件 + 旧样式清理 + SF Symbols + 辅助功能运行态）（不要回退）
-> 自动化测试：**272 passed, 1 warning**（StarletteDeprecationWarning）
+> 自动化测试：**273 passed, 1 warning**（StarletteDeprecationWarning）
 > 用户最新要求：**把所有页面和任何细节都严格做到 SwiftUI/macOS 现代观感，全部做完再交付。**
 
 ---
@@ -59,7 +59,7 @@ HEAD `236c009` 已包含：
 ```bash
 cd <repo>
 
-# 全量离线测试（期望 272 passed）
+# 全量离线测试（期望 273 passed）
 QT_QPA_PLATFORM=offscreen DEEPDIVE_API_KEY='' DEEPDIVE_API_BASE='' \
   DEEPDIVE_VOICE_REPLY=0 .venv/bin/python -B -m pytest -q -p no:cacheprovider
 
@@ -174,12 +174,13 @@ sleep 1 && open -n /Applications/DeepDive.app
   - 原生材质 / Liquid Glass：仓库无 `NSVisualEffectView`/`NSGlassEffectView`/`setMaterial` 引用；Hub/Call/Dock/Overlay 是 frameless `WA_TranslucentBackground` + rgba token 近似（0.96/0.86/0.78），Reduce Transparency 下变不透明。
 - **SF Symbols**：`_sf_symbol_pixmap()`（`NSImage.imageWithSystemSymbolName` → PNG → 着色 QPixmap，失败返回 None）；ControlCenter 顶栏 `↻`/`⚙` 用 `arrow.clockwise`/`gearshape`，带 Tooltip + 可访问名称 + `sfSymbol` 属性，非 macOS 回退文本字形。
 - **辅助功能运行态**：`apple_style.set_accessibility(...)` 缓存 Reduce Motion / Reduce Transparency / Increase Contrast；`refresh_accessibility_settings()` 通过 `NSWorkspace` 读取；`app.py` 启动读取并监听 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` + `colorSchemeChanged`。Reduce Motion 下 Hub 显示/隐藏无动画；Reduce Transparency 下 overlay surface 与 `window_alpha/surface_alpha/control_alpha` 变不透明；Increase Contrast 下文字/分隔线/描边加强。
-- **本轮新增测试**：`tests/test_p54.py`（自绘层/控件像素、无旧色/无渐变、窗口样式无旧紫/渐变、SF Symbols）、`tests/test_p55.py`（三个辅助功能开关与 Hub 动画降级）；`test_p30/test_p37` 更新为语义断言。全量 **272 passed**（评审后新增 spotlight 半透明遮罩、token 解析、长文本省略/边界、SF Symbols 回退、无 AppKit 回退等回归）。
+- **本轮新增测试**：`tests/test_p54.py`（自绘层/控件像素、无旧色/无渐变、窗口样式无旧紫/渐变、SF Symbols）、`tests/test_p55.py`（三个辅助功能开关与 Hub 动画降级）；`test_p30/test_p37` 更新为语义断言。全量 **273 passed**（评审后新增 spotlight 半透明遮罩、token 解析、长文本省略/边界、SF Symbols 回退、无 AppKit 回退等回归）。
 
 ### 5.3 剩余事项（本轮已完成 1~4 的代码部分，以下为仍待做）
 
 1. ~~Overlay 自绘层重构~~ ✅ 已完成（见 §5.2）。
-2. ~~旧 `_apply_theme` 渐变清理 / `SettingsWindow` 隔离~~ ✅ 已清理并注释为兼容测试保留；`TextInputWindow` 已中性材质。
+2. ~~旧 `_apply_theme` 渐变清理 / `SettingsWindow` 隔离~~ ✅ 已清理并注释为兼容测试保留；`TextInputWindow` 已中性材质；旧 `SettingsWindow` 不再拼接 control bundle（仅保留自身 token 样式）。
+   - ~~ControlCenter 切换标签重置用户手动拉高窗口~~ ✅ 已修：当前高度与上一页默认高度不同时视为用户调整，切页保持该高度（`test_p53` 回归）。
 3. ~~SF Symbols 替换 CC 顶栏图标~~ ✅ 已完成。**仍未做**：真实 `NSVisualEffectView`/Liquid Glass 材质（当前是 Qt 半透明近似，文档已如实写明，非原生 SwiftUI）。
 4. ~~Reduce Motion / Reduce Transparency / Increase Contrast 监听与降级~~ ✅ 已完成。**仍未做**：
    - 系统字号/动态字体缩放（Qt 当前固定 px 尺寸，未跟随 macOS 文字大小）；
@@ -190,7 +191,7 @@ sleep 1 && open -n /Applications/DeepDive.app
    - 没有 Apple Developer 证书，正式签名/公证/真实干净机器麦克风+TCC 回归尚未执行；`packaging/entitlements.plist` 已含 audio-input。
    - Windows 适配暂缓；不触碰。
    - 模型/运行时未做原生流式 tool calling/AEC（已有 ROI 视觉验证边界、ToolSpec timeout 仍非硬取消等低风险项）。
-7. **提交状态**：以上改动仍在工作区（未 commit/push）；提交前需 `git diff --stat` + 脱敏复核（`deepdive-publish-guard`）。
+7. **提交与 CI**：本地已提交 `f6ffd81`、`5c54c38`、`7d33a76`（及后续 P3 提交），工作区干净；**origin/master 尚未同步（push 被本机工具权限拦截）**。CI 失败根因已修：`ci.yml` 先在仓库创建 `.venv`（修 `test_p18`），`_make_controller` 固定 `start_awake=True`（修 6 个 test_p4/test_p6 对本机 `.env` 的依赖）；在无 `.env` 的干净 clone 中模拟 CI 结果为 273 passed。push 后需看 GitHub Actions 实际转绿。
 
 ## 6. 关键文件地图
 
@@ -206,11 +207,11 @@ sleep 1 && open -n /Applications/DeepDive.app
 
 ## 7. 新会话建议起点
 
-1. 读本文件 + `docs/DESIGN.md`；运行全量测试确认 **272 passed**；`git status --short --branch` 查看未提交的 12 个文件（不要覆盖/回退）。
+1. 读本文件 + `docs/DESIGN.md`；运行全量测试确认 **273 passed**；`git status --short --branch` 查看未提交的 12 个文件（不要覆盖/回退）。
 2. 剩余优先项：§5.3 第 4 项的 **系统字号/动态字体缩放**、**真机 VoiceOver/Tab/Esc**；第 5 项 **6 主题全量截图矩阵与真机 Retina/多显示器/刘海/减少透明度**。
 3. 每改一类界面：
    - 离屏渲染 light/dark + 至少 graphite/violet 截图检查；
    - 添加/更新视觉/交互回归（p53/p54/p55/p30 等）；
-   - 全量 272 项测试保持绿。
+   - 全量 273 项测试保持绿。
 4. 提交前：更新 `README.md` / `README.zh-CN.md` / `docs/DESIGN.md`（如实写 SwiftUI-style Qt，不写原生 SwiftUI 1:1）；复查 `git diff --stat` 与 `deepdive-publish-guard` 脱敏扫描；用户已授权时可 commit/push，但注意 `.env`/本机配置/模型绝不能被 add。
 5. 不要重启或杀死用户正在运行的 App，除非先确认/用户允许；偏重离屏验证。

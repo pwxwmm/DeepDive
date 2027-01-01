@@ -95,3 +95,24 @@ def test_control_center_uses_compact_swiftui_settings_geometry():
         assert all(not b.hasFocus() for b in cc._nav_buttons)
     finally:
         cc.hide()
+
+
+def test_control_center_keeps_user_resized_height_across_tabs():
+    app = QApplication.instance() or QApplication([])
+    bridge = OverlayBridge()
+    # Fresh window: switching tabs uses the per-page default heights.
+    fresh = ControlCenterWindow(bridge)
+    fresh._switch_tab(1)
+    assert fresh.height() == 676
+    fresh._switch_tab(2)
+    assert fresh.height() == 580
+    fresh.hide()
+    # Manually resized window: the user's height survives tab switching.
+    resized = ControlCenterWindow(bridge)
+    resized.resize(820, 900)
+    resized._switch_tab(1)
+    assert resized.height() == 900
+    resized._switch_tab(2)
+    assert resized.height() == 900
+    resized.hide()
+    app.processEvents()
